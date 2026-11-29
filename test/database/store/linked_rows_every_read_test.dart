@@ -69,7 +69,7 @@ void main() {
           itemType: 1, edit: (m) => m..groupActionType = 1..otherHandle = 99);
       final read = await fixture().store.messagesByIds([orphan.id!, stranger.id!]);
       expect(read.map((m) => m.getNotificationText()),
-          ['You Loved “gone”', 'You removed someone from the conversation.']);
+          ['You loved “gone”', 'You removed someone from the conversation.']);
     });
   });
 }

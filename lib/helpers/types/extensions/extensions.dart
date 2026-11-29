@@ -454,7 +454,11 @@ extension MessageNotificationExtension on Message {
         // (or none of the above conditions about it are true)
         // then we should fallback to unparsed reaction messages
         Logger.info("Couldn't fetch associated message for message: $guid");
-        return "$reactionSender $text";
+        // Apple's fallback is a complete sentence ("Laughed at …"), but
+        // after we prepend the sender its verb is no longer sentence-initial.
+        final fallback = text ?? "";
+        final afterSender = fallback.isEmpty ? fallback : fallback[0].toLowerCase() + fallback.substring(1);
+        return "$reactionSender $afterSender";
       } else {
         // It's all other message types
         return sender + fullText;

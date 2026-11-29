@@ -21,7 +21,7 @@ void main() {
   test('a reaction whose message is not loaded falls back to its own text', () {
     final reaction = Message(guid: 'r', isFromMe: true, associatedMessageGuid: 'target', associatedMessageType: 'love',
         text: 'Loved “hello”', dateCreated: DateTime(2026));
-    expect(reaction.getNotificationText(), 'You Loved “hello”');
+    expect(reaction.getNotificationText(), 'You loved “hello”');
   });
 
   test('a participant event names the other person from the loaded handle', () {

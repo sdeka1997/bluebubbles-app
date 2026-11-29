@@ -53,6 +53,19 @@ void main() {
     'a group rename': () => Message(guid: 'n', itemType: 2, groupTitle: 'Hoops', dateCreated: DateTime(2026)),
   };
 
+  test('an unlinked incoming reaction keeps its verb lowercase after the sender name', () {
+    final reaction = Message(
+      guid: 'unlinked-reaction',
+      isFromMe: false,
+      associatedMessageGuid: 'missing-target',
+      associatedMessageType: 'laugh',
+      text: 'Laughed at “hello”',
+      dateCreated: DateTime(2026),
+    )..handleRelation.target = Handle(address: 'Alex', service: 'iMessage');
+
+    expect(reaction.getNotificationText(), 'Alex laughed at “hello”');
+  });
+
   const typed = {'typed text', 'typed text with a subject'};
 
   for (final entry in cases.entries) {
