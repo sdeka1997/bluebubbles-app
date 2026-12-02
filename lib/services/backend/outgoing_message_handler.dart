@@ -983,25 +983,34 @@ class OutgoingMessageHandler {
         await _matchMessageWithExisting(c, tempGuid, newMessage);
         attachmentProgress.removeWhere((e) => e.guid == tempGuid);
       },
-      onError: (error, stack) => _finalizeOutgoingFailure(
+      onError: (error, stack) => _finalizeAttachmentFailure(c, m, tempGuid, attachment, error, stack),
+    );
+  }
+
+  Future<Message> _finalizeAttachmentFailure(
+    Chat c, Message m, String tempGuid, Attachment attachment, Object error, StackTrace stack,
+  ) =>
+      _finalizeOutgoingFailure(
         c,
         m,
         tempGuid,
         logMessage: 'Failed to send attachment',
         error: error,
         stack: stack,
-        onExtra: (errorMsg) async {
+        onFailure: (errorMsg) async {
           // updateMessage (inside _finalizeOutgoingFailure) has already
           // re-keyed MessageState to errorMsg.guid, so notifyAttachmentTransferError
           // can use that key directly.
           if (Get.isRegistered<MessagesService>(tag: c.guid)) {
             MessagesSvc(c.guid).notifyAttachmentTransferError(errorMsg.guid!, attachment.guid!);
           }
-          attachmentProgress.removeWhere((e) => e.guid == tempGuid);
         },
-      ),
-    );
-  }
+      ).whenComplete(() => attachmentProgress.removeWhere((e) => e.guid == tempGuid));
+
+  @visibleForTesting
+  Future<Message> debugFinalizeAttachmentFailure(
+    Chat chat, Message message, String tempGuid, Attachment attachment, Object error,
+  ) => _finalizeAttachmentFailure(chat, message, tempGuid, attachment, error, StackTrace.current);
 
   // ── Finalization helpers ─────────────────────────────────────────────────
 
@@ -1034,10 +1043,12 @@ class OutgoingMessageHandler {
   ///    posts a "failed to send" notification if the UI is no longer alive.
   /// 3. Replaces the temp DB record with the error-state message.
   /// 4. Propagates the update to [MessagesService] and [ChatState].
-  /// 5. Calls [onExtra] for type-specific side-effects (e.g. attachment
-  ///    progress cleanup, reaction parent update).
+  /// 5. Calls [onExtra] for state updates needed for either outcome (e.g.
+  ///    reaction parent update), then [onFailure] for failure-only side-effects.
   ///
-  /// Returns the DB-hydrated error [Message] for callers that need it.
+  /// An already-confirmed delivery calls only [onExtra]. Unconditional cleanup
+  /// belongs in the caller's whenComplete, not a failure-only callback.
+  /// Returns the DB-hydrated error or already-confirmed [Message].
   Future<Message> _finalizeOutgoingFailure(
     Chat c,
     Message m,
@@ -1045,8 +1056,30 @@ class OutgoingMessageHandler {
     String? logMessage,
     Object? error,
     StackTrace? stack,
-    Future<void> Function(Message errorMsg)? onExtra,
+    Future<void> Function(Message message)? onExtra,
+    Future<void> Function(Message errorMsg)? onFailure,
   }) async {
+    // A socket receipt can replace this exact local row before the HTTP
+    // transport reports a late failure. Only positive delivery/read evidence
+    // for that row overrides the transport error; a missing temp GUID alone
+    // does not prove success (it may have been deleted).
+    if (error != null && m.id != null) {
+      Message? confirmed;
+      try {
+        confirmed = await MessagingStore.current.messageById(m.id!);
+      } catch (ex, st) {
+        Logger.warn('Unable to check send confirmation', error: ex, trace: st, tag: _tag);
+      }
+      if (confirmed != null &&
+          confirmed.guid != tempGuid &&
+          !(confirmed.guid?.startsWith('temp-') ?? true) &&
+          confirmed.isFromMe == true &&
+          confirmed.error == 0 &&
+          (confirmed.isDelivered || confirmed.dateRead != null)) {
+        await onExtra?.call(confirmed);
+        return confirmed;
+      }
+    }
     if (logMessage != null) {
       Logger.error(logMessage, error: error, trace: stack, tag: _tag);
     }
@@ -1070,12 +1103,17 @@ class OutgoingMessageHandler {
       }
 
       await onExtra?.call(errorMsg);
+      await onFailure?.call(errorMsg);
       return errorMsg;
     } catch (ex, st) {
       Logger.warn(ex.toString(), error: ex, trace: st, tag: _tag);
       return m;
     }
   }
+
+  @visibleForTesting
+  Future<Message> debugFinalizeOutgoingFailure(Chat chat, Message message, String tempGuid, Object error) =>
+      _finalizeOutgoingFailure(chat, message, tempGuid, error: error);
 
   // ── DB helpers ──────────────────────────────────────────────────────────
 

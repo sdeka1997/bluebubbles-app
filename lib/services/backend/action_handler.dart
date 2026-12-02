@@ -32,6 +32,23 @@ Future<Chat?> chatForEvent(String event, Map<String, dynamic> data) async {
 }
 
 class ActionHandler extends GetxService {
+  int _typingSequence = 0;
+  int _typingEpoch = 0;
+  final Map<String, int> _typingByConversation = {};
+
+  /// Typing is ephemeral: once delivery is interrupted a stop may be lost.
+  /// Do not invent a timeout; the protocol does not promise start refreshes.
+  void resetIncomingTyping() {
+    _typingEpoch++;
+    for (final guid in _typingByConversation.keys) {
+      if (Get.isRegistered<ConversationViewController>(tag: guid)) {
+        final controller = Get.find<ConversationViewController>(tag: guid);
+        controller.messageListGate.run(() => controller.showTypingIndicator.value = false);
+      }
+    }
+    _typingByConversation.clear();
+  }
+
   /// Tracks in-flight real GUIDs (from our own `new-message` events) that
   /// arrived without a `tempGuid`.  When a subsequent `updated-message` event
   /// comes in with the same real GUID, it is removed here so the delayed
@@ -215,16 +232,25 @@ class ActionHandler extends GetxService {
         );
         return;
       case "typing-indicator":
-        // Only a listed conversation has a view to show it in.
+        // Stamp arrival before async copy-to-conversation mapping. Different
+        // Apple copies can resolve to the same shown conversation.
+        final sequence = ++_typingSequence;
+        final epoch = _typingEpoch;
         final shown = await chatForEvent(event, data);
+        if (epoch != _typingEpoch) return;
         final chat = shown == null ? null : ChatsSvc.findChatByGuid(shown.guid);
         if (chat != null) {
+          if (sequence < (_typingByConversation[chat.guid] ?? 0)) return;
+          _typingByConversation[chat.guid] = sequence;
           final controller = cvc(chat);
           // Gated: the typing indicator row sits between the message list and
           // the text field, so toggling it mid-send moves the target
           // SendAnimation is flying toward. Runs inline when no send is in
           // flight, which is the overwhelmingly common case.
-          controller.messageListGate.run(() => controller.showTypingIndicator.value = data["display"]);
+          controller.messageListGate.run(() {
+            if (epoch != _typingEpoch || _typingByConversation[chat.guid] != sequence) return;
+            controller.showTypingIndicator.value = data["display"];
+          });
         }
         return;
       case "incoming-facetime":

@@ -400,6 +400,7 @@ class SocketService {
   /// service when the app is backgrounded. Nothing brings it back until
   /// [resumeConnection] (or an explicit user action) flips [connectionDesired].
   void disconnect() {
+    MessageHandlerSvc.resetIncomingTyping();
     _setConnectionDesired(false);
     _cancelUrlDiscovery();
     // No isNullOrEmpty(serverAddress) guard: every call below is null-safe, and
@@ -436,6 +437,7 @@ class SocketService {
   /// teardown half of [restartSocket], not a statement about whether the socket
   /// should be running.
   void closeSocket() {
+    MessageHandlerSvc.resetIncomingTyping();
     _cancelUrlDiscovery();
     // No isNullOrEmpty(serverAddress) guard — see [disconnect]. The guard used to
     // sit above this teardown, so restartSocket() with an unresolvable origin left
@@ -710,6 +712,7 @@ class SocketService {
   // ── State reporting ────────────────────────────────────────────────────────
 
   void handleStatusUpdate(SocketState status, dynamic data) {
+    if (status != SocketState.connected) MessageHandlerSvc.resetIncomingTyping();
     // Don't skip state updates entirely - we need to process errors even if state hasn't changed
     final bool stateChanged = state.value != status;
 
