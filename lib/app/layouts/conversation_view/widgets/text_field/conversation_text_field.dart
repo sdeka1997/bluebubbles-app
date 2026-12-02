@@ -344,98 +344,138 @@ class ConversationTextFieldState extends CustomState<ConversationTextField, void
     super.dispose();
   }
 
+  bool _sendInProgress = false;
+
   Future<void> sendMessage({String? effect}) async {
-    final text = controller.textController.text;
-    if (controller.scheduledDate.value != null) {
-      final date = controller.scheduledDate.value!;
-      if (date.isBefore(DateTime.now())) {
-        return showSnackbar("Error", "Pick a date in the future!", type: SnackbarType.error);
-      }
-      if (text.contains(MentionTextEditingController.escapingChar)) {
-        return showSnackbar("Error", "Mentions are not allowed in scheduled messages!", type: SnackbarType.error);
-      }
-      showDialog(
-        context: context,
-        builder: (BuildContext context) {
-          return AlertDialog(
-            backgroundColor: context.theme.colorScheme.surfaceContainerHighest,
-            title: Text(
-              "Scheduling message...",
-              style: context.theme.textTheme.titleLarge,
-            ),
-            content: SizedBox(
-              height: 70,
-              child: Center(
-                child: CircularProgressIndicator(
-                  backgroundColor: context.theme.colorScheme.surfaceContainerHighest,
-                  valueColor: AlwaysStoppedAnimation<Color>(context.theme.colorScheme.primary),
+    if (_sendInProgress || !mounted) return;
+    final textController = controller.textController;
+    final subjectController = controller.subjectTextController;
+    final text = textController.text;
+    final subject = subjectController.text;
+    final attachments = List<PlatformFile>.unmodifiable(controller.pickedAttachments);
+    final reply = controller.replyToMessage;
+    final scheduledDate = controller.scheduledDate.value;
+    final send = controller.sendFunc;
+    if (text.isEmpty && subject.isEmpty && attachments.isEmpty) return;
+    if (scheduledDate == null && send == null) return;
+
+    // Sending owns this snapshot, not the live composer. Keep tracking edits
+    // even if the user later types the same text again; cursor-only changes do
+    // not create a new draft. On failure, nothing has been consumed.
+    bool textEdited = false;
+    bool subjectEdited = false;
+    void onTextEdit() => textEdited |= textController.text != text;
+    void onSubjectEdit() => subjectEdited |= subjectController.text != subject;
+    textController.addListener(onTextEdit);
+    subjectController.addListener(onSubjectEdit);
+    _sendInProgress = true;
+    try {
+      if (scheduledDate != null) {
+        final date = scheduledDate;
+        if (date.isBefore(DateTime.now())) {
+          return showSnackbar("Error", "Pick a date in the future!", type: SnackbarType.error);
+        }
+        if (text.contains(MentionTextEditingController.escapingChar)) {
+          return showSnackbar("Error", "Mentions are not allowed in scheduled messages!", type: SnackbarType.error);
+        }
+        showDialog(
+          context: context,
+          builder: (BuildContext context) {
+            return AlertDialog(
+              backgroundColor: context.theme.colorScheme.surfaceContainerHighest,
+              title: Text(
+                "Scheduling message...",
+                style: context.theme.textTheme.titleLarge,
+              ),
+              content: SizedBox(
+                height: 70,
+                child: Center(
+                  child: CircularProgressIndicator(
+                    backgroundColor: context.theme.colorScheme.surfaceContainerHighest,
+                    valueColor: AlwaysStoppedAnimation<Color>(context.theme.colorScheme.primary),
+                  ),
                 ),
               ),
-            ),
-          );
-        },
-      );
-      final response = await HttpSvc.message.createScheduled(chat.guid, text, date.toUtc(), {"type": "once"});
-      Navigator.of(context).pop();
-      if (response.statusCode == 200 && response.data != null) {
-        showSnackbar("Notice", "Message scheduled successfully for ${buildFullDate(date)}");
+            );
+          },
+        );
+        final response = await HttpSvc.message.createScheduled(chat.guid, text, date.toUtc(), {"type": "once"});
+        if (!mounted) return;
+        Navigator.of(context).pop();
+        if (response.statusCode == 200 && response.data != null) {
+          showSnackbar("Notice", "Message scheduled successfully for ${buildFullDate(date)}");
+        } else {
+          Logger.error("Scheduled message error: ${response.statusCode}");
+          Logger.error(response.data);
+          showSnackbar("Error", "Something went wrong!", type: SnackbarType.error);
+          return;
+        }
       } else {
-        Logger.error("Scheduled message error: ${response.statusCode}");
-        Logger.error(response.data);
-        showSnackbar("Error", "Something went wrong!", type: SnackbarType.error);
-      }
-    } else {
-      if (text.isEmpty &&
-          controller.subjectTextController.text.isEmpty &&
-          !SettingsSvc.settings.privateAPIAttachmentSend.value) {
-        if (controller.replyToMessage != null) {
-          return showSnackbar("Error", "Turn on Private API Attachment Send to send replies with media!",
-              type: SnackbarType.error);
-        } else if (effect != null) {
-          return showSnackbar("Error", "Turn on Private API Attachment Send to send effects with media!",
-              type: SnackbarType.error);
+        if (text.isEmpty &&
+            subject.isEmpty &&
+            !SettingsSvc.settings.privateAPIAttachmentSend.value) {
+          if (reply != null) {
+            return showSnackbar("Error", "Turn on Private API Attachment Send to send replies with media!",
+                type: SnackbarType.error);
+          } else if (effect != null) {
+            return showSnackbar("Error", "Turn on Private API Attachment Send to send effects with media!",
+                type: SnackbarType.error);
+          }
         }
-      }
-      if (effect == null && SettingsSvc.settings.enablePrivateAPI.value) {
-        final cleansed = text.replaceAll("!", "").toLowerCase();
-        switch (cleansed) {
-          case "congratulations":
-          case "congrats":
-            effect = effectMap["confetti"];
-            break;
-          case "happy birthday":
-            effect = effectMap["balloons"];
-            break;
-          case "happy new year":
-            effect = effectMap["fireworks"];
-            break;
-          case "happy chinese new year":
-          case "happy lunar new year":
-            effect = effectMap["celebration"];
-            break;
-          case "pew pew":
-            effect = effectMap["lasers"];
-            break;
+        if (effect == null && SettingsSvc.settings.enablePrivateAPI.value) {
+          final cleansed = text.replaceAll("!", "").toLowerCase();
+          switch (cleansed) {
+            case "congratulations":
+            case "congrats":
+              effect = effectMap["confetti"];
+              break;
+            case "happy birthday":
+              effect = effectMap["balloons"];
+              break;
+            case "happy new year":
+              effect = effectMap["fireworks"];
+              break;
+            case "happy chinese new year":
+            case "happy lunar new year":
+              effect = effectMap["celebration"];
+              break;
+            case "pew pew":
+              effect = effectMap["lasers"];
+              break;
+          }
         }
+        await send!(SendData(
+          attachments: attachments,
+          text: text,
+          subject: subject,
+          replyGuid: reply?.message.threadOriginatorGuid ?? reply?.message.guid,
+          replyPart: reply?.partIndex,
+          effectId: effect,
+        ));
       }
-      await controller.send(SendData(
-        attachments: controller.pickedAttachments,
-        text: text,
-        subject: controller.subjectTextController.text,
-        replyGuid: controller.replyToMessage?.message.threadOriginatorGuid ?? controller.replyToMessage?.message.guid,
-        replyPart: controller.replyToMessage?.partIndex,
-        effectId: effect,
-      ));
+
+      // A replacement composer may now own this controller. Never clear its
+      // draft from an old widget's asynchronous completion.
+      if (!mounted) return;
+      if (!textEdited) textController.clear();
+      if (scheduledDate == null) {
+        if (!subjectEdited) subjectController.clear();
+        controller.pickedAttachments.removeWhere((file) => attachments.any((sent) => identical(file, sent)));
+        if (identical(controller.replyToMessage, reply)) controller.replyToMessage = null;
+      }
+      if (controller.scheduledDate.value == scheduledDate) controller.scheduledDate.value = null;
+      if (textController.text.isEmpty && subjectController.text.isEmpty) {
+        localController.debounceTyping = null;
+      }
+      // Persist what remains, not an unconditional empty draft.
+      unawaited(ChatsSvc.setChatTextFieldText(chat, textController.text));
+      unawaited(ChatsSvc.setChatTextFieldAttachments(
+          chat, controller.pickedAttachments.where((file) => file.path != null).map((file) => file.path!).toList()));
+    } finally {
+      textController.removeListener(onTextEdit);
+      subjectController.removeListener(onSubjectEdit);
+      _sendInProgress = false;
     }
-    controller.pickedAttachments.clear();
-    controller.textController.clear();
-    controller.subjectTextController.clear();
-    controller.replyToMessage = null;
-    controller.scheduledDate.value = null;
-    localController.debounceTyping = null;
-    // Clear the draft now that the message has been sent.
-    unawaited(ChatsSvc.setChatTextFieldText(chat, ''));
-    unawaited(ChatsSvc.setChatTextFieldAttachments(chat, []));
   }
 
   Future<void> openFullCamera({String type = 'camera'}) async {

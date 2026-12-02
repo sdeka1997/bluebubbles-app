@@ -38,6 +38,9 @@ All composer state lives in `ConversationViewController` (`lib/services/ui/chat/
 - Scheduled send time
 - Send progress
 
+## Send ownership
+`ConversationTextFieldState.sendMessage` snapshots text, subject, attachments and reply before awaiting preparation. Only unchanged sent text/subject and captured attachment instances are consumed on success; remaining message text and attachment paths are persisted, while newer subject edits are retained in memory. Concurrent taps share the in-progress guard, failed preparation retains the draft, and an unmounted composer cannot clear a replacement's draft. Temporary edit listeners are removed in `finally`.
+
 ## Key Interactions
 - Attachments added here → tracked by `AttachmentsService`
 - Send → `OutgoingMsgHandler` (`OutgoingMessageHandler`)
