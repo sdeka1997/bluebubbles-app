@@ -121,6 +121,18 @@ class MethodChannelHandlers {
       final Map<String, dynamic>? data = arguments;
       if (!isNullOrEmpty(data)) {
         final payload = ServerPayload.fromJson(data!);
+        if (payload.data['chats'] == null || payload.data['chats'].isEmpty) {
+          // A trimmed push can omit chats. Recover only from explicit message
+          // identity, never from text or timestamps shared by unrelated sends.
+          Chat? chat;
+          for (final guid in [payload.data['guid'], payload.data['tempGuid']]) {
+            if (guid is! String || guid.isEmpty) continue;
+            chat = (await MessagingStore.current.messageByGuid(guid))?.chat.target;
+            if (chat != null) break;
+          }
+          if (chat == null) return await _retry();
+          payload.data['chats'] = [chat.toMap()];
+        }
         await IncomingMsgHandler.handle(IncomingPayload(
           type: MessageEventType.newMessage,
           source: MessageSource.methodChannel,
