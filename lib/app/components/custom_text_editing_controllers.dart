@@ -126,9 +126,11 @@ class SpellCheckTextEditingController extends TextEditingController {
     }
 
     final regExp = RegExp(r"(?<=^|[^a-zA-Z\d]):[^: \n]{2,}:", multiLine: true);
-    final matches = regExp.allMatches(newText);
+    // A token after the caret is not a replacement candidate. In particular,
+    // lastWhere would throw when editing before the only token in the text.
+    final matches = regExp.allMatches(newText).where((m) => m.start < newOffset);
     if (matches.isNotEmpty) {
-      RegExpMatch match = matches.lastWhere((m) => m.start < newOffset);
+      final match = matches.last;
       // Full emoji text (do not search for partial matches)
       String emojiName = newText.substring(match.start + 1, match.end - 1).toLowerCase();
       if (shortNameToEmoji.keys.contains(emojiName) || shortNameToSkinToneEmoji.keys.contains(emojiName)) {
@@ -600,8 +602,10 @@ class MentionTextEditingController extends SpellCheckTextEditingController {
     String newText = newValue.text;
     int newOffset = newValue.selection.start;
 
-    // Need fewer chars for anything bad to happen
-    if (newText.length < text.length) {
+    // Mention-boundary repair needs a known previous cursor. Draft restoration
+    // and programmatic text assignments legitimately leave selection at -1;
+    // accept the new editing value rather than indexing with that sentinel.
+    if (newText.length < text.length && selection.isValid && selection.end <= text.length) {
       // Search for the new state in the old state starting from the old selection's end
       String textSearchPart = text.substring(selection.end);
       int indexInNew = textSearchPart == "" || newValue.selection.end == -1
