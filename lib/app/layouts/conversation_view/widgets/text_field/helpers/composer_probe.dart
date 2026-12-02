@@ -1,0 +1,144 @@
+import 'dart:async';
+import 'package:bluebubbles/utils/composer_diagnostics.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/widgets.dart';
+
+/// Event-driven only: no frame scheduling, repaint requests, or persistent callbacks.
+class ComposerProbe extends StatefulWidget {
+  const ComposerProbe({super.key, required this.controller, required this.focusNode, required this.child});
+  final TextEditingController controller;
+  final FocusNode? focusNode;
+  final Widget child;
+  @override
+  State<ComposerProbe> createState() => _ComposerProbeState();
+}
+
+class _ComposerProbeState extends State<ComposerProbe> {
+  final _key = GlobalKey();
+  Timer? _timer;
+  int _events = 0;
+  int _changes = 0;
+  void _input() => _queue(1);
+  void _focus() => _queue(2);
+  void _queue(int event) {
+    _events |= event;
+    _changes = (_changes + 1).clamp(0, 2147483647);
+    // Fixed window, not debounce: continuous typing cannot postpone evidence forever.
+    _timer ??= Timer(const Duration(milliseconds: 250), _sample);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_input);
+    widget.focusNode?.addListener(_focus);
+    _queue(8);
+  }
+
+  @override
+  void didUpdateWidget(ComposerProbe oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller || oldWidget.focusNode != widget.focusNode) {
+      oldWidget.controller.removeListener(_input);
+      oldWidget.focusNode?.removeListener(_focus);
+      _timer?.cancel();
+      _timer = null;
+      _events = 0;
+      _changes = 0;
+      widget.controller.addListener(_input);
+      widget.focusNode?.addListener(_focus);
+      _queue(8);
+    }
+  }
+
+  void _sample() {
+    _timer = null;
+    if (!mounted) return;
+    final ring = ComposerDiagnostics.instance;
+    final root = _key.currentContext?.findRenderObject();
+    RenderEditable? editable;
+    var visited = 0;
+    void visit(RenderObject node) {
+      if (visited >= 64 || editable != null) return;
+      visited++;
+      if (node is RenderEditable) {
+        editable = node;
+        return;
+      }
+      node.visitChildren(visit);
+    }
+
+    if (root != null) visit(root);
+    final render = editable;
+    var spanLength = render == null ? -1 : 0;
+    var spans = 0;
+    var alpha = -1;
+    void span(InlineSpan node, int inheritedAlpha) {
+      if (spans >= 128) return;
+      spans++;
+      final a = node.style?.foreground?.color.a ?? node.style?.color?.a;
+      final effective = a == null ? inheritedAlpha : (a * 255).round();
+      if (node is TextSpan) {
+        spanLength += node.text?.length ?? 0;
+        if (node.text?.isNotEmpty ?? false) {
+          if (alpha == -1 || effective < alpha) alpha = effective;
+        }
+        for (final child in node.children ?? const <InlineSpan>[]) {
+          if (spans >= 128) break;
+          span(child, effective);
+        }
+      } else {
+        spanLength++;
+      }
+    }
+
+    if (render?.text != null) span(render!.text!, -1);
+    int dimension(double? value) => value == null || !value.isFinite ? -1 : value.round().clamp(0, 2147483647);
+    final value = widget.controller.value;
+    ring.record(
+      event: _events,
+      length: value.text.length,
+      selection: value.selection.isValid ? value.selection.extentOffset : -1,
+      composing: value.composing.isValid && !value.composing.isCollapsed ? 1 : 0,
+      focus: widget.focusNode?.hasFocus == true ? 1 : 0,
+      spanLength: spanLength,
+      width: dimension(render?.hasSize == true ? render!.size.width : null),
+      height: dimension(render?.hasSize == true ? render!.size.height : null),
+      alpha: alpha,
+      paintAge: root is _PaintProbe && root.lastPaint >= 0 ? ring.clock.elapsedMilliseconds - root.lastPaint : -1,
+      truncated: visited >= 64 || spans >= 128 ? 1 : 0,
+      changes: _changes,
+    );
+    _events = 0;
+    _changes = 0;
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    widget.controller.removeListener(_input);
+    widget.focusNode?.removeListener(_focus);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Listener(
+    onPointerDown: (_) => _queue(4),
+    child: _PaintObserver(key: _key, child: widget.child),
+  );
+}
+
+class _PaintObserver extends SingleChildRenderObjectWidget {
+  const _PaintObserver({super.key, required super.child});
+  @override
+  RenderObject createRenderObject(BuildContext context) => _PaintProbe();
+}
+
+class _PaintProbe extends RenderProxyBox {
+  int lastPaint = -1;
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    super.paint(context, offset);
+    lastPaint = ComposerDiagnostics.instance.clock.elapsedMilliseconds;
+  }
+}

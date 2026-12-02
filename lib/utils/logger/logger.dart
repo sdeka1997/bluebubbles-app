@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:isolate';
 
+import 'package:bluebubbles/utils/composer_diagnostics.dart';
+
 import 'package:archive/archive_io.dart';
 import 'package:bluebubbles/env.dart';
 import 'package:bluebubbles/services/services.dart';
@@ -232,6 +234,8 @@ class BaseLogger {
       for (final logPath in logPaths) {
         await encoder.addFile(File(logPath));
       }
+      final diagnostics = utf8.encode(ComposerDiagnostics.instance.exportJson());
+      encoder.addArchiveFile(ArchiveFile('composer-diagnostics-v1.json', diagnostics.length, diagnostics));
       await encoder.close();
 
       return zippedLogFile.path;
@@ -379,6 +383,7 @@ class BaseLogger {
   }
 
   void clearLogs() {
+    ComposerDiagnostics.instance.clear();
     try {
       final Directory logDir = Directory(Logger.logDir);
       if (!logDir.existsSync()) return;

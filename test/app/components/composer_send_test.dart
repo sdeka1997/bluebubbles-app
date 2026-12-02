@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'package:bluebubbles/utils/composer_diagnostics.dart';
 
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/text_field/conversation_text_field.dart';
 import 'package:bluebubbles/app/components/custom_text_editing_controllers.dart';
@@ -61,6 +63,14 @@ void main() {
       return pending.future;
     };
     type('first');
+  });
+  test('send records a content-free intent before asynchronous work', () async {
+    ComposerDiagnostics.instance.clear();
+    final sending = state.sendMessage();
+    final rows = jsonDecode(ComposerDiagnostics.instance.exportJson()) as List;
+    pending.complete();
+    await sending;
+    expect(rows.any((r) => r[0] == 16 && r[1] == 5), isTrue);
   });
   tearDown(() async {
     c.textController.dispose();

@@ -30,6 +30,18 @@ Action buttons inside and around the input field:
 ## Helpers (`helpers/`)
 Input field utilities: mention detection, text formatting, cursor management.
 
+`helpers/mention_editor_binding.dart` owns the debounced mention listener and cancels it on disposal.
+Normal composition owns one in `ConversationTextFieldState`; New Message (which mounts
+`TextFieldComponent` directly) owns one there only in creator mode with a resolved CVC,
+rebinding when the existing-chat controller changes. Draft/typing/emoji ownership is unchanged.
+Inline editing is not included.
+
+## Local diagnostics
+`helpers/composer_probe.dart` samples the main message field into the numeric-only
+128-row `utils/composer_diagnostics.dart` ring. App log ZIP export includes a separate
+JSON member; nothing is sent to general logs per keystroke. See
+`docs/COMPOSER_DIAGNOSTICS.md` for schema, bounds, privacy and paint/IME limitations.
+
 ## Controller
 All composer state lives in `ConversationViewController` (`lib/services/ui/chat/conversation_view_controller.dart`):
 - Current text content

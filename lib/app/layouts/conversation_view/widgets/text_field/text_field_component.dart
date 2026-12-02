@@ -18,6 +18,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:universal_io/io.dart';
+import 'helpers/mention_editor_binding.dart';
+import 'helpers/composer_probe.dart';
 import 'handlers/emoji_autocomplete_handler.dart';
 import 'handlers/mention_autocomplete_handler.dart';
 import 'handlers/keyboard_shortcut_handler.dart';
@@ -92,6 +94,7 @@ class TextFieldComponentState extends State<TextFieldComponent> {
     });
 
     _configureHandlers();
+    _bindMentions();
     _fieldFocusNode = controller?.focusNode ?? focusNode;
     _fieldFocusNode?.addListener(_onFieldFocusChange);
 
@@ -103,6 +106,7 @@ class TextFieldComponentState extends State<TextFieldComponent> {
   }
 
   FocusNode? _fieldFocusNode;
+  MentionEditorBinding? _mentionBinding;
 
   /// The attachment picker stands in for the keyboard, so focusing the field closes it
   void _onFieldFocusChange() {
@@ -111,6 +115,7 @@ class TextFieldComponentState extends State<TextFieldComponent> {
 
   @override
   void dispose() {
+    _mentionBinding?.dispose();
     _fieldFocusNode?.removeListener(_onFieldFocusChange);
     // dispose of the ValueNotifier when the state is disposed
     isRecordingNotifier.dispose();
@@ -123,7 +128,18 @@ class TextFieldComponentState extends State<TextFieldComponent> {
     if (widget.controller != oldWidget.controller) {
       controller = widget.controller;
       _configureHandlers();
+      _bindMentions();
+      _fieldFocusNode?.removeListener(_onFieldFocusChange);
+      _fieldFocusNode = controller?.focusNode ?? focusNode;
+      _fieldFocusNode?.addListener(_onFieldFocusChange);
     }
+  }
+
+  void _bindMentions() {
+    _mentionBinding?.dispose();
+    // Normal conversation composition owns its binding in ConversationTextFieldState.
+    // The creator mounts this component directly instead. Inline edits are not bound.
+    _mentionBinding = isChatCreator && controller != null ? MentionEditorBinding(controller!) : null;
   }
 
   void _configureHandlers() {
@@ -136,8 +152,8 @@ class TextFieldComponentState extends State<TextFieldComponent> {
       return;
     }
 
-    emojiHandler = EmojiAutocompleteHandler(controller: ctrl, textField: textController);
-    mentionHandler = MentionAutocompleteHandler(controller: ctrl, textField: textController, buildContext: context);
+    emojiHandler = EmojiAutocompleteHandler(controller: ctrl, textField: ctrl.textController);
+    mentionHandler = MentionAutocompleteHandler(controller: ctrl, textField: ctrl.textController, buildContext: context);
     keyboardHandler = KeyboardShortcutHandler(
       controller: ctrl,
       sendMessage: sendMessage,
@@ -281,7 +297,10 @@ class TextFieldComponentState extends State<TextFieldComponent> {
                     Obx(() {
                       final chatState = chat == null ? null : ChatsSvc.getChatState(chat!.guid);
                       final chatTitle = chat == null ? null : (chatState?.title.value ?? chat!.getTitle());
-                      return TextField(
+                      return ComposerProbe(
+                        controller: txtController,
+                        focusNode: controller?.focusNode ?? focusNode,
+                        child: TextField(
                         textCapitalization: TextCapitalization.sentences,
                         focusNode: controller?.focusNode ?? focusNode,
                         autocorrect: true,
@@ -456,6 +475,7 @@ class TextFieldComponentState extends State<TextFieldComponent> {
                         },
                         contentInsertionConfiguration:
                             ContentInsertionConfiguration(onContentInserted: onContentCommit),
+                        ),
                       );
                     }),
                   ],

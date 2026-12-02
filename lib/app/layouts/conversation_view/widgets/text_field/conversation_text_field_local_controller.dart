@@ -4,14 +4,13 @@ import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 
 /// Controller for managing local state within the ConversationTextField
-/// This handles typing indicators, emoji/mention matching, draft saving,
+/// This handles typing indicators, emoji matching, draft saving,
 /// and text selection tracking - all the internal state that doesn't need
 /// to be exposed to the parent ConversationViewController
 class ConversationTextFieldLocalController extends GetxController {
   // Timers for debouncing
   Timer? debounceTyping;
   Timer? debounceEmojiSearch;
-  Timer? debounceMentionSearch;
   Timer? debounceDraftSave;
 
   // Previous state tracking
@@ -30,7 +29,6 @@ class ConversationTextFieldLocalController extends GetxController {
   void cancelAllTimers() {
     debounceTyping?.cancel();
     debounceEmojiSearch?.cancel();
-    debounceMentionSearch?.cancel();
     debounceDraftSave?.cancel();
   }
 

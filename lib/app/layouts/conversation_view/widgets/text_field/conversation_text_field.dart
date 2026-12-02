@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math';
+import 'package:bluebubbles/utils/composer_diagnostics.dart';
 
 import 'package:audio_waveforms/audio_waveforms.dart';
 import 'package:bluebubbles/app/components/custom_text_editing_controllers.dart';
@@ -7,6 +8,7 @@ import 'package:bluebubbles/app/layouts/conversation_view/widgets/media_picker/t
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/send_animation.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/text_field/conversation_text_field_local_controller.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/text_field/helpers/text_field_match_helper.dart';
+import 'package:bluebubbles/app/layouts/conversation_view/widgets/text_field/helpers/mention_editor_binding.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/text_field/text_field_component.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/text_field/text_field_emoji_picker_section.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/text_field/text_field_icon_bar.dart';
@@ -61,6 +63,7 @@ class ConversationTextFieldState extends CustomState<ConversationTextField, void
   RxBool get showEmojiPicker => controller.showEmojiPicker;
 
   final proxyController = TextEditingController();
+  late final MentionEditorBinding _mentionBinding;
 
   @override
   void initState() {
@@ -86,6 +89,7 @@ class ConversationTextFieldState extends CustomState<ConversationTextField, void
     controller.focusNode.addListener(_onFocusChange);
     controller.subjectFocusNode.addListener(_onSubjectFocusChange);
 
+    _mentionBinding = MentionEditorBinding(controller);
     controller.textController.addListener(_onTextChange);
     controller.subjectTextController.addListener(_onSubjectTextChange);
 
@@ -305,18 +309,7 @@ class ConversationTextFieldState extends CustomState<ConversationTextField, void
       controller.emojiMatches.value = [];
       controller.emojiSelectedIndex.value = 0;
     }
-
-    // Debounce mention search to avoid running regex on every keystroke
-    if (SettingsSvc.settings.enablePrivateAPI.value && !subject && newEmojiText.contains("@")) {
-      localController.debounceMentionSearch?.cancel();
-      localController.debounceMentionSearch = Timer(const Duration(milliseconds: 150), () {
-        TextFieldMatchHelper.processMentionMatches(controller, _controller, subject);
-      });
-    } else {
-      localController.debounceMentionSearch?.cancel();
-      controller.mentionMatches.value = [];
-      controller.mentionSelectedIndex.value = 0;
-    }
+    if (subject) _mentionBinding.dismiss();
   }
 
   @override
@@ -331,6 +324,7 @@ class ConversationTextFieldState extends CustomState<ConversationTextField, void
     controller.subjectFocusNode.removeListener(_onSubjectFocusChange);
     controller.textController.removeListener(_onTextChange);
     controller.subjectTextController.removeListener(_onSubjectTextChange);
+    _mentionBinding.dispose();
     proxyController.dispose();
     recorderController?.dispose();
     _emojiScrollController.dispose();
@@ -348,6 +342,7 @@ class ConversationTextFieldState extends CustomState<ConversationTextField, void
 
   Future<void> sendMessage({String? effect}) async {
     if (_sendInProgress || !mounted) return;
+    ComposerDiagnostics.instance.record(event: 16, length: controller.textController.text.length);
     final textController = controller.textController;
     final subjectController = controller.subjectTextController;
     final text = textController.text;
