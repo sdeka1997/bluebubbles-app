@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'package:bluebubbles/utils/composer_diagnostics.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 /// Event-driven only: no frame scheduling, repaint requests, or persistent callbacks.
@@ -13,7 +15,46 @@ class ComposerProbe extends StatefulWidget {
   State<ComposerProbe> createState() => _ComposerProbeState();
 }
 
-class _ComposerProbeState extends State<ComposerProbe> {
+class _ComposerProbeState extends State<ComposerProbe> with WidgetsBindingObserver {
+  static const _powerChannel = MethodChannel('com.bluebubbles.messaging');
+  int _batterySaver = -1;
+  int _batteryPercent = -1;
+  int _powerAt = -1;
+  int _powerEpoch = 0;
+
+  // Snapshot only at mount/resume: never request from input, build, layout or paint.
+  Future<void> _refreshPower() async {
+    final epoch = ++_powerEpoch;
+    _batterySaver = _batteryPercent = _powerAt = -1;
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    final requestedAt = ComposerDiagnostics.instance.clock.elapsedMilliseconds;
+    try {
+      final value = await _powerChannel
+          .invokeMethod<Object?>('composer-power-snapshot')
+          .timeout(const Duration(seconds: 2));
+      if (!mounted || epoch != _powerEpoch) return;
+      if (value is List && value.length == 2) {
+        final saver = value[0];
+        final percent = value[1];
+        _batterySaver = saver is int && (saver == 0 || saver == 1) ? saver : -1;
+        _batteryPercent = percent is int && percent >= 0 && percent <= 100 ? percent : -1;
+        if (_batterySaver != -1 || _batteryPercent != -1) _powerAt = requestedAt;
+      }
+    } catch (_) {
+      // Optional evidence only. Missing/older native bridge, failure or timeout stays unknown.
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_refreshPower());
+    } else {
+      ++_powerEpoch;
+      _batterySaver = _batteryPercent = _powerAt = -1;
+    }
+  }
+
   final _key = GlobalKey();
   Timer? _timer;
   int _events = 0;
@@ -30,6 +71,8 @@ class _ComposerProbeState extends State<ComposerProbe> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    unawaited(_refreshPower());
     widget.controller.addListener(_input);
     widget.focusNode?.addListener(_focus);
     _queue(8);
@@ -108,6 +151,9 @@ class _ComposerProbeState extends State<ComposerProbe> {
       paintAge: root is _PaintProbe && root.lastPaint >= 0 ? ring.clock.elapsedMilliseconds - root.lastPaint : -1,
       truncated: visited >= 64 || spans >= 128 ? 1 : 0,
       changes: _changes,
+      batterySaver: _batterySaver,
+      batteryPercent: _batteryPercent,
+      powerAge: _powerAt < 0 ? -1 : ring.clock.elapsedMilliseconds - _powerAt,
     );
     _events = 0;
     _changes = 0;
@@ -115,6 +161,8 @@ class _ComposerProbeState extends State<ComposerProbe> {
 
   @override
   void dispose() {
+    ++_powerEpoch;
+    WidgetsBinding.instance.removeObserver(this);
     _timer?.cancel();
     widget.controller.removeListener(_input);
     widget.focusNode?.removeListener(_focus);

@@ -1,20 +1,20 @@
-# Local composer diagnostics v1
+# Local composer diagnostics v2
 
 This is evidence collection, not a fix or a reproduction of the blank-field/Gboard issue.
 
 ## Retrieval and retention
 
 Settings > Troubleshooting > export app logs (existing ZIP action) includes
-`composer-diagnostics-v1.json`. No ADB is required. This is a separate archive
+`composer-diagnostics-v2.json`. No ADB is required. This is a separate archive
 member, not messages appended to the general logger. The exporter runs on the
 UI isolate, where the ring lives; exporting from another isolate would be empty.
 The existing app logs alongside this member are NOT guaranteed content-free:
 for example, existing mention matching logs include the query. Review/redact
 those separately before sharing. This instrumentation introduces no text logs.
 
-Always-on process-local FIFO: newest 128 rows, each exactly 13 clamped integers
+Always-on process-local FIFO: newest 128 rows, each exactly 16 clamped integers
 (-1..2147483647). No strings/identifiers, controller/span objects or text snapshots
-are retained. JSON is under 20 KiB even at maximum numeric widths. Nothing is
+are retained. JSON is at most 20,865 UTF-8 bytes at maximum numeric widths. Nothing is
 written to disk until the user exports. Restart loses evidence; Clear Logs clears
 this ring too. Previously exported ZIPs/share destinations follow existing retention
 and are not revoked by Clear Logs. No network calls/automatic uploads are added.
@@ -36,7 +36,9 @@ creation; 3 selection extent (-1 invalid); 4 composing-active flag; 5 focus flag
 7/8 RenderEditable width/height rounded logical pixels; 9 minimum known effective
 text-span alpha (0..255, -1 unknown); 10 milliseconds since the surrounding proxy's
 last completed paint call (-1 never observed); 11 traversal limit reached;
-12 coalesced event count. Unknown/unavailable values are -1. Send rows only supply
+12 coalesced event count; 13 Android Battery Saver (0 off, 1 on);
+14 battery percentage (0..100); 15 power snapshot age in milliseconds, measured
+from request start. Unknown/unavailable values are -1. Send rows only supply
 event/length/time; other fields have defaults and are not a layout snapshot.
 
 ## Cost and lifecycle
@@ -54,6 +56,24 @@ The proxy reads a stopwatch after its normal paint; no frame callbacks, repaint
 requests, forced GC, screenshots, persistent timing listeners or new repaint
 boundaries. Timers/listeners are cancelled/removed on replacement and dispose.
 Records survive disposal for export, but do not retain the disposed field.
+
+## Power snapshot policy
+
+Only mount and app resume request a two-number snapshot through the existing Android
+method channel. No battery dependency, new permission, retained native receiver,
+broadcast subscription, per-keystroke request or periodic/background polling is added.
+PowerManager.isPowerSaveMode is read independently of battery percentage (from the
+sticky ACTION_BATTERY_CHANGED intent with a null receiver). This is Battery Saver,
+NOT Doze/device-idle state, charging status, or a low-percentage heuristic.
+
+Each probe caches only two integers and a monotonic request timestamp. A two-second
+one-shot timeout bounds waiting; failures, unsupported/non-Android platforms, invalid
+values and pending requests stay unknown. Lifecycle departure invalidates the cache
+and late responses; disposal removes the lifecycle observer and rejects late results.
+Power updates do not schedule frames or add ring rows. Existing sampling copies the
+cache; send-intent rows keep unknown power fields. The cache may become stale while
+remaining foregrounded (including an in-place Saver toggle); inspect snapshot age.
+This deliberately sparse policy does not promise to capture every Saver transition.
 
 ## Interpretation and limits
 

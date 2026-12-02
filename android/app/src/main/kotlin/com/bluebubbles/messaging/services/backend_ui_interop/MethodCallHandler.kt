@@ -109,6 +109,20 @@ class MethodCallHandler {
                 MainActivity.setDartReady(true, context)
                 result.success(null)
             }
+            "composer-power-snapshot" -> {
+                // No permission or retained receiver: null receiver reads the sticky battery intent.
+                val saver = try {
+                    val power = context.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+                    power?.let { if (it.isPowerSaveMode) 1 else 0 } ?: -1
+                } catch (_: Exception) { -1 }
+                val percent = try {
+                    val battery = context.registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
+                    val level = battery?.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1) ?: -1
+                    val scale = battery?.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1) ?: -1
+                    if (level >= 0 && scale > 0 && level <= scale) (level.toLong() * 100 / scale).toInt() else -1
+                } catch (_: Exception) { -1 }
+                result.success(listOf(saver, percent))
+            }
             "opening-done" -> {
                 (context as? MainActivity)?.endOpening()
                 result.success(null)

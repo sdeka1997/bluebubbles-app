@@ -235,7 +235,7 @@ class BaseLogger {
         await encoder.addFile(File(logPath));
       }
       final diagnostics = utf8.encode(ComposerDiagnostics.instance.exportJson());
-      encoder.addArchiveFile(ArchiveFile('composer-diagnostics-v1.json', diagnostics.length, diagnostics));
+      encoder.addArchiveFile(ArchiveFile('composer-diagnostics-v2.json', diagnostics.length, diagnostics));
       await encoder.close();
 
       return zippedLogFile.path;
