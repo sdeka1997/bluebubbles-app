@@ -378,8 +378,10 @@ class ConversationTextFieldState extends CustomState<ConversationTextField, void
         if (text.contains(MentionTextEditingController.escapingChar)) {
           return showSnackbar("Error", "Mentions are not allowed in scheduled messages!", type: SnackbarType.error);
         }
-        showDialog(
+        final navigator = Navigator.of(context, rootNavigator: true);
+        final progress = DialogRoute<void>(
           context: context,
+          themes: InheritedTheme.capture(from: context, to: navigator.context),
           builder: (BuildContext context) {
             return AlertDialog(
               backgroundColor: context.theme.colorScheme.surfaceContainerHighest,
@@ -399,16 +401,25 @@ class ConversationTextFieldState extends CustomState<ConversationTextField, void
             );
           },
         );
-        final response = await HttpSvc.message.createScheduled(chat.guid, text, date.toUtc(), {"type": "once"});
-        if (!mounted) return;
-        Navigator.of(context).pop();
-        if (response.statusCode == 200 && response.data != null) {
-          showSnackbar("Notice", "Message scheduled successfully for ${buildFullDate(date)}");
-        } else {
-          Logger.error("Scheduled message error: ${response.statusCode}");
-          Logger.error(response.data);
-          showSnackbar("Error", "Something went wrong!", type: SnackbarType.error);
+        unawaited(navigator.push(progress));
+        try {
+          final response = await HttpSvc.message.createScheduled(chat.guid, text, date.toUtc(), {"type": "once"});
+          if (!mounted) return;
+          if (response.statusCode == 200 && response.data != null) {
+            showSnackbar("Notice", "Message scheduled successfully for ${buildFullDate(date)}");
+          } else {
+            Logger.error("Scheduled message error: ${response.statusCode}");
+            showSnackbar("Error", "Something went wrong!", type: SnackbarType.error);
+            return;
+          }
+        } catch (error, stack) {
+          Logger.error("Could not schedule message", error: error, trace: stack);
+          if (mounted) showSnackbar("Error", "Could not schedule message. Your draft was kept.", type: SnackbarType.error);
           return;
+        } finally {
+          // Remove only this request's progress route. It may have been dismissed
+          // already, or another route may now be above it; never pop that route.
+          if (navigator.mounted && progress.isActive) navigator.removeRoute(progress);
         }
       } else {
         if (text.isEmpty &&
