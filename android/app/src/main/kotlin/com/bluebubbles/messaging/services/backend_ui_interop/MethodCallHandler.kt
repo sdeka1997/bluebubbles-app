@@ -109,6 +109,10 @@ class MethodCallHandler {
                 MainActivity.setDartReady(true, context)
                 result.success(null)
             }
+            "composer-editor-snapshot" -> {
+                val root = (context as? android.app.Activity)?.window?.decorView
+                result.success(com.bluebubbles.messaging.ComposerEditorSnapshot.capture(root))
+            }
             "composer-power-snapshot" -> {
                 // No permission or retained receiver: null receiver reads the sticky battery intent.
                 val saver = try {

@@ -97,3 +97,50 @@ No message/clipboard contents, contact/participant IDs, key names, screenshots,
 platform InputConnection payloads, or server identifiers are added by this feature.
 Lengths, selection positions and timing are metadata and should still be treated
 as private. Host tests do not establish native Gboard behavior or phone overhead.
+
+## Sparse native editor boundary (`composer-editor-v1.json`)
+
+Additional independent FIFO: 64 rows of exactly 22 integers (-1..2147483647),
+maximum 15617 bytes. Export and Clear Logs include both rings; v2 is unchanged.
+No content, target/client IDs, addresses, raw object hashes, key events or
+InputConnection payloads. Four native weak-reference slots retain only the last
+observed connection/editable/plugin/view, with saturating anonymous generations.
+Zero generation means absent; -1 unknown. Generations identify consecutive observed
+objects only (not durable identity), never contacts. No strong editor retention.
+
+Requests occur only on mount/rebind (bit 1), focus notification (2), accepted main
+TextField onTap (4), and resume (8), coalesced in a fixed 100ms window. No requests
+from controller notifications, pointer-down, periodic sampling, paint or frames.
+Initial lifecycle must be resumed; inactive or unknown (null) mounts wait for resume.
+This native-editor gate does not change the separate mount/resume power policy.
+One request at a time per probe; two-second timeout. Departure/rebind/disposal
+invalidates pending replies. No focus/show/restart/createInputConnection calls,
+engine patch, native method interception or batching changes. Focus notifications
+can include focus-property changes, not just focus acquisition. Accepted tap uses
+existing TextField.onTap semantics; it does not change onTapAlwaysCalled.
+
+Indices: 0 request-start time on the same monotonic clock as v2; 1 event mask;
+2 Flutter hasFocus; 3 canRequestFocus; 4 primaryFocus is this node;
+5 hasPrimaryFocus. Missing probe node gives -1, not false.
+Native fields (6..21): status; attached; window focus; view self-focus;
+target enum (0 none, 1 framework, 2 virtual display, 3 physical display);
+configuration present; restart pending; adapter batch depth; editable batch depth;
+notification depth; connection generation; editable generation; plugin generation;
+view generation; plugin-view match; traversal exhausted.
+Status: 0 read succeeded, 1 no FlutterView found, 2 reflection/schema failure,
+3 wrong thread, 4 plugin absent. Missing/old bridge/timeout/malformed response gives
+all native fields -1. Reflection failure clears private-field results to unknown.
+
+Native snapshot runs on Android's main thread, searches at most 64 view nodes and
+16 superclass levels. There are no native subscriptions. This observes current
+connection lifecycle state and replacement between sparse observations, NOT every
+begin/end/close event or causal close ordering. A stable editable generation with
+positive depth while replacement adapter depth is zero is evidence consistent
+with a batch leak, not proof of cause. Legal in-progress batches are possible.
+Dart flags precede asynchronous native capture; v2 and native rows are correlated
+by request time, not an atomic frame snapshot; concurrent composers remain ambiguous.
+
+Release/R8 may rename private fields/classes: explicit unknown is intentional;
+no broad keep rules or engine retention/behavior changes are introduced. A phone
+snapshot and minified-release reflection success remain unverified. Host native
+checks use the pinned embedding with API35 Robolectric; no phone installation.

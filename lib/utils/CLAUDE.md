@@ -17,6 +17,7 @@ Advanced color space math for theme generation — not for direct use in widgets
 - `api_payload_parser.dart` — deserializes server API event envelopes into typed objects
 
 ## Standalone Utils
+- `composer_editor_diagnostics.dart` — numeric-only sparse native editor ring, exported separately from v2 composer samples
 - `string_utils.dart` — string manipulation (trim, case conversion, etc.)
 - `file_utils.dart` — file I/O wrappers (copy, delete, exists)
 - `crypto_utils.dart` — hashing and encryption

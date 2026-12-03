@@ -40,7 +40,9 @@ Inline editing is not included.
 `helpers/composer_probe.dart` samples the main message field into the numeric-only
 128-row `utils/composer_diagnostics.dart` ring. App log ZIP export includes a separate
 v2 JSON member, including cached mount/resume Android power snapshots; nothing is
-sent to general logs per keystroke. No power polling or native subscriptions. See
+sent to general logs per keystroke. Sparse editor-boundary snapshots add a separate
+64-row `composer-editor-v1.json` member on mount/focus/accepted tap/resume.
+No power polling or native subscriptions. See
 `docs/COMPOSER_DIAGNOSTICS.md` for schema, bounds, privacy and paint/IME limitations.
 
 ## Controller

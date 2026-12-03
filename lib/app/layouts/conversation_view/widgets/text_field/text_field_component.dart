@@ -61,6 +61,7 @@ class TextFieldComponent extends StatefulWidget {
 }
 
 class TextFieldComponentState extends State<TextFieldComponent> {
+  final _composerProbeKey = GlobalKey<ComposerProbeState>();
   late ConversationViewController? controller;
   late final FocusNode? focusNode;
   late final RecorderController? recorderController;
@@ -298,6 +299,7 @@ class TextFieldComponentState extends State<TextFieldComponent> {
                       final chatState = chat == null ? null : ChatsSvc.getChatState(chat!.guid);
                       final chatTitle = chat == null ? null : (chatState?.title.value ?? chat!.getTitle());
                       return ComposerProbe(
+                        key: _composerProbeKey,
                         controller: txtController,
                         focusNode: controller?.focusNode ?? focusNode,
                         child: TextField(
@@ -466,6 +468,7 @@ class TextFieldComponentState extends State<TextFieldComponent> {
                           );
                         },
                         onTap: () {
+                          _composerProbeKey.currentState?.acceptedTap();
                           HapticFeedback.selectionClick();
                         },
                         onSubmitted: (String value) {

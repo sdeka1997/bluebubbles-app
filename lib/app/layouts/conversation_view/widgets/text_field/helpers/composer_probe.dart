@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:bluebubbles/utils/composer_editor_diagnostics.dart';
 import 'package:bluebubbles/utils/composer_diagnostics.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/foundation.dart';
@@ -12,10 +13,57 @@ class ComposerProbe extends StatefulWidget {
   final FocusNode? focusNode;
   final Widget child;
   @override
-  State<ComposerProbe> createState() => _ComposerProbeState();
+  State<ComposerProbe> createState() => ComposerProbeState();
 }
 
-class _ComposerProbeState extends State<ComposerProbe> with WidgetsBindingObserver {
+class ComposerProbeState extends State<ComposerProbe> with WidgetsBindingObserver {
+  Timer? _nativeTimer;
+  int _nativeEpoch = 0;
+  int _nativeEvents = 0;
+  bool _nativeBusy = false;
+  late bool _foreground;
+
+  // Coalesce only explicit boundary events; controller edits never reach this path.
+  void acceptedTap() => _queueNative(4);
+  void _queueNative(int event) {
+    if (!_foreground || kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    _nativeEvents |= event;
+    _nativeTimer ??= Timer(const Duration(milliseconds: 100), _captureNative);
+  }
+
+  Future<void> _captureNative() async {
+    _nativeTimer = null;
+    if (!mounted || !_foreground || _nativeBusy) return;
+    _nativeBusy = true;
+    final epoch = _nativeEpoch;
+    final events = _nativeEvents;
+    _nativeEvents = 0;
+    final node = widget.focusNode;
+    final flutter = <int>[
+      ComposerDiagnostics.instance.clock.elapsedMilliseconds, events,
+      node == null ? -1 : (node.hasFocus ? 1 : 0),
+      node == null ? -1 : (node.canRequestFocus ? 1 : 0),
+      node == null ? -1 : (identical(FocusManager.instance.primaryFocus, node) ? 1 : 0),
+      node == null ? -1 : (node.hasPrimaryFocus ? 1 : 0),
+    ];
+    Object? result;
+    try {
+      result = await _powerChannel.invokeMethod<Object?>('composer-editor-snapshot').timeout(const Duration(seconds: 2));
+    } catch (_) { /* Optional evidence: unknown, never repair the editor. */ }
+    if (mounted && _foreground && epoch == _nativeEpoch) {
+      ComposerEditorDiagnostics.instance.record(flutter, result);
+    }
+    _nativeBusy = false;
+    if (mounted && _foreground && _nativeEvents != 0) _queueNative(0);
+  }
+
+  void _invalidateNative() {
+    ++_nativeEpoch;
+    _nativeTimer?.cancel();
+    _nativeTimer = null;
+    _nativeEvents = 0;
+  }
+
   static const _powerChannel = MethodChannel('com.bluebubbles.messaging');
   int _batterySaver = -1;
   int _batteryPercent = -1;
@@ -47,7 +95,10 @@ class _ComposerProbeState extends State<ComposerProbe> with WidgetsBindingObserv
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    _foreground = state == AppLifecycleState.resumed;
+    _invalidateNative();
     if (state == AppLifecycleState.resumed) {
+      _queueNative(8);
       unawaited(_refreshPower());
     } else {
       ++_powerEpoch;
@@ -60,7 +111,10 @@ class _ComposerProbeState extends State<ComposerProbe> with WidgetsBindingObserv
   int _events = 0;
   int _changes = 0;
   void _input() => _queue(1);
-  void _focus() => _queue(2);
+  void _focus() {
+    _queue(2);
+    _queueNative(2);
+  }
   void _queue(int event) {
     _events |= event;
     _changes = (_changes + 1).clamp(0, 2147483647);
@@ -71,8 +125,11 @@ class _ComposerProbeState extends State<ComposerProbe> with WidgetsBindingObserv
   @override
   void initState() {
     super.initState();
+    // Null means lifecycle is not known yet: wait for an explicit resume.
+    _foreground = WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
     WidgetsBinding.instance.addObserver(this);
     unawaited(_refreshPower());
+    _queueNative(1);
     widget.controller.addListener(_input);
     widget.focusNode?.addListener(_focus);
     _queue(8);
@@ -82,6 +139,8 @@ class _ComposerProbeState extends State<ComposerProbe> with WidgetsBindingObserv
   void didUpdateWidget(ComposerProbe oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller || oldWidget.focusNode != widget.focusNode) {
+      _invalidateNative();
+      _queueNative(1);
       oldWidget.controller.removeListener(_input);
       oldWidget.focusNode?.removeListener(_focus);
       _timer?.cancel();
@@ -161,6 +220,7 @@ class _ComposerProbeState extends State<ComposerProbe> with WidgetsBindingObserv
 
   @override
   void dispose() {
+    _invalidateNative();
     ++_powerEpoch;
     WidgetsBinding.instance.removeObserver(this);
     _timer?.cancel();

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:bluebubbles/utils/composer_editor_diagnostics.dart';
 import 'dart:async';
 import 'dart:io';
 import 'package:archive/archive_io.dart';
@@ -18,6 +19,7 @@ void main() {
     const channel = MethodChannel('com.bluebubbles.messaging');
     var calls = 0;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'composer-editor-snapshot') return null;
       expect(call.method, 'composer-power-snapshot');
       calls++;
       return [calls == 1 ? 1 : 0, calls == 1 ? 87 : 5];
@@ -73,6 +75,7 @@ void main() {
       final pending = Completer<Object?>();
       var calls = 0;
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'composer-editor-snapshot') return null;
         calls++;
         if (mode == 'missing') throw MissingPluginException();
         if (mode == 'error') throw PlatformException(code: 'unavailable');
@@ -160,6 +163,8 @@ void main() {
       await File('${fs.logsPath}/test.log').writeAsString('fixture');
       ComposerDiagnostics.instance.clear();
       ComposerDiagnostics.instance.record(event: 16, length: 42, batterySaver: 1, batteryPercent: 87, powerAge: 9);
+      ComposerEditorDiagnostics.instance.clear();
+      ComposerEditorDiagnostics.instance.record([1, 2, 1, 1, 1, 1], List<int>.filled(16, 0));
       final path = await logger.compressLogs();
       final archive = ZipDecoder().decodeBytes(await File(path).readAsBytes());
       final entry = archive.findFile('composer-diagnostics-v2.json')!;
@@ -167,7 +172,10 @@ void main() {
       expect(exported[1], 42);
       expect(exported.sublist(13), [1, 87, 9]);
       expect(archive.findFile('composer-diagnostics-v1.json'), isNull);
+      final editor = archive.findFile('composer-editor-v1.json')!;
+      expect(jsonDecode(utf8.decode(editor.content as List<int>)), hasLength(1));
       logger.clearLogs();
+      expect(jsonDecode(ComposerEditorDiagnostics.instance.exportJson()), isEmpty);
       expect(jsonDecode(ComposerDiagnostics.instance.exportJson()), isEmpty);
     } finally {
       await GetIt.I.reset();
