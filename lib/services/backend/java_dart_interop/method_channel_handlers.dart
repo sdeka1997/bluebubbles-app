@@ -51,6 +51,7 @@ class MethodChannelHandlers {
       MethodChannelInboundMethods.scheduledMessageError: _handleScheduledMessageError,
       MethodChannelInboundMethods.replyChat: _handleReplyChat,
       MethodChannelInboundMethods.markChatRead: _handleMarkChatRead,
+      MethodChannelInboundMethods.archiveChat: _handleArchiveChat,
       MethodChannelInboundMethods.chatReadStatusChanged: _handleChatReadStatusChanged,
       MethodChannelInboundMethods.chatDeleted: _handleChatDeleted,
       MethodChannelInboundMethods.messageDeleted: _handleRecoverableMessageEvent,
@@ -340,6 +341,22 @@ class MethodChannelHandlers {
     );
     Logger.info('Updated recent reply cache to ${PrefsSvc.messaging.getRecentReplyRaw()}');
 
+    return _ok();
+  }
+
+  Future<bool> _handleArchiveChat(MethodCall _, Map<String, dynamic>? arguments) async {
+    final guid = arguments?['chatGuid'];
+    if (guid is! String || guid.isEmpty) return _retry();
+    await Database.waitForInit();
+    final chat = await MessagingStore.current.shownChatByGuid(guid);
+    if (chat == null || chat.id == null) return _retry();
+    // Same local archive semantics as the chat list: unpin, but do not mark
+    // read, send a read receipt, delete messages, or contact the server.
+    if (service.headless || !GetIt.I.isRegistered<ChatsService>()) {
+      await chat.toggleArchivedAsync(true);
+    } else {
+      await ChatsSvc.setChatArchived(chat, true);
+    }
     return _ok();
   }
 

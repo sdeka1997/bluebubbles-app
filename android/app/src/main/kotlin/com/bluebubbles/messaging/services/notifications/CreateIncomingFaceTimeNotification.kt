@@ -84,6 +84,7 @@ class CreateIncomingFaceTimeNotification: MethodCallHandlerImpl() {
             notificationId + Constants.pendingIntentDeclineFaceTimeOffset,
             Intent(context, InternalIntentReceiver::class.java)
                 .putExtra("notificationId", notificationId)
+                .putExtra("tag", Constants.newFaceTimeNotificationTag)
                 .setType("DeleteNotification"),
             PendingIntent.FLAG_IMMUTABLE
         )

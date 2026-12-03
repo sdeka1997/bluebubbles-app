@@ -33,8 +33,10 @@ class DeleteNotificationHandler: MethodCallHandlerImpl() {
         val notificationManager = context.getSystemService(NotificationManager::class.java)
 
         try {
-            // Get the notification by ID
-            val notification = notificationManager.activeNotifications.firstOrNull { it.id == notificationId }
+            // Android notification identity is the (tag, ID) pair; null is an exact tag, not a wildcard.
+            val notification = notificationManager.activeNotifications.firstOrNull {
+                it.id == notificationId && it.tag == tag
+            }
 
             // If it's null, we can't cancel it.
             // Return true cuz there wasn't technically an issue.

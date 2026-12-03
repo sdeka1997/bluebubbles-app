@@ -11,7 +11,7 @@ class ChatActions {
   static Future<void> clearNotificationForChat(dynamic data) async {
     if (kIsDesktop || kIsWeb) return;
     final chatId = data['chatId'] as int;
-    await MethodChannelSvc.actions.deleteNotification(notificationId: chatId, tag: 'new_message');
+    await MethodChannelSvc.actions.deleteNotification(notificationId: chatId, tag: NotificationsService.NEW_MESSAGE_TAG);
   }
 
   static Future<void> markAllChatsRead(dynamic data) async {

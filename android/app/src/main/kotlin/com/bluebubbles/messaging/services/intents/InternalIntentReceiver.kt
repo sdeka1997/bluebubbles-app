@@ -44,6 +44,23 @@ class InternalIntentReceiver: BroadcastReceiver() {
                 DeleteNotificationHandler().deleteNotification(context, notificationId, tag)
                 DartWorkManager.createWorker(context, intent.type!!, hashMapOf("chatGuid" to chatGuid)) {}
             }
+            "ArchiveChat" -> {
+                val chatGuid = intent.getStringExtra("chatGuid")
+                val messageGuid = intent.getStringExtra("messageGuid")
+                if (chatGuid.isNullOrEmpty() || messageGuid.isNullOrEmpty() ||
+                    !intent.hasExtra("notificationId")) return
+                // Completion belongs to the durable worker, not this receiver's
+                // in-memory callback (which is lost when the process dies).
+                DartWorkManager.createWorker(context, "ArchiveChat", hashMapOf(
+                    "chatGuid" to chatGuid,
+                    "messageGuid" to messageGuid,
+                    "notificationId" to intent.getIntExtra("notificationId", 0),
+                    "tag" to intent.getStringExtra("tag")
+                )) { succeeded ->
+                    if (!succeeded) PersistentLog.e(context, Constants.logTag,
+                        "Archive failed; notification retained for retry")
+                }
+            }
             "ReplyChat" -> {
                 val notificationId: Int = intent.getIntExtra("notificationId", 0)
                 val chatGuid: String? = intent.getStringExtra("chatGuid")

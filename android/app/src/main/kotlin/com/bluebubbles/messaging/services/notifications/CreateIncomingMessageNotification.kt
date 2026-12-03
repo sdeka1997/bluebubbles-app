@@ -49,9 +49,6 @@ class CreateIncomingMessageNotification: MethodCallHandlerImpl() {
         val contactName: String = call.argument("contact_name")!!
         val contactIcon: ByteArray? = call.argument("contact_avatar")
         val contactBitmap = if ((contactIcon?.size ?: 0) == 0) null else Utils.getAdaptiveIconFromByteArray(contactIcon!!)
-        // reaction settings
-        val showReactionAction: Boolean = call.argument("show_reaction_action") ?: false
-        val reactionType: String = call.argument("reaction_type") ?: "like"
         // joins the drawer without sound, vibration or heads-up (arrived while the chat list was on screen)
         val silent: Boolean = call.argument("silent") ?: false
 
@@ -161,21 +158,19 @@ class CreateIncomingMessageNotification: MethodCallHandlerImpl() {
             .addRemoteInput(RemoteInput.Builder("text_reply").setLabel("Reply").build())
             .build()
 
-        // intent and action for 'like'
-        val likeIntent = PendingIntent.getBroadcast(
+        // A distinct immutable intent; legacy reaction preferences remain stored,
+        // but new notifications always use the local Archive action.
+        val archiveIntent = PendingIntent.getBroadcast(
             context,
-            notificationId + 1, // offset by 1 to avoid conflicts
+            notificationId,
             Intent(context, InternalIntentReceiver::class.java)
                 .putExtras(extras)
                 .putExtra("notificationId", notificationId)
-                .putExtra("messageText", messageText)
-                .putExtra("reactionType", reactionType)
-                .setType("LikeMessage"),
-            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                .setType("ArchiveChat"),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val likeActionTitle = if (reactionType == "love") "Love" else "Like"
-        val likeAction = NotificationCompat.Action.Builder(0, likeActionTitle, likeIntent)
-            .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_THUMBS_UP)
+        val archiveAction = NotificationCompat.Action.Builder(0, "Archive", archiveIntent)
+            .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_ARCHIVE)
             .setShowsUserInterface(false)
             .build()
 
@@ -208,21 +203,15 @@ class CreateIncomingMessageNotification: MethodCallHandlerImpl() {
             .setColor(4888294)
             .addAction(markAsReadAction)
             .addAction(replyAction)
+            .addAction(archiveAction)
             .addPerson(sender)
             .addExtras(extras)
-
-        // Conditionally add reaction action if enabled
-        if (showReactionAction) {
-            notificationBuilder.addAction(likeAction)
-        }
 
         // Build wearable extender
         val wearableExtender = NotificationCompat.WearableExtender()
             .addAction(markAsReadAction)
             .addAction(replyAction)
-        if (showReactionAction) {
-            wearableExtender.addAction(likeAction)
-        }
+            .addAction(archiveAction)
         notificationBuilder.extend(wearableExtender)
 
         // Only set bubble metadata on Android 11+ (API 29+) where it's supported

@@ -1,0 +1,47 @@
+buildscript {
+ repositories { mavenCentral(); google(); gradlePluginPortal() }
+ dependencies { classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.22' }
+}
+plugins { id 'java' }
+apply plugin: 'org.jetbrains.kotlin.jvm'
+repositories { mavenCentral(); google() }
+configurations { aarDeps }
+configurations.configureEach { exclude group: 'org.jetbrains.kotlin', module: 'kotlin-script-runtime' }
+configurations.matching { it.name.startsWith('kotlinCompilerPluginClasspath') }.configureEach { exclude group: 'org.jetbrains.kotlin', module: 'kotlin-scripting-compiler-embeddable' }
+def flutter = System.getenv('HOME') + '/BlueBubbles-Alpha-Build/toolchain/flutter'
+dependencies {
+ implementation files(flutter + '/bin/cache/artifacts/engine/android-arm64/flutter.jar')
+ compileOnly files(System.getenv('HOME') + '/Library/Android/sdk/platforms/android-35/android.jar')
+ testImplementation 'org.robolectric:android-all:15-robolectric-12650502'
+ implementation 'androidx.annotation:annotation:1.9.1'
+ testImplementation 'junit:junit:4.13.2'
+ testImplementation 'org.robolectric:robolectric:4.14.1'
+ testImplementation 'org.mockito:mockito-core:4.11.0'
+ aarDeps 'androidx.test:monitor:1.7.2@aar'
+ aarDeps 'androidx.test.espresso:espresso-idling-resource:3.6.1@aar'
+ aarDeps 'androidx.core:core:1.15.0@aar'
+ aarDeps 'androidx.window:window:1.2.0@aar'
+ aarDeps 'androidx.window:window-java:1.2.0@aar'
+ implementation 'org.jetbrains.kotlin:kotlin-stdlib:1.9.22'
+}
+tasks.register('extractAars') {
+ doLast { configurations.aarDeps.files.each { f -> copy { from zipTree(f); include 'classes.jar'; filePermissions { unix('0644') }; into "${buildDir}/aar/${f.name}" } } }
+}
+// Default runs shipped pinned flutter.jar; -Pbalanced overlays only the corrected adapter.
+if (!project.hasProperty('balanced')) {
+ sourceSets.test.java.exclude '**/InputConnectionAdaptor.java'
+}
+compileKotlin.dependsOn extractAars
+sourceSets.main.compileClasspath += fileTree("${buildDir}/aar") { include '**/*.jar' }
+sourceSets.main.runtimeClasspath += fileTree("${buildDir}/aar") { include '**/*.jar' }
+compileTestJava.dependsOn extractAars
+sourceSets.test.compileClasspath += fileTree("${buildDir}/aar") { include '**/*.jar' }
+sourceSets.test.runtimeClasspath += fileTree("${buildDir}/aar") { include '**/*.jar' }
+test {
+ maxHeapSize = '1024m'; maxParallelForks = 1
+ systemProperty 'robolectric.dependency.repo.url', 'https://repo.maven.apache.org/maven2'
+ testLogging { events 'passed', 'failed', 'skipped'; showStandardStreams = true; exceptionFormat = 'full' }
+}
+compileJava { options.release = 17 }
+compileTestJava { options.release = 17 }
+compileKotlin { kotlinOptions.jvmTarget = "17" }

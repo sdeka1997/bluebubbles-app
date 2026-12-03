@@ -1,6 +1,8 @@
 package com.bluebubbles.messaging.services.backend_ui_interop
 
+import android.app.NotificationManager
 import android.content.Context
+import com.bluebubbles.messaging.services.notifications.DeleteNotificationHandler
 import androidx.concurrent.futures.CallbackToFutureAdapter
 import androidx.core.app.NotificationCompat
 import androidx.work.ForegroundInfo
@@ -113,6 +115,26 @@ class DartWorker(context: Context, workerParams: WorkerParameters): ListenableWo
             }
 
             val result = runWork(method, data)
+            if (method == "ArchiveChat" && result is Result.Success) {
+                try {
+                    val payload = com.google.gson.JsonParser.parseString(data).asJsonObject
+                    val notificationId = payload.get("notificationId").asInt
+                    val chatGuid = payload.get("chatGuid").asString
+                    val messageGuid = payload.get("messageGuid").asString
+                    val tag = payload.get("tag").takeUnless { it == null || it.isJsonNull }?.asString
+                    val manager = applicationContext.getSystemService(NotificationManager::class.java)
+                    // A newer arrival must not be dismissed by an older archive job.
+                    val matching = manager.activeNotifications.any {
+                        it.id == notificationId && it.tag == tag &&
+                            it.notification.extras.getString("chatGuid") == chatGuid &&
+                            it.notification.extras.getString("messageGuid") == messageGuid
+                    }
+                    if (matching) DeleteNotificationHandler().deleteNotification(applicationContext, notificationId, tag)
+                } catch (e: Exception) {
+                    PersistentLog.e(applicationContext, Constants.logTag,
+                        "Archived chat but could not dismiss notification; retaining it", e)
+                }
+            }
             // A retry re-runs this same worker and re-reads the payload, so the spill file
             // can only be removed once the work is finished for good.
             if (result !is Result.Retry) DartWorkManager.deletePayload(applicationContext, payloadPath)

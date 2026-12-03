@@ -10,6 +10,7 @@ abstract class MethodChannelInboundMethods {
   static const String scheduledMessageError = 'scheduled-message-error';
   static const String replyChat = 'ReplyChat';
   static const String markChatRead = 'MarkChatRead';
+  static const String archiveChat = 'ArchiveChat';
   static const String chatReadStatusChanged = 'chat-read-status-changed';
   static const String chatDeleted = 'chat-deleted';
   static const String messageDeleted = 'message-deleted';
