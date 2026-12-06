@@ -165,6 +165,7 @@ class ActionHandler extends GetxService {
               front: !useQueue);
         }
         return;
+      case "message-send-error":
       case "updated-message":
         if (!isNullOrEmpty(data)) {
           final payload = ServerPayload.fromJson(data);

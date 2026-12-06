@@ -1,0 +1,40 @@
+# Truthful send-status app patch (unpublished)
+
+## NEW
+- Nullable `Message.isSent` serialized through maps (including isolate copies), SQLite nullable `is_sent`, schema v9 and generated Drift model. Missing legacy values remain unknown; save, replace, batch upsert and merge retain known values.
+- `Message.sendStatus`: incoming received; read/delivery override error; explicit error fails; true is sent (not delivered); false is pending; non-temp GUID alone is unknown. Temporary local rows remain pending. Retry GUID generation resets prior send evidence.
+- MessageState construction, full updates and direct receipt/error updates use that rule. Receipt-tier selection no longer treats creation time as send proof.
+- DeliveredIndicator force-show renders Unknown/Sending/Sent from evidence and no longer excludes pending labels on group/iOS. Failure precedes the debounced sending shadow.
+- Outgoing HTTP reconciliation now decides, merges, removes the stale temporary row and reads the accepted real row within the existing SQLite `Db.write` lock. Both bubble and latest-chat updates receive that accepted row. This intentionally uses the already-open store directly rather than opening an IPC write inside the transaction.
+
+## REUSED
+Existing nullable-map transport, SQLite row mappers, Message.supersedes late-error precedence, incoming persisted-state dispatch, MessageState reactivity and send animation debounce. No composer, queue, attachment-transfer state or pendingSend ownership changes.
+
+## Tests / evidence
+`test/services/backend/truthful_send_status_test.dart` exercises JSON/SQLite persistence, nullable migration/reopen, old-payload retention, batch retention, evidence matrix, direct reactive updates, retry evidence reset, receipt tier, mounted real DeliveredIndicator and the real outgoing matcher with SQLite and controlled MessagesService dispatch.
+RED logs cover missing map field, same-date sent comparator, reactive matrix, stale HTTP UI dispatch, mounted false Sent, batch/merge retention, receipt tier and direct confirmation refresh. Air `/tmp/truthful-*.log`; copied to halo `~/.hermes/work/`.
+Latest review-blocker run: **270 passed** across all `test/database/sqlite` and truthful_send_status, late_message_error, outgoing_send_race, outgoing_confirmed_failure, delayed_confirmation_rows, incoming_push_copy and incoming_group_photo_state. Targeted analyzer on all eight touched Dart files: **no issues found**. Air log: `/tmp/truthful-blockers-final.log`. Existing negative-path logs and Drift simultaneous-database debug warnings remain.
+
+## Review-blocker fixes
+- `generateTempGuid` clears Apple evidence to null; local pending remains owned by the temp GUID. Temp-to-real SQLite and mounted-state replacement also discard old-client local false values. Missing/null legacy acknowledgements become Unknown, while existing real-row evidence remains preserved.
+- `accepted_message.dart` extracts the existing outgoing reconciliation rule into one small shared function. Incoming and HTTP comparison, replacement, cleanup and hydrated readback now share `Db.write` and its nested transaction zone. This is a bounded consolidation, not a new storage/transport architecture.
+- Outgoing success callbacks receive the accepted hydrated row, including reaction-parent updates. Attachment completion no longer dispatches raw server message status between attachment repairs. Latest-chat reconciliation handles both temp and already-promoted real GUIDs.
+- Reaction fallback tint uses the same evidence-based pending status, including real GUIDs; incoming reactions retain their received coloring.
+- Observed RED→GREEN: absent/null legacy acknowledgement stuck pending; old persisted temp false stuck pending; reaction-parent callback falsely sent; attachment intermediate dispatches `[sent, sent, failed]`; incoming comparison outside the write transaction; real-GUID reaction lacked pending tint; already-promoted chat tile falsely sent.
+- Additional passing coverage: prepared outgoing queue completion plus file DB reopen while the real indicator stays mounted (Sending→Unknown); controlled incoming/HTTP orderings with a gate inside the real SQLite transaction, checking DB/MessageState/ChatState; actual group/direct forced indicators for received/pending/unknown; delivery/read recovery in existing late-error tests.
+- Authoritative migration fix and seven tests were pulled Air→halo before edits, not overwritten with the old mirror. The full SQLite run includes real v1 and v8→v9/reopen history, integrity and foreign-key checks.
+
+## Real MessagesService accepted-status boundary follow-up
+- `accepted_ui_status_test.dart` uses the actual MessagesService struct, MessageState map, updateMessage merge, GUID swap and callback, with hydrated SQLite rows and real ChatState latest-message updates. No MessagesService override bypasses the merge.
+- Observed RED→GREEN: persisted legacy temporary `isSent=false` became accepted real `null` in SQLite but the UI merge mutated it back to false; pending/plain late dispatch cleared an already-mounted failure; boolean-only delivery recovery lost its receipt in the inverted merge.
+- The central updateMessage boundary now snapshots send/error/delivery evidence before its inverted partial merge: temp-to-real cannot inherit local pending, real-row missing fields retain Apple evidence, stale status uses existing isNewerThan/supersedes precedence, and positive delivery survives. Other partial fields still merge; no global Message.merge behavior was changed.
+- **42 passed** after the correction: accepted_ui_status (7), truthful_send_status, late_message_error and all test/services/ui/message tests. Air `/tmp/accepted-ui-shared-final.log`; RED logs `/tmp/accepted-ui-red.log`, `/tmp/accepted-ui-stale-red.log`, `/tmp/accepted-ui-receipt-red.log`. Targeted analyzer of messages_service.dart and the new test: no issues found.
+- These new tests assert bubble/tile state models and the actual service callback, not full bubble/chat-list widgets or the transport success callback. Late-dispatch tests inject controlled copies directly at the real UI boundary; they do not prove actual IPC reorder frequency, arbitrary server revisions, or all post-transaction schedules. Earlier tests using `_Messages` remain explicitly controlled-dispatch tests. Post-fix full suite remains coordinator work.
+
+## Scope and review limits
+- No real network, concurrent-isolate transport or phone validation. Queue tests bypass prep/network but use the real prepared queue, race coordinator and success finalizer. Reaction-parent tests exercise the production success-finalizer callback boundary and parent MessageState, not the network tapback route.
+- Attachment tests exercise the actual success helper with real SQLite attachment repairs and capture every `updateMessage`; transfer-progress notification itself is stubbed. Bubble/tile ordering tests assert real state models, not a full conversation/chat-list mount. Indicator and reaction tint tests mount the real widgets.
+- No server revision exists. The comparator retains failed against mere sent echoes and permits delivered/read recovery; it does not invent arrival-order authority. Controlled late UI dispatch now proves that pending/plain accepted copies could clear a newer failure in the real MessagesService; its accepted-status merge reuses existing comparison precedence. This is a conditional dispatch-order regression, not evidence that real network/IPC arrivals follow that schedule.
+- Unknown is not send success; existing `!isSending && !hasError` menu gates remain capability gates, not receipt proof. AttachmentState upload semantics and Message.isSending local animation ownership are unchanged.
+- `getLastUpdate()` remains a diagnostic timestamp label that can say Sent based on creation; not used for receipt UI here.
+- Full app suite and independent review remain coordinator work. No commits, publishing, phone actions, server edits, new production timeouts or resend behavior.

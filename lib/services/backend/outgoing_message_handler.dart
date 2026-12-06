@@ -1,4 +1,5 @@
 import 'package:bluebubbles/models/models.dart' show AttachmentUploadProgress;
+import 'package:bluebubbles/services/backend/accepted_message.dart';
 import 'dart:async';
 import 'dart:collection';
 import 'package:bluebubbles/database/models.dart';
@@ -956,35 +957,40 @@ class OutgoingMessageHandler {
           chatLookup: SendMessageInterface.chatLookup(t),
         );
       },
-      onSuccess: (Map<String, dynamic> data) async {
-        final newMessage = Message.fromMap(data['data']);
-        final responseAttachments = ((data['data']?['attachments'] as List?) ?? <dynamic>[])
-            .whereType<Map>()
-            .map((e) => Attachment.fromMap(e.cast<String, Object>()))
-            .toList();
-        // Swap attachment GUIDs first, then swap the message GUID.
-        for (final a in responseAttachments) {
-          try {
-            await _matchAttachmentWithExisting(c, tempGuid, a);
-            // Complete the attachment state.  We pass both the temp and real
-            // message GUIDs because the socket event may have already moved
-            // the MessageState to the real key before the HTTP response arrived.
-            // The state key is intentionally left at the temp attachment GUID
-            // so the Obx can still find it; _syncAttachmentStates promotes it
-            // to the real key when updateMessage delivers the updated struct.
-            if (Get.isRegistered<MessagesService>(tag: c.guid)) {
-              MessagesSvc(c.guid).notifyAttachmentSendComplete(tempGuid, newMessage.guid!, tempGuid, a);
-              MessagesSvc(c.guid).updateMessage(newMessage);
-            }
-          } catch (e, st) {
-            Logger.warn('Failed to replace attachment ${a.guid}', error: e, trace: st, tag: _tag);
-          }
-        }
-        await _matchMessageWithExisting(c, tempGuid, newMessage);
-        attachmentProgress.removeWhere((e) => e.guid == tempGuid);
-      },
+      onSuccess: (data) => _finalizeAttachmentSuccess(c, tempGuid, data),
       onError: (error, stack) => _finalizeAttachmentFailure(c, m, tempGuid, attachment, error, stack),
     );
+  }
+
+  @visibleForTesting
+  Future<void> debugFinalizeAttachmentSuccess(Chat chat, String tempGuid, Map<String, dynamic> data) =>
+      _finalizeAttachmentSuccess(chat, tempGuid, data);
+
+  Future<void> _finalizeAttachmentSuccess(Chat c, String tempGuid, Map<String, dynamic> data) async {
+    final newMessage = Message.fromMap(data['data']);
+    final responseAttachments = ((data['data']?['attachments'] as List?) ?? <dynamic>[])
+        .whereType<Map>()
+        .map((e) => Attachment.fromMap(e.cast<String, Object>()))
+        .toList();
+    // Swap attachment GUIDs first, then swap the message GUID.
+    for (final a in responseAttachments) {
+      try {
+        await _matchAttachmentWithExisting(c, tempGuid, a);
+        // Complete the attachment state.  We pass both the temp and real
+        // message GUIDs because the socket event may have already moved
+        // the MessageState to the real key before the HTTP response arrived.
+        // The state key is intentionally left at the temp attachment GUID
+        // so the Obx can still find it; _syncAttachmentStates promotes it
+        // to the real key when updateMessage delivers the updated struct.
+        if (Get.isRegistered<MessagesService>(tag: c.guid)) {
+          MessagesSvc(c.guid).notifyAttachmentSendComplete(tempGuid, newMessage.guid!, tempGuid, a);
+        }
+      } catch (e, st) {
+        Logger.warn('Failed to replace attachment ${a.guid}', error: e, trace: st, tag: _tag);
+      }
+    }
+    await _matchMessageWithExisting(c, tempGuid, newMessage);
+    attachmentProgress.removeWhere((e) => e.guid == tempGuid);
   }
 
   Future<Message> _finalizeAttachmentFailure(
@@ -1022,7 +1028,7 @@ class OutgoingMessageHandler {
   /// 3. Calls [onExtra] with the confirmed message for type-specific
   ///    side-effects (e.g. updating a reaction parent's UI state).
   ///
-  /// Note: [sendAttachment] success is intentionally handled inline because
+  /// Note: attachment success is finalized separately because
   /// attachment GUID swaps must complete *before* the message GUID swap — an
   /// ordering constraint that doesn't fit the [onExtra] model.
   Future<void> _finalizeOutgoingSuccess(
@@ -1032,8 +1038,8 @@ class OutgoingMessageHandler {
     Future<void> Function(Message confirmed)? onExtra,
   }) async {
     final serverMessage = Message.fromMap(data['data']);
-    await _matchMessageWithExisting(c, tempGuid, serverMessage);
-    await onExtra?.call(serverMessage);
+    final accepted = await _matchMessageWithExisting(c, tempGuid, serverMessage);
+    await onExtra?.call(accepted);
   }
 
   /// Centralises the post-failure steps shared by every outgoing send path:
@@ -1115,6 +1121,15 @@ class OutgoingMessageHandler {
   Future<Message> debugFinalizeOutgoingFailure(Chat chat, Message message, String tempGuid, Object error) =>
       _finalizeOutgoingFailure(chat, message, tempGuid, error: error);
 
+  @visibleForTesting
+  Future<void> debugFinalizeOutgoingSuccess(Chat chat, String tempGuid, Map<String, dynamic> data,
+      {Future<void> Function(Message)? onExtra}) =>
+      _finalizeOutgoingSuccess(chat, tempGuid, data, onExtra: onExtra);
+
+  @visibleForTesting
+  Future<void> debugMatchMessageWithExisting(Chat chat, String guid, Message replacement) =>
+      _matchMessageWithExisting(chat, guid, replacement);
+
   // ── DB helpers ──────────────────────────────────────────────────────────
 
   /// Replaces the temp message record ([existingGuid]) with [replacement] in
@@ -1128,80 +1143,19 @@ class OutgoingMessageHandler {
   ///   and update the controller.
   /// * Otherwise: call [Message.replaceMessage] to rename the temp record to
   ///   the real GUID.
-  Future<void> _matchMessageWithExisting(
+  Future<Message> _matchMessageWithExisting(
     Chat chat,
     String existingGuid,
     Message replacement,
   ) async {
-    final alreadyPresent = await MessagingStore.current.messageByGuid(replacement.guid!);
-
-    // Track the DB-hydrated confirmed message so we can update ChatState after the swap.
-    late Message _confirmedMessage;
-
-    if (alreadyPresent != null) {
-      // Socket event won the race — real GUID is already in the DB.
-      final isNewer = replacement.isNewerThan(alreadyPresent);
-      if (isNewer) {
-        try {
-          await Message.replaceMessage(replacement.guid, replacement);
-        } catch (ex, st) {
-          Logger.warn(
-              'Unable to replace message with GUID, "${replacement.guid}". The socket likely confirmed the message first.',
-              error: ex,
-              trace: st,
-              tag: _tag);
-        }
-      }
-      // alreadyPresent was fetched from the DB and has a valid id.
-      _confirmedMessage = alreadyPresent;
-
-      // Clean up the stale temp record if it's distinct from the real one.
-      if (existingGuid != replacement.guid) {
-        final stale = await MessagingStore.current.messageByGuid(existingGuid);
-        if (stale != null) {
-          await MessagingStore.current.deleteMessage(stale.guid!);
-          if (Get.isRegistered<MessagesService>(tag: chat.guid)) {
-            MessagesSvc(chat.guid).updateMessage(replacement, oldGuid: existingGuid);
-          }
-        }
-      } else {}
-    } else {
-      // Normal path: rename the temp record to the real GUID.
-      try {
-        // Capture the return value — it is fetched from the DB and has a valid id.
-        final saved = await Message.replaceMessage(existingGuid, replacement);
-        _confirmedMessage = saved;
-        if (Get.isRegistered<MessagesService>(tag: chat.guid)) {
-          MessagesSvc(chat.guid).updateMessage(saved, oldGuid: existingGuid);
-        }
-      } catch (ex, st) {
-        // If the temp message isn't found in the isolate store, it was never saved.
-        // This can happen if prepMessage failed silently. Fall back to just saving
-        // the replacement message and updating the UI.
-        Logger.warn(
-          'Unable to replace message with GUID "$existingGuid". Socket likely confirmed the message first.',
-          error: ex,
-          trace: st,
-          tag: _tag,
-        );
-
-        // Instead of trying to replace, just save the replacement and update the UI to use it.
-        // This handles the case where the temp message was never saved to the main thread's store.
-        replacement.id = await MessagingStore.current.saveMessage(
-          replacement,
-          chat: chat,
-          updateIsBookmarked: false,
-        );
-        _confirmedMessage = replacement;
-        if (Get.isRegistered<MessagesService>(tag: chat.guid)) {
-          // Update the UI, treating this as transitioning from temp to real GUID
-          MessagesSvc(chat.guid).updateMessage(replacement, oldGuid: existingGuid);
-        }
-      }
+    final _confirmedMessage = await reconcileAcceptedMessage(chat, existingGuid, replacement);
+    if (Get.isRegistered<MessagesService>(tag: chat.guid)) {
+      MessagesSvc(chat.guid).updateMessage(_confirmedMessage, oldGuid: existingGuid);
     }
 
     // Only update latest message if the failed message is the current latest message.
-    if (ChatsSvc.getChatState(chat.guid)?.latestMessage.value?.guid == existingGuid) {
+    final latestGuid = ChatsSvc.getChatState(chat.guid)?.latestMessage.value?.guid;
+    if (latestGuid == existingGuid || latestGuid == _confirmedMessage.guid) {
       ChatsSvc.updateChatLatestMessage(chat.guid, _confirmedMessage);
     }
 
@@ -1224,6 +1178,7 @@ class OutgoingMessageHandler {
         );
       }
     }
+    return _confirmedMessage;
   }
 
   /// Swaps a temp attachment GUID for the real one after the server confirms

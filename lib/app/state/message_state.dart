@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:bluebubbles/app/state/attachment_state.dart';
 import 'package:bluebubbles/app/state/handle_state.dart';
@@ -69,8 +70,8 @@ class MessageState extends StatefulController {
 
   // Derived/computed states for UI convenience
   final RxBool hasError;
-  final RxBool isSending; // temp guid, no error
-  final RxBool isSent; // not temp guid
+  final RxBool isSending; // Explicit pending evidence (including local temp rows).
+  final RxBool isSent; // Positive send/delivery/read evidence, never GUID identity.
   final RxBool isReaction; // has associatedMessageGuid
 
   /// Set to the part index that should play its bubble animation next frame.
@@ -156,6 +157,7 @@ class MessageState extends StatefulController {
   StreamSubscription? _sub;
   bool built = false;
   bool _partsCached = false;
+  String? _partsContentSnapshot;
 
   static const maxBubbleSizeFactor = 0.75;
 
@@ -184,9 +186,9 @@ class MessageState extends StatefulController {
         associatedMessageType = RxnString(message.associatedMessageType),
         associatedMessagePart = RxnInt(message.associatedMessagePart),
         errorMessage = RxnString(message.errorMessage),
-        hasError = (message.error > 0).obs,
-        isSending = (message.guid?.startsWith('temp') == true && message.error == 0).obs,
-        isSent = (!(message.guid?.startsWith('temp') ?? false)).obs,
+        hasError = (message.sendStatus == MessageSendStatus.failed).obs,
+        isSending = (message.sendStatus == MessageSendStatus.pending).obs,
+        isSent = message.hasSendSuccess.obs,
         isReaction = (message.associatedMessageGuid != null).obs,
         hasEffectPlayed = message.hasEffectPlayed.obs {
     // Create AttachmentState for every attachment already on the message.
@@ -331,9 +333,14 @@ class MessageState extends StatefulController {
       message.guid = value;
 
       // Update derived states
-      isSending.value = (value?.startsWith('temp') ?? false) && !hasError.value;
-      isSent.value = !(value?.startsWith('temp') ?? false);
+      _refreshSendStatus();
     }
+  }
+
+  void _refreshSendStatus() {
+    hasError.value = message.sendStatus == MessageSendStatus.failed;
+    isSending.value = message.sendStatus == MessageSendStatus.pending;
+    isSent.value = message.hasSendSuccess;
   }
 
   /// Update message text content
@@ -367,6 +374,7 @@ class MessageState extends StatefulController {
       message.dateDelivered = value;
       // Auto-update isDelivered flag
       isDelivered.value = value != null;
+      _refreshSendStatus();
     }
   }
 
@@ -375,6 +383,7 @@ class MessageState extends StatefulController {
     if (dateRead.value != value) {
       dateRead.value = value;
       message.dateRead = value;
+      _refreshSendStatus();
     }
   }
 
@@ -391,10 +400,7 @@ class MessageState extends StatefulController {
     if (error.value != value) {
       error.value = value;
       message.error = value;
-      // Auto-update hasError flag
-      hasError.value = value > 0;
-      // A temp GUID with a non-zero error is no longer "sending"
-      isSending.value = (guid.value?.startsWith('temp') ?? false) && value == 0;
+      _refreshSendStatus();
     }
   }
 
@@ -411,6 +417,7 @@ class MessageState extends StatefulController {
     if (isDelivered.value != value) {
       isDelivered.value = value;
       message.isDelivered = value;
+      _refreshSendStatus();
     }
   }
 
@@ -558,6 +565,7 @@ class MessageState extends StatefulController {
   /// Update state from database message object
   /// Used when message is refreshed from DB or merged with updates
   void updateFromMessage(Message updatedMessage) {
+    Message.reconcileFields(message, updatedMessage);
     // Update all observable fields
     updateGuidInternal(updatedMessage.guid);
     updateTextInternal(updatedMessage.text);
@@ -615,8 +623,17 @@ class MessageState extends StatefulController {
     message.hasApplePayloadData = updatedMessage.hasApplePayloadData;
     message.isBookmarked = updatedMessage.isBookmarked;
 
+    message.isSent = updatedMessage.isSent;
+    updateIsDeliveredInternal(updatedMessage.isDelivered);
+    _refreshSendStatus();
+
     // Keep AttachmentState as the UI source of truth, synchronized from dbAttachments.
     _syncAttachmentStates(updatedMessage.dbAttachments);
+    if (!identical(message, updatedMessage) && updatedMessage.dbAttachments.isNotEmpty) {
+      message.dbAttachments.clear();
+      message.dbAttachments.addAll(updatedMessage.dbAttachments);
+    }
+    if (_partsCached) buildMessageParts();
   }
 
   /// Convenience getter: Is this message in an error state?
@@ -697,8 +714,33 @@ class MessageState extends StatefulController {
 
   // ========== Part Building (merged from MessageWidgetController) ==========
 
+  // Snapshot values rather than model identities: Message.merge mutates the
+  // instance shared with MessagesService before updateFromMessage is called.
+  // Parts own no disposable resources; AttachmentState retains transfer ownership.
+  String _partsContentKey() => jsonEncode([
+        message.text,
+        message.subject,
+        message.attributedBody.map((body) => body.toMap()).toList(),
+        message.messageSummaryInfo.map((summary) => summary.toJson()).toList(),
+        message.dbAttachments.map((attachment) => [
+          attachment.guid,
+          attachment.uti,
+          attachment.mimeType,
+          attachment.transferName,
+          attachment.totalBytes,
+          attachment.height,
+          attachment.width,
+          attachment.hasLivePhoto,
+        ]).toList(),
+        message.hasApplePayloadData,
+        message.isLegacyUrlPreview,
+        message.isInteractive,
+        message.isGroupEvent,
+      ]);
+
   void buildMessageParts({bool force = false}) {
-    if (_partsCached && !force) return;
+    final content = _partsContentKey();
+    if (_partsCached && !force && content == _partsContentSnapshot) return;
     final newParts = <MessagePart>[];
 
     if (message.attributedBody.firstOrNull?.runs.isNotEmpty ?? false) {
@@ -765,6 +807,7 @@ class MessageState extends StatefulController {
     }
     parts.assignAll(newParts);
     _partsCached = true;
+    _partsContentSnapshot = _partsContentKey();
   }
 
   List<MessagePart> attributedBodyToMessagePart(AttributedBody body) {
@@ -822,7 +865,7 @@ class MessageState extends StatefulController {
   /// Merges the updated message, rebuilds parts — without re-entering
   /// [MessagesService.updateMessage].
   void notifyGuidSwap(Message updated) {
-    message = Message.merge(updated, message);
+    message = Message.merge(message, updated);
     _partsCached = false;
     buildMessageParts(force: true);
   }
@@ -834,38 +877,7 @@ class MessageState extends StatefulController {
     final chat = message.chat.target?.guid ?? cvController?.chat.guid ?? ChatsSvc.activeChat!.chat.guid;
     final oldGuid = message.guid;
 
-    if (newItem.guid != oldGuid && oldGuid!.contains("temp")) {
-      message = Message.merge(newItem, message);
-      MessagesSvc(chat).updateMessage(message, oldGuid: oldGuid);
-      _partsCached = false;
-      buildMessageParts(force: true);
-      return;
-    }
-
-    final hasDeliveryChanged = newItem.dateDelivered != message.dateDelivered;
-    final hasReadChanged = newItem.dateRead != message.dateRead;
-    final hasEdited = newItem.dateEdited != message.dateEdited;
-
-    if (hasDeliveryChanged || hasReadChanged) {
-      message = Message.merge(newItem, message);
-      MessagesSvc(chat).updateMessage(message);
-      if (hasEdited) {
-        _partsCached = false;
-        buildMessageParts(force: true);
-      }
-      return;
-    }
-
-    if (hasEdited) {
-      message = Message.merge(newItem, message);
-      _partsCached = false;
-      buildMessageParts(force: true);
-      MessagesSvc(chat).updateMessage(message);
-      return;
-    }
-
-    message = Message.merge(newItem, message);
-    MessagesSvc(chat).updateMessage(message);
+    MessagesSvc(chat).updateMessage(newItem, oldGuid: oldGuid);
   }
 
   // ========== End Part Building ==========

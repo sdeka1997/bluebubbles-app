@@ -173,7 +173,7 @@ class _ReplyText extends StatelessWidget {
         hasAttachments: reply.attachments.isNotEmpty,
       )
         ..dbAttachments.addAll(reply.attachments)
-        ..mergeWith(message!);
+        ..mergeForPreview(message!);
       return msg.getNotificationText();
     }
     return message!.getNotificationText();

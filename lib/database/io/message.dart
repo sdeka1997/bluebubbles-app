@@ -102,6 +102,21 @@ class Message {
   /// for client-side failures and by [serverErrorMessage] for server-side ones.
   String? errorMessage;
 
+  /// Apple send evidence; null means the server did not supply it.
+  bool? isSent;
+
+  MessageSendStatus get sendStatus {
+    if (isFromMe != true) return MessageSendStatus.received;
+    if (dateRead != null) return MessageSendStatus.read;
+    if (isDelivered) return MessageSendStatus.delivered;
+    if (error != 0) return MessageSendStatus.failed;
+    if (isSent == true) return MessageSendStatus.sent;
+    if (isSent == false || (guid?.startsWith("temp") ?? false)) return MessageSendStatus.pending;
+    return MessageSendStatus.unknown;
+  }
+
+  bool get hasSendSuccess => const [MessageSendStatus.sent, MessageSendStatus.delivered, MessageSendStatus.read].contains(sendStatus);
+
   final Rxn<DateTime> _dateRead = Rxn<DateTime>();
   DateTime? get dateRead => _dateRead.value;
   set dateRead(DateTime? d) => _dateRead.value = d;
@@ -147,6 +162,7 @@ class Message {
 
   // It's outgoing from this device is the guid starts with "temp" and isFromMe is true.
   // A temp GUID is only assigned to outgoing messages before they are sent to the server.
+  /// Local temporary-row ownership for insertion/flight animation, not send success.
   bool get isSending => isFromMe == true && guid != null && guid!.startsWith("temp");
 
   bool get isSticker => associatedMessageType == "sticker" && associatedMessageGuid != null;
@@ -180,6 +196,7 @@ class Message {
     this.service,
     int? error,
     this.errorMessage,
+    this.isSent,
     this.dateCreated,
     DateTime? dateRead,
     DateTime? dateDelivered,
@@ -280,6 +297,7 @@ class Message {
       dateCreated: parseDate(json["dateCreated"]),
       dateRead: parseDate(json["dateRead"]),
       dateDelivered: parseDate(json["dateDelivered"]),
+      isSent: json["isSent"] as bool?,
       isDelievered: json["isDelivered"] ?? false,
       isFromMe: json['isFromMe'] == true,
       hasDdResults: json['hasDdResults'] == true,
@@ -565,11 +583,9 @@ class Message {
       .toList();
 
   MessageStatusIndicator get indicatorToShow {
-    if (!isFromMe!) return MessageStatusIndicator.NONE;
-    if (dateRead != null) return MessageStatusIndicator.READ;
-    if (isDelivered) return MessageStatusIndicator.DELIVERED;
-    if (dateDelivered != null) return MessageStatusIndicator.DELIVERED;
-    if (dateCreated != null) return MessageStatusIndicator.SENT;
+    if (sendStatus == MessageSendStatus.read) return MessageStatusIndicator.READ;
+    if (sendStatus == MessageSendStatus.delivered) return MessageStatusIndicator.DELIVERED;
+    if (sendStatus == MessageSendStatus.sent) return MessageStatusIndicator.SENT;
     return MessageStatusIndicator.NONE;
   }
 
@@ -588,6 +604,9 @@ class Message {
   }
 
   void generateTempGuid() {
+    // The temp GUID owns local queue status; it is not Apple send evidence.
+    // A retry must not inherit evidence from its previous attempt.
+    isSent = null;
     guid = "temp-${randomString(8)}";
   }
 
@@ -597,8 +616,15 @@ class Message {
     return chat.messages.length;
   }
 
-  Message mergeWith(Message otherMessage) {
-    return Message.merge(this, otherMessage);
+  /// Display-only projection used by ReplyHolder for a selected message part.
+  /// Incoming snapshot reconciliation must use [merge], not this projection.
+  Message mergeForPreview(Message otherMessage) {
+    final partText = text;
+    final partSubject = subject;
+    Message.merge(this, otherMessage);
+    text = partText;
+    subject = partSubject;
+    return this;
   }
 
   /// Get what shape the reply line should be
@@ -749,48 +775,80 @@ class Message {
     return size;
   }
 
+  /// Reconcile independent server evidence into an incoming partial snapshot.
+  /// Does not inspect relations or manufacture a revision from creation/arrival time.
+  static void reconcileFields(Message stored, Message incoming) {
+    final sameAttempt = incoming.guid == null || stored.guid == incoming.guid;
+    if (sameAttempt) {
+      final strongerStored = stored.hasNewerSendEvidenceThan(incoming);
+      if (strongerStored) {
+        incoming.isSent = stored.isSent;
+        incoming.error = stored.error;
+        incoming.errorMessage = stored.errorMessage;
+      } else {
+        incoming.isSent ??= stored.isSent;
+      }
+      incoming.isDelivered = incoming.isDelivered || stored.isDelivered;
+      if (stored.dateDelivered != null &&
+          (incoming.dateDelivered == null || stored.dateDelivered!.isAfter(incoming.dateDelivered!))) {
+        incoming.dateDelivered = stored.dateDelivered;
+      }
+      if (stored.dateRead != null &&
+          (incoming.dateRead == null || stored.dateRead!.isAfter(incoming.dateRead!))) {
+        incoming.dateRead = stored.dateRead;
+      }
+    }
+    // A prior clean receipt defeats a later error. Do not reinterpret a
+    // single contradictory server payload (receipt + nonzero error) as a
+    // clean success: the failure finalizer deliberately requires error == 0.
+    if (sameAttempt && stored.error == 0 && (stored.isDelivered || stored.dateRead != null)) {
+      incoming.error = 0;
+      incoming.errorMessage = null;
+    }
+    final staleEdit = stored.dateEdited != null &&
+        (incoming.dateEdited == null || incoming.dateEdited!.isBefore(stored.dateEdited!));
+    if (staleEdit) {
+      incoming.text = stored.text;
+      incoming.subject = stored.subject;
+      incoming.attributedBody = stored.attributedBody;
+      incoming.messageSummaryInfo = stored.messageSummaryInfo;
+      incoming.dateEdited = stored.dateEdited;
+    } else {
+      incoming.text ??= stored.text;
+      incoming.subject ??= stored.subject;
+      final newerEdit = incoming.dateEdited != null &&
+          (stored.dateEdited == null || incoming.dateEdited!.isAfter(stored.dateEdited!));
+      // Formatting is tied to a text revision: retaining old mention ranges on
+      // an explicitly newer edit would render the previous text. Tied partial
+      // snapshots still retain missing formatting/history.
+      if (!newerEdit) {
+        if (incoming.attributedBody.isEmpty) incoming.attributedBody = stored.attributedBody;
+        if (!hasSummaryContent(incoming.messageSummaryInfo)) incoming.messageSummaryInfo = stored.messageSummaryInfo;
+      }
+      incoming.dateEdited ??= stored.dateEdited;
+    }
+  }
+
   static Message merge(Message existing, Message newMessage) {
+    reconcileFields(existing, newMessage);
+    existing.guid = newMessage.guid ?? existing.guid;
+    existing.isSent = newMessage.isSent;
+    existing.error = newMessage.error;
+    existing.errorMessage = newMessage.errorMessage;
+    existing.isDelivered = newMessage.isDelivered;
+    existing.dateDelivered = newMessage.dateDelivered;
+    existing.dateRead = newMessage.dateRead;
+    existing.text = newMessage.text;
+    existing.subject = newMessage.subject;
+    existing.attributedBody = newMessage.attributedBody;
+    existing.messageSummaryInfo = newMessage.messageSummaryInfo;
+    existing.dateEdited = newMessage.dateEdited;
     existing.id ??= newMessage.id;
     existing.guid ??= newMessage.guid;
     existing.service ??= newMessage.service;
     existing.appleChatGuid ??= newMessage.appleChatGuid;
 
-    // Messages can resend the same silent group-photo state row with a fresh
-    // date. Preserve the original state date so storage stays stable too.
-    final sameGroupPhotoState = existing.guid == newMessage.guid &&
-        existing.isGroupPhotoState &&
-        newMessage.isGroupPhotoState;
-
-    // Update date created
-    if (!sameGroupPhotoState &&
-        ((existing.dateCreated == null && newMessage.dateCreated != null) ||
-        (existing.dateCreated != null &&
-            newMessage.dateCreated != null &&
-            existing.dateCreated!.millisecondsSinceEpoch < newMessage.dateCreated!.millisecondsSinceEpoch))) {
-      existing.dateCreated = newMessage.dateCreated;
-    }
-
-    // Update date delivered
-    if ((existing._dateDelivered.value == null && newMessage._dateDelivered.value != null) ||
-        (existing._dateDelivered.value != null &&
-            newMessage.dateDelivered != null &&
-            existing._dateDelivered.value!.millisecondsSinceEpoch <
-                newMessage._dateDelivered.value!.millisecondsSinceEpoch)) {
-      existing._dateDelivered.value = newMessage.dateDelivered;
-    }
-
-    // Update is delivered
-    if (existing._isDelivered.value != newMessage._isDelivered.value) {
-      existing._isDelivered.value = newMessage._isDelivered.value;
-    }
-
-    // Update date read
-    if ((existing._dateRead.value == null && newMessage._dateRead.value != null) ||
-        (existing._dateRead.value != null &&
-            newMessage._dateRead.value != null &&
-            existing._dateRead.value!.millisecondsSinceEpoch < newMessage._dateRead.value!.millisecondsSinceEpoch)) {
-      existing._dateRead.value = newMessage.dateRead;
-    }
+    existing.dateCreated ??= newMessage.dateCreated;
 
     // Update date played
     if ((existing.datePlayed == null && newMessage.datePlayed != null) ||
@@ -808,20 +866,6 @@ class Message {
       existing.dateDeleted = newMessage.dateDeleted;
     }
 
-    // Also update attributedBody / messageSummaryInfo when the existing record
-    // has no data but the incoming message does (independent of edit date).
-    if (!isNullOrEmpty(newMessage.attributedBody)) {
-      existing.attributedBody = newMessage.attributedBody;
-    }
-    if (!isNullOrEmpty(newMessage.messageSummaryInfo)) {
-      existing.messageSummaryInfo = newMessage.messageSummaryInfo;
-    }
-
-    // Update error
-    if (existing._error.value != newMessage._error.value) {
-      existing._error.value = newMessage._error.value;
-    }
-
     // Update has Dd results
     if ((existing.hasDdResults == null && newMessage.hasDdResults != null) ||
         (!existing.hasDdResults! && newMessage.hasDdResults!)) {
@@ -832,9 +876,7 @@ class Message {
     existing.metadata = mergeTopLevelDicts(existing.metadata, newMessage.metadata);
 
     // Update original ROWID
-    if (existing.originalROWID == null && newMessage.originalROWID != null) {
-      existing.originalROWID = newMessage.originalROWID;
-    }
+    existing.originalROWID = newMessage.originalROWID ?? existing.originalROWID;
 
     // Update attachments flag
     if (!existing.hasAttachments && newMessage.hasAttachments) {
@@ -856,9 +898,7 @@ class Message {
       existing.dbAttachments.addAll(newMessage.dbAttachments);
     }
 
-    if (existing.payloadData == null && newMessage.payloadData != null) {
-      existing.payloadData = newMessage.payloadData;
-    }
+    existing.payloadData = newMessage.payloadData ?? existing.payloadData;
 
     if (!existing.wasDeliveredQuietly && newMessage.wasDeliveredQuietly) {
       existing.wasDeliveredQuietly = newMessage.wasDeliveredQuietly;
@@ -895,8 +935,15 @@ class Message {
   }
 
   bool isNewerThan(Message other) {
-    // If the other message has an error, we want to show that.
-    if (error == 0 && other.error != 0) return false;
+    // A server failure can arrive without a changed timestamp. A plain
+    // zero-error echo is acceptance, not proof that a failure was resolved.
+    if (error != other.error) {
+      final confirmed = isDelivered || dateRead != null;
+      final otherConfirmed = other.isDelivered || other.dateRead != null;
+      if (confirmed != otherConfirmed) return confirmed;
+      if (error == 0) return false;
+      if (other.error == 0 && !otherConfirmed) return true;
+    }
 
     // Check null dates in order of what should be filled in first -> last
     if (dateCreated == null && other.dateCreated != null) return false;
@@ -935,6 +982,8 @@ class Message {
   /// info and metadata count only with content: the socket sends an all-empty summary entry
   /// and `{}` for an ordinary message, and the store keeps neither.
   bool fillsGapsIn(Message stored) =>
+      (isSent != null && stored.isSent == null) ||
+      (isSent == true && stored.isSent == false) ||
       (attributedBody.isNotEmpty && stored.attributedBody.isEmpty) ||
       (hasSummaryContent(messageSummaryInfo) && !hasSummaryContent(stored.messageSummaryInfo)) ||
       (payloadData != null && stored.payloadData == null) ||
@@ -944,7 +993,23 @@ class Message {
   /// the same error state, and fills a field [stored] lacks. A stale copy carrying formatting
   /// never reverts a later edit or clears a send error.
   bool supersedes(Message stored) =>
-      isNewerThan(stored) || (!stored.isNewerThan(this) && error == stored.error && fillsGapsIn(stored));
+      hasNewerSendEvidenceThan(stored) ||
+      isNewerThan(stored) ||
+      (!stored.isNewerThan(this) && error == stored.error && fillsGapsIn(stored));
+
+  /// Apple dateCreated is message creation, not a revision of send status.
+  /// For one real GUID evidence only advances; a new temporary GUID is the
+  /// explicit attempt/reset boundary. Content/edit ordering stays separate.
+  int get _sendEvidenceRank {
+    if (dateRead != null) return 5;
+    if (isDelivered || dateDelivered != null) return 4;
+    if (error != 0) return 3;
+    if (isSent == true) return 2;
+    if (isSent == false) return 1;
+    return 0;
+  }
+
+  bool hasNewerSendEvidenceThan(Message other) => _sendEvidenceRank > other._sendEvidenceRank;
 
   /// Whether [info] says anything: a retracted or edited part, or edit history.
   static bool hasSummaryContent(List<MessageSummaryInfo> info) => info.any((s) =>
@@ -966,6 +1031,7 @@ class Message {
       "service": service,
       "_error": _error.value,
       "errorMessage": errorMessage,
+      "isSent": isSent,
       "dateCreated": dateCreated?.millisecondsSinceEpoch,
       "dateRead": _dateRead.value?.millisecondsSinceEpoch,
       "dateDelivered": _dateDelivered.value?.millisecondsSinceEpoch,
@@ -1003,6 +1069,8 @@ class Message {
     };
   }
 }
+
+enum MessageSendStatus { received, unknown, pending, sent, delivered, read, failed }
 
 String? _firstChatGuid(dynamic chats) {
   if (chats is! List) return null;

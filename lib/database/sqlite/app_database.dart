@@ -104,6 +104,7 @@ class Messages extends Table {
   BoolColumn get didNotifyRecipient => boolean()();
   BoolColumn get isBookmarked => boolean()();
   BoolColumn get isDelivered => boolean()();
+  BoolColumn get isSent => boolean().nullable()();
   IntColumn get handleRelationId =>
       integer().nullable().customConstraint('NULL REFERENCES handles (id) ON DELETE SET NULL')();
   TextColumn get errorMessage => text().nullable()();
@@ -567,7 +568,7 @@ class AppDatabase extends _$AppDatabase {
   AppDatabase.file(File file) : this(NativeDatabase.createInBackground(file));
 
   @override
-  int get schemaVersion => 8;
+  int get schemaVersion => 9;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -588,6 +589,15 @@ class AppDatabase extends _$AppDatabase {
       await rebuildFts(customStatement);
     },
     onUpgrade: (m, from, to) async {
+      // The v1 constraint rebuild below copies using today's generated schema.
+      // Add nullable evidence before that copy, and only if absent: a rebuild
+      // or interrupted upgrade may already have introduced the column.
+      if (from < 9) {
+        final columns = await customSelect('PRAGMA table_info(messages)').get();
+        if (!columns.any((column) => column.read<String>('name') == 'is_sent')) {
+          await m.addColumn(messages, messages.isSent);
+        }
+      }
       if (from < 2) {
         // v1 -> v2 (the S1 copy-check file): clear what the keys would refuse,
         // rebuild each table that holds a key (drift's alterTable: new table,

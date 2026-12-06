@@ -162,7 +162,7 @@ class _NotificationPanelState extends State<NotificationPanel> with SingleTicker
                   const SettingsDivider(padding: EdgeInsets.only(left: 16.0)),
                   const ListTile(
                     title: Text("Notification Actions"),
-                    subtitle: Text("Mark As Read · Reply · Archive\nArchive keeps messages unread and does not delete them."),
+                    subtitle: Text("Reply · Mark As Read · Archive\nArchive keeps messages unread and does not delete them."),
                     isThreeLine: true,
                   ),
                 ],

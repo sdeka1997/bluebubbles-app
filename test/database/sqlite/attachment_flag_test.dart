@@ -108,7 +108,7 @@ void main() {
 
     final upgraded = Db.file(file);
     addTearDown(upgraded.close);
-    expect((await upgraded.select('PRAGMA user_version')).single.values.single, 8);
+    expect((await upgraded.select('PRAGMA user_version')).single.values.single, 9);
     final rows = await upgraded.select('SELECT guid, has_attachments FROM messages ORDER BY id');
     expect(rows, [
       {'guid': 'sent-photo', 'has_attachments': 1},

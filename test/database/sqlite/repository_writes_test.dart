@@ -111,7 +111,8 @@ void main() {
       final failed = Message(guid: 'real-1', dateCreated: at(baseMs + 10000), error: 22, errorMessage: 'nope');
       await db.write((tx) => messages.replace(tx, 'real-1', failed));
       final errored = (await messages.byGuid('real-1'))!;
-      expect(errored.error, 22);
+      expect(errored.error, 0, reason: 'a late failure cannot replace confirmed read evidence');
+      expect(errored.sendStatus, MessageSendStatus.read);
       expect(errored.dateRead, at(baseMs + 20000), reason: 'a missing date keeps the stored one');
       expect(await db.write((tx) => messages.replace(tx, 'missing', failed)), isNull);
     });

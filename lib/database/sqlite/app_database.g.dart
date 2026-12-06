@@ -3200,6 +3200,18 @@ class $MessagesTable extends Messages
       'CHECK ("is_delivered" IN (0, 1))',
     ),
   );
+  static const VerificationMeta _isSentMeta = const VerificationMeta('isSent');
+  @override
+  late final GeneratedColumn<bool> isSent = GeneratedColumn<bool>(
+    'is_sent',
+    aliasedName,
+    true,
+    type: DriftSqlType.bool,
+    requiredDuringInsert: false,
+    defaultConstraints: GeneratedColumn.constraintIsAlways(
+      'CHECK ("is_sent" IN (0, 1))',
+    ),
+  );
   static const VerificationMeta _handleRelationIdMeta = const VerificationMeta(
     'handleRelationId',
   );
@@ -3292,6 +3304,7 @@ class $MessagesTable extends Messages
     didNotifyRecipient,
     isBookmarked,
     isDelivered,
+    isSent,
     handleRelationId,
     errorMessage,
     hasEffectPlayed,
@@ -3660,6 +3673,12 @@ class $MessagesTable extends Messages
     } else if (isInserting) {
       context.missing(_isDeliveredMeta);
     }
+    if (data.containsKey('is_sent')) {
+      context.handle(
+        _isSentMeta,
+        isSent.isAcceptableOrUnknown(data['is_sent']!, _isSentMeta),
+      );
+    }
     if (data.containsKey('handle_relation_id')) {
       context.handle(
         _handleRelationIdMeta,
@@ -3875,6 +3894,10 @@ class $MessagesTable extends Messages
         DriftSqlType.bool,
         data['${effectivePrefix}is_delivered'],
       )!,
+      isSent: attachedDatabase.typeMapping.read(
+        DriftSqlType.bool,
+        data['${effectivePrefix}is_sent'],
+      ),
       handleRelationId: attachedDatabase.typeMapping.read(
         DriftSqlType.int,
         data['${effectivePrefix}handle_relation_id'],
@@ -3944,6 +3967,7 @@ class SqliteMessageRow extends DataClass
   final bool didNotifyRecipient;
   final bool isBookmarked;
   final bool isDelivered;
+  final bool? isSent;
   final int? handleRelationId;
   final String? errorMessage;
   final bool hasEffectPlayed;
@@ -3991,6 +4015,7 @@ class SqliteMessageRow extends DataClass
     required this.didNotifyRecipient,
     required this.isBookmarked,
     required this.isDelivered,
+    this.isSent,
     this.handleRelationId,
     this.errorMessage,
     required this.hasEffectPlayed,
@@ -4107,6 +4132,9 @@ class SqliteMessageRow extends DataClass
     map['did_notify_recipient'] = Variable<bool>(didNotifyRecipient);
     map['is_bookmarked'] = Variable<bool>(isBookmarked);
     map['is_delivered'] = Variable<bool>(isDelivered);
+    if (!nullToAbsent || isSent != null) {
+      map['is_sent'] = Variable<bool>(isSent);
+    }
     if (!nullToAbsent || handleRelationId != null) {
       map['handle_relation_id'] = Variable<int>(handleRelationId);
     }
@@ -4226,6 +4254,9 @@ class SqliteMessageRow extends DataClass
       didNotifyRecipient: Value(didNotifyRecipient),
       isBookmarked: Value(isBookmarked),
       isDelivered: Value(isDelivered),
+      isSent: isSent == null && nullToAbsent
+          ? const Value.absent()
+          : Value(isSent),
       handleRelationId: handleRelationId == null && nullToAbsent
           ? const Value.absent()
           : Value(handleRelationId),
@@ -4307,6 +4338,7 @@ class SqliteMessageRow extends DataClass
       didNotifyRecipient: serializer.fromJson<bool>(json['didNotifyRecipient']),
       isBookmarked: serializer.fromJson<bool>(json['isBookmarked']),
       isDelivered: serializer.fromJson<bool>(json['isDelivered']),
+      isSent: serializer.fromJson<bool?>(json['isSent']),
       handleRelationId: serializer.fromJson<int?>(json['handleRelationId']),
       errorMessage: serializer.fromJson<String?>(json['errorMessage']),
       hasEffectPlayed: serializer.fromJson<bool>(json['hasEffectPlayed']),
@@ -4367,6 +4399,7 @@ class SqliteMessageRow extends DataClass
       'didNotifyRecipient': serializer.toJson<bool>(didNotifyRecipient),
       'isBookmarked': serializer.toJson<bool>(isBookmarked),
       'isDelivered': serializer.toJson<bool>(isDelivered),
+      'isSent': serializer.toJson<bool?>(isSent),
       'handleRelationId': serializer.toJson<int?>(handleRelationId),
       'errorMessage': serializer.toJson<String?>(errorMessage),
       'hasEffectPlayed': serializer.toJson<bool>(hasEffectPlayed),
@@ -4417,6 +4450,7 @@ class SqliteMessageRow extends DataClass
     bool? didNotifyRecipient,
     bool? isBookmarked,
     bool? isDelivered,
+    Value<bool?> isSent = const Value.absent(),
     Value<int?> handleRelationId = const Value.absent(),
     Value<String?> errorMessage = const Value.absent(),
     bool? hasEffectPlayed,
@@ -4494,6 +4528,7 @@ class SqliteMessageRow extends DataClass
     didNotifyRecipient: didNotifyRecipient ?? this.didNotifyRecipient,
     isBookmarked: isBookmarked ?? this.isBookmarked,
     isDelivered: isDelivered ?? this.isDelivered,
+    isSent: isSent.present ? isSent.value : this.isSent,
     handleRelationId: handleRelationId.present
         ? handleRelationId.value
         : this.handleRelationId,
@@ -4607,6 +4642,7 @@ class SqliteMessageRow extends DataClass
       isDelivered: data.isDelivered.present
           ? data.isDelivered.value
           : this.isDelivered,
+      isSent: data.isSent.present ? data.isSent.value : this.isSent,
       handleRelationId: data.handleRelationId.present
           ? data.handleRelationId.value
           : this.handleRelationId,
@@ -4667,6 +4703,7 @@ class SqliteMessageRow extends DataClass
           ..write('didNotifyRecipient: $didNotifyRecipient, ')
           ..write('isBookmarked: $isBookmarked, ')
           ..write('isDelivered: $isDelivered, ')
+          ..write('isSent: $isSent, ')
           ..write('handleRelationId: $handleRelationId, ')
           ..write('errorMessage: $errorMessage, ')
           ..write('hasEffectPlayed: $hasEffectPlayed, ')
@@ -4719,6 +4756,7 @@ class SqliteMessageRow extends DataClass
     didNotifyRecipient,
     isBookmarked,
     isDelivered,
+    isSent,
     handleRelationId,
     errorMessage,
     hasEffectPlayed,
@@ -4770,6 +4808,7 @@ class SqliteMessageRow extends DataClass
           other.didNotifyRecipient == this.didNotifyRecipient &&
           other.isBookmarked == this.isBookmarked &&
           other.isDelivered == this.isDelivered &&
+          other.isSent == this.isSent &&
           other.handleRelationId == this.handleRelationId &&
           other.errorMessage == this.errorMessage &&
           other.hasEffectPlayed == this.hasEffectPlayed &&
@@ -4819,6 +4858,7 @@ class MessagesCompanion extends UpdateCompanion<SqliteMessageRow> {
   final Value<bool> didNotifyRecipient;
   final Value<bool> isBookmarked;
   final Value<bool> isDelivered;
+  final Value<bool?> isSent;
   final Value<int?> handleRelationId;
   final Value<String?> errorMessage;
   final Value<bool> hasEffectPlayed;
@@ -4866,6 +4906,7 @@ class MessagesCompanion extends UpdateCompanion<SqliteMessageRow> {
     this.didNotifyRecipient = const Value.absent(),
     this.isBookmarked = const Value.absent(),
     this.isDelivered = const Value.absent(),
+    this.isSent = const Value.absent(),
     this.handleRelationId = const Value.absent(),
     this.errorMessage = const Value.absent(),
     this.hasEffectPlayed = const Value.absent(),
@@ -4914,6 +4955,7 @@ class MessagesCompanion extends UpdateCompanion<SqliteMessageRow> {
     required bool didNotifyRecipient,
     required bool isBookmarked,
     required bool isDelivered,
+    this.isSent = const Value.absent(),
     this.handleRelationId = const Value.absent(),
     this.errorMessage = const Value.absent(),
     required bool hasEffectPlayed,
@@ -4971,6 +5013,7 @@ class MessagesCompanion extends UpdateCompanion<SqliteMessageRow> {
     Expression<bool>? didNotifyRecipient,
     Expression<bool>? isBookmarked,
     Expression<bool>? isDelivered,
+    Expression<bool>? isSent,
     Expression<int>? handleRelationId,
     Expression<String>? errorMessage,
     Expression<bool>? hasEffectPlayed,
@@ -5030,6 +5073,7 @@ class MessagesCompanion extends UpdateCompanion<SqliteMessageRow> {
         'did_notify_recipient': didNotifyRecipient,
       if (isBookmarked != null) 'is_bookmarked': isBookmarked,
       if (isDelivered != null) 'is_delivered': isDelivered,
+      if (isSent != null) 'is_sent': isSent,
       if (handleRelationId != null) 'handle_relation_id': handleRelationId,
       if (errorMessage != null) 'error_message': errorMessage,
       if (hasEffectPlayed != null) 'has_effect_played': hasEffectPlayed,
@@ -5080,6 +5124,7 @@ class MessagesCompanion extends UpdateCompanion<SqliteMessageRow> {
     Value<bool>? didNotifyRecipient,
     Value<bool>? isBookmarked,
     Value<bool>? isDelivered,
+    Value<bool?>? isSent,
     Value<int?>? handleRelationId,
     Value<String?>? errorMessage,
     Value<bool>? hasEffectPlayed,
@@ -5133,6 +5178,7 @@ class MessagesCompanion extends UpdateCompanion<SqliteMessageRow> {
       didNotifyRecipient: didNotifyRecipient ?? this.didNotifyRecipient,
       isBookmarked: isBookmarked ?? this.isBookmarked,
       isDelivered: isDelivered ?? this.isDelivered,
+      isSent: isSent ?? this.isSent,
       handleRelationId: handleRelationId ?? this.handleRelationId,
       errorMessage: errorMessage ?? this.errorMessage,
       hasEffectPlayed: hasEffectPlayed ?? this.hasEffectPlayed,
@@ -5283,6 +5329,9 @@ class MessagesCompanion extends UpdateCompanion<SqliteMessageRow> {
     if (isDelivered.present) {
       map['is_delivered'] = Variable<bool>(isDelivered.value);
     }
+    if (isSent.present) {
+      map['is_sent'] = Variable<bool>(isSent.value);
+    }
     if (handleRelationId.present) {
       map['handle_relation_id'] = Variable<int>(handleRelationId.value);
     }
@@ -5343,6 +5392,7 @@ class MessagesCompanion extends UpdateCompanion<SqliteMessageRow> {
           ..write('didNotifyRecipient: $didNotifyRecipient, ')
           ..write('isBookmarked: $isBookmarked, ')
           ..write('isDelivered: $isDelivered, ')
+          ..write('isSent: $isSent, ')
           ..write('handleRelationId: $handleRelationId, ')
           ..write('errorMessage: $errorMessage, ')
           ..write('hasEffectPlayed: $hasEffectPlayed, ')
@@ -10193,6 +10243,7 @@ typedef $$MessagesTableCreateCompanionBuilder =
       required bool didNotifyRecipient,
       required bool isBookmarked,
       required bool isDelivered,
+      Value<bool?> isSent,
       Value<int?> handleRelationId,
       Value<String?> errorMessage,
       required bool hasEffectPlayed,
@@ -10242,6 +10293,7 @@ typedef $$MessagesTableUpdateCompanionBuilder =
       Value<bool> didNotifyRecipient,
       Value<bool> isBookmarked,
       Value<bool> isDelivered,
+      Value<bool?> isSent,
       Value<int?> handleRelationId,
       Value<String?> errorMessage,
       Value<bool> hasEffectPlayed,
@@ -10519,6 +10571,11 @@ class $$MessagesTableFilterComposer
 
   ColumnFilters<bool> get isDelivered => $composableBuilder(
     column: $table.isDelivered,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<bool> get isSent => $composableBuilder(
+    column: $table.isSent,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -10823,6 +10880,11 @@ class $$MessagesTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<bool> get isSent => $composableBuilder(
+    column: $table.isSent,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   ColumnOrderings<String> get errorMessage => $composableBuilder(
     column: $table.errorMessage,
     builder: (column) => ColumnOrderings(column),
@@ -11077,6 +11139,9 @@ class $$MessagesTableAnnotationComposer
     builder: (column) => column,
   );
 
+  GeneratedColumn<bool> get isSent =>
+      $composableBuilder(column: $table.isSent, builder: (column) => column);
+
   GeneratedColumn<String> get errorMessage => $composableBuilder(
     column: $table.errorMessage,
     builder: (column) => column,
@@ -11238,6 +11303,7 @@ class $$MessagesTableTableManager
                 Value<bool> didNotifyRecipient = const Value.absent(),
                 Value<bool> isBookmarked = const Value.absent(),
                 Value<bool> isDelivered = const Value.absent(),
+                Value<bool?> isSent = const Value.absent(),
                 Value<int?> handleRelationId = const Value.absent(),
                 Value<String?> errorMessage = const Value.absent(),
                 Value<bool> hasEffectPlayed = const Value.absent(),
@@ -11285,6 +11351,7 @@ class $$MessagesTableTableManager
                 didNotifyRecipient: didNotifyRecipient,
                 isBookmarked: isBookmarked,
                 isDelivered: isDelivered,
+                isSent: isSent,
                 handleRelationId: handleRelationId,
                 errorMessage: errorMessage,
                 hasEffectPlayed: hasEffectPlayed,
@@ -11334,6 +11401,7 @@ class $$MessagesTableTableManager
                 required bool didNotifyRecipient,
                 required bool isBookmarked,
                 required bool isDelivered,
+                Value<bool?> isSent = const Value.absent(),
                 Value<int?> handleRelationId = const Value.absent(),
                 Value<String?> errorMessage = const Value.absent(),
                 required bool hasEffectPlayed,
@@ -11381,6 +11449,7 @@ class $$MessagesTableTableManager
                 didNotifyRecipient: didNotifyRecipient,
                 isBookmarked: isBookmarked,
                 isDelivered: isDelivered,
+                isSent: isSent,
                 handleRelationId: handleRelationId,
                 errorMessage: errorMessage,
                 hasEffectPlayed: hasEffectPlayed,

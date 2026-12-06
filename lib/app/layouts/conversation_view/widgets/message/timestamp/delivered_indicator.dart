@@ -110,10 +110,14 @@ class _DeliveredIndicatorState extends State<DeliveredIndicator> with ThemeHelpe
               : null);
     } else if (message.isDelivered) {
       return buildTwoPiece("Delivered", null);
-    } else if (_isSendingDisplayed && !(controller.cvController?.chat.isGroup ?? _isGroup) && !iOS) {
+    } else if (controller.hasError.value) {
+      return buildTwoPiece("Not Delivered", null);
+    } else if (controller.isSending.value || (_isSendingDisplayed && controller.isSent.value)) {
       return buildTwoPiece("Sending...", "");
-    } else if (widget.forceShow) {
+    } else if (widget.forceShow && controller.isSent.value) {
       return buildTwoPiece("Sent", buildDate(message.dateCreated));
+    } else if (widget.forceShow) {
+      return buildTwoPiece("Unknown", null);
     }
 
     return [];
@@ -134,6 +138,9 @@ class _DeliveredIndicatorState extends State<DeliveredIndicator> with ThemeHelpe
         controller.audioWasKept.value;
         controller.dateDelivered.value;
         controller.dateRead.value;
+        controller.hasError.value;
+        controller.isSent.value;
+        controller.isSending.value;
         return shouldShow && getText().isNotEmpty
             ? Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 15).add(EdgeInsets.only(

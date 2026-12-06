@@ -51,6 +51,7 @@ mixin SqliteMessageStore implements MessageStore, SqliteStorePart {
       final existing = await _row(tx, 'guid = ?', [inputMessage.guid ?? '']);
       if (existing != null) {
         inputMessage.id = existing.id;
+        Message.reconcileFields(existing, inputMessage);
         inputMessage.text ??= existing.text;
         inputMessage.service ??= existing.service;
         // Preserve existing handleRelation if available

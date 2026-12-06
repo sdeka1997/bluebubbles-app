@@ -823,34 +823,8 @@ class MessagesService extends GetxController {
     toUpdate ??= struct.getMessage(updated.guid!);
     if (toUpdate == null) return;
 
-    // Capture the previous edit date BEFORE the merge/updateFromMessage below.
-    // toUpdate is the *same* Message instance held by messageState.message, so
-    // updateFromMessage() mutates toUpdate.dateEdited in place — comparing
-    // against toUpdate after that point would always be equal and the
-    // buildMessageParts guard would never fire. See the guard below.
-    final previousDateEdited = toUpdate.dateEdited;
-    final previousDateDeleted = toUpdate.dateDeleted;
-    final lackedBody = toUpdate.attributedBody.isEmpty;
-    final hadSummary = Message.hasSummaryContent(toUpdate.messageSummaryInfo);
-
-    // Preserve authoritative fields before merging — Message.merge is written for
-    // existing(older).merge(newMessage(newer)), but here we call it inverted:
-    // `updated` is the authoritative new state and `toUpdate` is the stale struct
-    // copy. Merge would copy stale error/attributedBody/messageSummaryInfo from
-    // toUpdate onto updated, reverting server-side edits/retractions in memory
-    // (the DB write path handles this correctly, which is why re-entering the
-    // chat shows the right thing). Snapshot and restore the incoming values.
-    final incomingError = updated.error;
-    final incomingErrorMessage = updated.errorMessage;
-    final incomingAttributedBody = updated.attributedBody;
-    final incomingSummaryInfo = updated.messageSummaryInfo;
-    final incomingPayloadData = updated.payloadData;
-    updated = updated.mergeWith(toUpdate);
-    updated.error = incomingError;
-    updated.errorMessage = incomingErrorMessage;
-    if (incomingAttributedBody.isNotEmpty) updated.attributedBody = incomingAttributedBody;
-    if (incomingSummaryInfo.isNotEmpty) updated.messageSummaryInfo = incomingSummaryInfo;
-    if (incomingPayloadData != null) updated.payloadData = incomingPayloadData;
+    // Stored -> incoming: content freshness and send evidence are independent.
+    updated = Message.merge(toUpdate, updated);
     struct.removeMessage(oldGuid ?? updated.guid!);
     struct.removeAttachments(toUpdate.dbAttachments.map((e) => e.guid!));
     struct.addMessages([updated]);
@@ -865,19 +839,6 @@ class MessagesService extends GetxController {
     if (messageState != null) {
       messageState.updateFromMessage(updated);
       Logger.debug("Updated MessageState for message ${updated.guid}", tag: "MessageState");
-
-      // If dateEdited changed, messageSummaryInfo has new edit/retraction data.
-      // Force-rebuild parts so isUnsent flags and edit history reflect the update.
-      // This mirrors the `hasEdited` check in MessageState.updateMessage (web path).
-      // Compare against previousDateEdited (snapshotted above) rather than
-      // toUpdate.dateEdited — updateFromMessage() just mutated toUpdate in place.
-      // A full copy completing a trimmed push brings formatting or edit history the
-      // parts were built without.
-      final gainedDetail = (lackedBody && incomingAttributedBody.isNotEmpty) ||
-          (!hadSummary && Message.hasSummaryContent(incomingSummaryInfo));
-      if (updated.dateEdited != previousDateEdited || updated.dateDeleted != previousDateDeleted || gainedDetail) {
-        messageState.buildMessageParts(force: true);
-      }
 
       // If guid changed (temp -> real), update the map
       if (oldGuid != null && oldGuid != updated.guid) {

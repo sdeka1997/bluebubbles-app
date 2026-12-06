@@ -43,6 +43,7 @@ class MethodChannelHandlers {
       MethodChannelInboundMethods.newServerUrl: _handleNewServerUrl,
       MethodChannelInboundMethods.newMessage: _handleNewMessage,
       MethodChannelInboundMethods.updatedMessage: _handleUpdatedMessage,
+      'message-send-error': _handleUpdatedMessage,
       MethodChannelInboundMethods.groupNameChange: _handleGroupUpdate,
       MethodChannelInboundMethods.participantRemoved: _handleGroupUpdate,
       MethodChannelInboundMethods.participantAdded: _handleGroupUpdate,

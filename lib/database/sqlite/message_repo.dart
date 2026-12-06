@@ -378,6 +378,22 @@ class MessageRepo {
   /// `sort_at_us` follows the dates. Sets each message's id. Relations are
   /// written from `chat.targetId` / `handleRelation.targetId`.
   Future<List<Message>> upsert(WriteTx tx, List<Message> messages) async {
+    // Reconcile scalar evidence even for callers that bypass sync helpers.
+    // Track earlier copies within this batch as well as persisted rows.
+    final known = <String, Message>{};
+    final guids = messages.map((m) => m.guid).whereType<String>().toSet().toList();
+    for (final chunk in guids.slices(500)) {
+      for (final row in await tx.select(
+        'SELECT * FROM messages WHERE guid IN (${sqlPlaceholders(chunk.length)})', chunk,
+      )) {
+        known[row['guid'] as String] = messageFromRow(row);
+      }
+    }
+    for (final message in messages) {
+      final stored = known[message.guid];
+      if (stored != null) Message.reconcileFields(stored, message);
+      if (message.guid != null) known[message.guid!] = message;
+    }
     await saveByKey(
       tx,
       'messages',
@@ -426,23 +442,21 @@ class MessageRepo {
   Future<Message?> replace(WriteTx tx, String oldGuid, Message incoming) async {
     final existing = await MessageRepo(tx).byGuid(oldGuid);
     if (existing == null) return null;
+    Message.reconcileFields(existing, incoming);
     existing.guid = incoming.guid ?? existing.guid;
-    // An edit or unsend always moves dateEdited. Text alone can't tell: a push carries the
-    // server's trimmed text, a full copy Apple's untrimmed text.
-    final edited =
-        incoming.dateEdited != null &&
-        incoming.dateEdited!.microsecondsSinceEpoch != existing.dateEdited?.microsecondsSinceEpoch;
-    if (incoming.attributedBody.isNotEmpty || edited) existing.attributedBody = incoming.attributedBody;
-    if (incoming.messageSummaryInfo.isNotEmpty || edited) {
-      existing.messageSummaryInfo = incoming.messageSummaryInfo;
-    }
-    if (incoming.text != null) existing.text = incoming.text;
-    existing.service ??= incoming.service;
-    existing.dateDelivered = incoming.dateDelivered ?? existing.dateDelivered;
+    existing.text = incoming.text;
+    existing.subject = incoming.subject;
+    existing.attributedBody = incoming.attributedBody;
+    existing.messageSummaryInfo = incoming.messageSummaryInfo;
+    existing.dateEdited = incoming.dateEdited;
+    existing.isSent = incoming.isSent;
+    existing.error = incoming.error;
+    existing.errorMessage = incoming.errorMessage;
     existing.isDelivered = incoming.isDelivered;
-    existing.dateRead = incoming.dateRead ?? existing.dateRead;
+    existing.dateDelivered = incoming.dateDelivered;
+    existing.dateRead = incoming.dateRead;
+    existing.service ??= incoming.service;
     existing.datePlayed = incoming.datePlayed ?? existing.datePlayed;
-    existing.dateEdited = incoming.dateEdited ?? existing.dateEdited;
     existing.country = incoming.country ?? existing.country;
     existing.threadOriginatorPart = incoming.threadOriginatorPart ?? existing.threadOriginatorPart;
     existing.payloadData = incoming.payloadData ?? existing.payloadData;
@@ -451,8 +465,7 @@ class MessageRepo {
     }
     existing.wasDeliveredQuietly = incoming.wasDeliveredQuietly || existing.wasDeliveredQuietly;
     existing.didNotifyRecipient = incoming.didNotifyRecipient || existing.didNotifyRecipient;
-    existing.error = incoming.error;
-    existing.errorMessage = incoming.errorMessage;
+
     await tx.update('messages', messageToRow(existing));
     return existing;
   }

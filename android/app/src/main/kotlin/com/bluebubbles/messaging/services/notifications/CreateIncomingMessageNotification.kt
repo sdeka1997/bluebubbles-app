@@ -201,16 +201,16 @@ class CreateIncomingMessageNotification: MethodCallHandlerImpl() {
             .setStyle(style)
             .setAllowSystemGeneratedContextualActions(true)
             .setColor(4888294)
-            .addAction(markAsReadAction)
             .addAction(replyAction)
+            .addAction(markAsReadAction)
             .addAction(archiveAction)
             .addPerson(sender)
             .addExtras(extras)
 
         // Build wearable extender
         val wearableExtender = NotificationCompat.WearableExtender()
-            .addAction(markAsReadAction)
             .addAction(replyAction)
+            .addAction(markAsReadAction)
             .addAction(archiveAction)
         notificationBuilder.extend(wearableExtender)
 

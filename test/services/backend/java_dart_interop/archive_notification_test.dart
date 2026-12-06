@@ -86,19 +86,19 @@ void main() {
     expect(worker, contains('it.notification.extras.getString("chatGuid") == chatGuid'));
   });
 
-  test('Android drawer and wearable expose read, reply, archive, not reactions', () {
+  test('Android drawer and wearable expose reply, read, archive, not reactions', () {
     final source = File(
       'android/app/src/main/kotlin/com/bluebubbles/messaging/services/notifications/CreateIncomingMessageNotification.kt',
     ).readAsStringSync();
     expect(
       RegExp(
-        r'\.addAction\(markAsReadAction\)\s*\.addAction\(replyAction\)\s*\.addAction\(archiveAction\)',
+        r'\.addAction\(replyAction\)\s*\.addAction\(markAsReadAction\)\s*\.addAction\(archiveAction\)',
       ).allMatches(source).length,
       2,
     );
     expect(source, isNot(contains('LikeMessage')));
     final settings = File('lib/app/layouts/settings/pages/system/notification_panel.dart').readAsStringSync();
     expect(settings, isNot(contains('Quick Reaction from Notifications')));
-    expect(settings, contains('Mark As Read · Reply · Archive'));
+    expect(settings, contains('Reply · Mark As Read · Archive'));
   });
 }

@@ -46,7 +46,8 @@ mixin SqliteSyncHelperStore implements SyncHelperStore, SqliteStorePart {
       for (final message in messages) {
         final stored = existing[message.guid];
         message.appleChatGuid ??= chat.guid;
-        final merged = stored == null ? message : Message.merge(message, stored);
+        final merged = stored == null ? message : Message.merge(stored, message);
+        merged.appleChatGuid = message.appleChatGuid;
         merged.chat
           ..loadedFromSqlite(chat.id, label: 'Message.chat')
           ..fill(chat);

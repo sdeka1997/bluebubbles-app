@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:bluebubbles/services/backend/accepted_message.dart';
 import 'dart:collection';
 import 'dart:io';
 
@@ -535,29 +536,34 @@ class IncomingMessageHandler {
     }
 
     final existingGuid = tempGuid ?? existing.guid!;
+    var applied = m;
     await applyUpdatedMessageEffects(
       message: m,
-      // Persist the field update first. Message.merge preserves the original
-      // date for a same-GUID 3/3 resend.
+      // Dispatch the state actually accepted by persistence, not a stale echo
+      // rejected by supersedes (which could reintroduce a failure in the UI).
       persistMessage: () => _replaceMessage(c, existingGuid, existing!, m),
-      // Attachment repairs still carry the current group-photo metadata.
-      persistAttachments: () => _replaceAttachments(c, existingGuid, existing!, m, replacementAttachments),
+      // Reload after attachment repairs too, so dispatch cannot restore stale
+      // temporary attachment GUIDs over the post-swap state.
+      persistAttachments: () async {
+        await _replaceAttachments(c, existingGuid, existing!, m, replacementAttachments);
+        applied = await MessagingStore.current.messageByGuid(m.guid!) ?? existing!;
+      },
       refreshGroupPhotoIcon: () async => _updateGroupPhotoIcon(c, m),
       dispatchTranscript: () async {
         // Silent state never enters an active transcript. Visible updates keep
         // the existing UI and chat-list refresh path.
         if (isIsolate) return;
-        _dispatchUpdatedMessage(c, m, oldGuid: tempGuid);
+        _dispatchUpdatedMessage(c, applied, oldGuid: tempGuid);
         ChatsSvc.updateChat(c, override: true);
         final chatState = ChatsSvc.getChatState(c.guid);
         if (chatState != null && chatState.latestMessage.value?.guid == m.guid) {
-          ChatsSvc.updateChatLatestMessage(c.guid, m);
+          ChatsSvc.updateChatLatestMessage(c.guid, applied);
         }
       },
     );
 
     if (c.id != null && GetIt.I.isRegistered<NotificationsService>()) {
-      await clearResolvedFailedNotice(stored: existing, update: m, chatId: c.id!);
+      await clearResolvedFailedNotice(stored: existing, update: applied, chatId: c.id!);
     }
   }
 
@@ -615,31 +621,12 @@ class IncomingMessageHandler {
   ///
   /// Handles the case where a parallel delivery path (e.g. HTTP response +
   /// socket) has already written [replacement.guid] to the DB.
+  @visibleForTesting
+  Future<void> debugReplaceMessage(Chat chat, String existingGuid, Message existing, Message replacement) =>
+      _replaceMessage(chat, existingGuid, existing, replacement);
+
   Future<void> _replaceMessage(Chat chat, String existingGuid, Message existing, Message replacement) async {
-    final alreadyPresent = replacement.guid == null
-        ? null
-        : await MessagingStore.current.messageByGuid(replacement.guid!);
-
-    if (alreadyPresent != null) {
-      // The replacement record already exists (parallel delivery). Overwrite it
-      // when the incoming payload supersedes it: newer, or completing a push copy
-      // the server trimmed to fit FCM.
-      if (replacement.supersedes(alreadyPresent)) {
-        await Message.replaceMessage(replacement.guid, replacement);
-      }
-
-      // Clean up the stale temp record when the real one is now present.
-      if (existingGuid != replacement.guid) {
-        final stale = await MessagingStore.current.messageByGuid(existingGuid);
-        if (stale != null) Message.delete(stale.guid!);
-      }
-    } else {
-      try {
-        await Message.replaceMessage(existingGuid, replacement);
-      } catch (ex, st) {
-        Logger.warn('[_replaceMessage] failed: $existingGuid → ${replacement.guid}', error: ex, trace: st, tag: _tag);
-      }
-    }
+    await reconcileAcceptedMessage(chat, existingGuid, replacement);
   }
 
   /// Swaps attachment GUIDs on the replacement message's attachments.
