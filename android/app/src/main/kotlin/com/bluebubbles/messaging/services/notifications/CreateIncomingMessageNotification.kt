@@ -135,7 +135,7 @@ class CreateIncomingMessageNotification: MethodCallHandlerImpl() {
                 .setType("MarkChatRead"),
             PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val markAsReadAction = NotificationCompat.Action.Builder(0, "Mark As Read", markAsReadIntent)
+        val markAsReadAction = NotificationCompat.Action.Builder(0, "Mark read", markAsReadIntent)
             .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_MARK_AS_READ)
             .setShowsUserInterface(false)
             .build()

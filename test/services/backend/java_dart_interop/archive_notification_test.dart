@@ -96,9 +96,12 @@ void main() {
       ).allMatches(source).length,
       2,
     );
+    expect(source, contains('NotificationCompat.Action.Builder(0, "Mark read", markAsReadIntent)'));
+    expect(source, contains('notificationBuilder.setBubbleMetadata(bubbleMetadata)'));
+    expect(source, contains('notificationBuilder.setShortcutId(chatGuid)'));
     expect(source, isNot(contains('LikeMessage')));
     final settings = File('lib/app/layouts/settings/pages/system/notification_panel.dart').readAsStringSync();
     expect(settings, isNot(contains('Quick Reaction from Notifications')));
-    expect(settings, contains('Reply · Mark As Read · Archive'));
+    expect(settings, contains('Reply · Mark read · Archive'));
   });
 }
