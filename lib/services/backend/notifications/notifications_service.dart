@@ -17,6 +17,7 @@ import 'package:flutter/material.dart' hide Notification;
 import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart' hide Message;
 import 'package:get/get.dart';
+import 'package:bluebubbles/services/backend/notifications/android_reaction_quote.dart';
 import 'package:bluebubbles/services/backend/notifications/desktop_notification.dart';
 import 'package:path/path.dart';
 import 'package:synchronized/synchronized.dart';
@@ -258,7 +259,11 @@ class NotificationsService {
     final guid = chat.guid;
     final contactName = message.handleRelation.target?.displayName ?? "Unknown";
     final title = isGroup ? (ChatsSvc.getChatState(chat.guid)?.title.value ?? chat.getTitle()) : contactName;
-    final text = hideContent ? "iMessage" : message.getNotificationText();
+    final text = hideContent
+        ? "iMessage"
+        : !kIsWeb && Platform.isAndroid
+            ? androidNotificationText(message)
+            : message.getNotificationText();
     final isReaction = !isNullOrEmpty(message.associatedMessageGuid);
 
     if (kIsWeb && Notification.permission == "granted") {

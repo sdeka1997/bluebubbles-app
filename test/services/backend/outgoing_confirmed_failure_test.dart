@@ -1,9 +1,13 @@
+import 'dart:async';
+import 'package:bluebubbles/helpers/types/constants.dart';
+
+import 'package:dio/dio.dart';
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/database/store/messaging_store.dart';
 import 'package:bluebubbles/services/services.dart';
 import 'package:bluebubbles/services/isolates/global_isolate.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:get/get.dart';
+import 'package:get/get.dart' hide Response;
 import 'package:bluebubbles/models/attachment_upload_progress.dart';
 import 'package:get_it/get_it.dart';
 
@@ -64,6 +68,132 @@ void main() {
       await GetIt.I.unregister<LifecycleService>();
       await GetIt.I.unregister<GlobalIsolate>();
       await GetIt.I.unregister<ChatsService>();
+    });
+
+    test('socket-confirmed sent without receipts ignores late HTTP transport failure in background', () async {
+      GetIt.I.registerSingleton<SettingsService>(SettingsService()..settings = Settings());
+      addTearDown(() => GetIt.I.unregister<SettingsService>());
+      final pending = await fixture().message('temp-socket-sent', chat, t0);
+      final tempGuid = pending.guid!;
+      final http = Completer<Map<String, dynamic>>();
+      final finalized = Completer<Message>();
+      final sending = handler.debugSendWithRace(
+        tempGuid: tempGuid,
+        chat: chat,
+        httpCall: () => http.future,
+        onSuccess: (_) async => fail('HTTP must fail'),
+        onError: (error, _) async {
+          finalized.complete(await handler.debugFinalizeOutgoingFailure(chat, pending, tempGuid, error));
+        },
+      );
+      await fixture().store.replaceMessage(
+        tempGuid,
+        Message(guid: 'real-socket-sent', isFromMe: true, isSent: true),
+      );
+      handler.completeSendProgressIfExists(tempGuid, Origin.incomingMessageHandler);
+      await sending;
+      http.completeError(DioException(
+        requestOptions: RequestOptions(path: '/message/text'),
+        type: DioExceptionType.receiveTimeout,
+      ));
+      final result = await finalized.future;
+      expect(notifications.failed, isEmpty);
+      expect(result.guid, 'real-socket-sent');
+      expect(result.error, 0);
+      expect(pending.error, 0, reason: 'classification must not mutate the original message');
+      final stored = (await fixture().store.messageById(pending.id!))!;
+      expect(stored.isSent, isTrue);
+      expect(stored.error, 0);
+      expect(stored.dateDelivered, isNull);
+      expect(stored.dateRead, isNull);
+    });
+
+    for (final type in DioExceptionType.values) {
+      test('sent-only confirmation classifies Dio $type without mutation', () async {
+        final pending = await fixture().message('temp-classify', chat, t0);
+        await fixture().store.replaceMessage(
+          pending.guid,
+          Message(guid: 'real-classify', isFromMe: true, isSent: true),
+        );
+        final request = RequestOptions(path: '/message/text');
+        final error = DioException(
+          requestOptions: request,
+          type: type,
+          response: type == DioExceptionType.badResponse
+              ? Response(requestOptions: request, statusCode: 400, data: {'error': 'rejected'})
+              : null,
+        );
+        final result = await handler.debugFinalizeOutgoingFailure(chat, pending, pending.guid!, error);
+        final transport = [
+          DioExceptionType.connectionTimeout,
+          DioExceptionType.sendTimeout,
+          DioExceptionType.receiveTimeout,
+          DioExceptionType.connectionError,
+        ].contains(type);
+        expect(notifications.failed, transport ? isEmpty : [chat.guid]);
+        if (transport) {
+          expect(result.guid, 'real-classify');
+          expect(result.error, 0);
+          expect(pending.error, 0);
+        }
+        expect((await fixture().store.messageById(pending.id!))!.error, 0);
+      });
+    }
+
+    for (final evidence in ['pending', 'unknown', 'unmatched', 'apple-error', 'incoming', 'temporary']) {
+      test('typed transport failure does not suppress $evidence', () async {
+        final pending = await fixture().message('temp-negative', chat, t0);
+        if (evidence == 'unmatched') {
+          final other = await fixture().message('real-unrelated', chat, t0 + 1);
+          await fixture().db.write((tx) => tx.execute('UPDATE messages SET is_sent = 1 WHERE id = ?', [other.id]));
+        } else if (evidence == 'temporary') {
+          await fixture().db.write((tx) => tx.execute('UPDATE messages SET is_sent = 1 WHERE id = ?', [pending.id]));
+        } else {
+          await fixture().store.replaceMessage(
+            pending.guid,
+            Message(
+              guid: 'real-negative',
+              isFromMe: true,
+              isSent: evidence == 'unknown' ? null : evidence != 'pending',
+              error: evidence == 'apple-error' ? 1001 : 0,
+            ),
+          );
+          if (evidence == 'incoming') {
+            await fixture().db.write((tx) => tx.execute('UPDATE messages SET is_from_me = 0 WHERE id = ?', [pending.id]));
+          }
+        }
+        await handler.debugFinalizeOutgoingFailure(chat, pending, pending.guid!, DioException(
+          requestOptions: RequestOptions(path: '/message/text'),
+          type: DioExceptionType.connectionError,
+        ));
+        expect(notifications.failed, [chat.guid]);
+        if (evidence == 'apple-error') {
+          expect((await fixture().store.messageById(pending.id!))!.error, 1001);
+        }
+      });
+    }
+
+    test('generic unknown error does not use sent-only confirmation', () async {
+      final pending = await fixture().message('temp-generic', chat, t0);
+      await fixture().store.replaceMessage(
+        pending.guid, Message(guid: 'real-generic', isFromMe: true, isSent: true),
+      );
+      await handler.debugFinalizeOutgoingFailure(chat, pending, pending.guid!, Exception('unknown'));
+      expect(notifications.failed, [chat.guid]);
+    });
+
+    test('transport-typed exception with HTTP response is not transport-only', () async {
+      final pending = await fixture().message('temp-response', chat, t0);
+      await fixture().store.replaceMessage(
+        pending.guid, Message(guid: 'real-response', isFromMe: true, isSent: true),
+      );
+      final request = RequestOptions(path: '/message/text');
+      await handler.debugFinalizeOutgoingFailure(chat, pending, pending.guid!, DioException(
+        requestOptions: request,
+        type: DioExceptionType.receiveTimeout,
+        response: Response(requestOptions: request, statusCode: 500),
+      ));
+      expect(notifications.failed, [chat.guid]);
     });
 
     test('confirmed attachment clears progress without a transfer error', () async {

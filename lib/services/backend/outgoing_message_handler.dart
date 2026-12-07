@@ -1065,10 +1065,16 @@ class OutgoingMessageHandler {
     Future<void> Function(Message message)? onExtra,
     Future<void> Function(Message errorMsg)? onFailure,
   }) async {
-    // A socket receipt can replace this exact local row before the HTTP
-    // transport reports a late failure. Only positive delivery/read evidence
-    // for that row overrides the transport error; a missing temp GUID alone
-    // does not prove success (it may have been deleted).
+    // A socket update can replace this exact local row before HTTP fails.
+    // Apple isSent is sufficient only for typed transport failures without a
+    // server response; unknown errors and explicit rejections keep their handling.
+    // Do not call handleSendError to classify here: it mutates the message.
+    final isTransportFailure = error is DioException &&
+        error.response == null &&
+        (error.type == DioExceptionType.connectionTimeout ||
+            error.type == DioExceptionType.sendTimeout ||
+            error.type == DioExceptionType.receiveTimeout ||
+            error.type == DioExceptionType.connectionError);
     if (error != null && m.id != null) {
       Message? confirmed;
       try {
@@ -1081,7 +1087,7 @@ class OutgoingMessageHandler {
           !(confirmed.guid?.startsWith('temp-') ?? true) &&
           confirmed.isFromMe == true &&
           confirmed.error == 0 &&
-          (confirmed.isDelivered || confirmed.dateRead != null)) {
+          (confirmed.isDelivered || confirmed.dateRead != null || (isTransportFailure && confirmed.isSent == true))) {
         await onExtra?.call(confirmed);
         return confirmed;
       }

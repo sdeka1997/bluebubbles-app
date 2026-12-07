@@ -340,7 +340,12 @@ extension RandomListChoice<E> on List<E> {
 }
 
 extension MessageNotificationExtension on Message {
-  String getNotificationText({bool withSender = false, bool hideContactInfo = false, bool hideMessageContent = false}) {
+  String getNotificationText({
+    bool withSender = false,
+    bool hideContactInfo = false,
+    bool hideMessageContent = false,
+    String Function(String)? formatReactionQuote,
+  }) {
     String compute() {
       if (isGroupEvent) return groupEventText;
       if (expressiveSendStyleId == "com.apple.MobileSMS.expressivesend.invisibleink") {
@@ -446,6 +451,9 @@ extension MessageNotificationExtension on Message {
                     (!isNullOrEmpty(associatedMessage.subject?.trim()) ? "\n" : "") +
                     (associatedMessage.text ?? "");
               }
+            }
+            if (!attachment && formatReactionQuote != null) {
+              messageText = formatReactionQuote(messageText);
             }
             return '$reactionSender $verb ${attachment ? "" : "“"}$messageText${attachment ? "" : "”"}';
           }
