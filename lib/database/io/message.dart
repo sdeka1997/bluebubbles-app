@@ -1,3 +1,4 @@
+import 'package:bluebubbles/database/store/message_local_patch.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
@@ -361,13 +362,24 @@ class Message {
 
   Message setPlayedDate({DateTime? timestamp}) {
     datePlayed = timestamp ?? DateTime.now().toUtc();
-    unawaited(saveAsync());
+    if (!kIsWeb && guid != null) {
+      unawaited(MessageInterface.patchLocalMessage(guid!, MessageLocalPatch.played(datePlayed)));
+    }
     return this;
+  }
+
+  Future<void> setBookmark(bool value) async {
+    isBookmarked = value;
+    if (!kIsWeb && guid != null) {
+      await MessageInterface.patchLocalMessage(guid!, MessageLocalPatch.bookmark(value));
+    }
   }
 
   Message setEffectPlayed() {
     hasEffectPlayed = true;
-    unawaited(saveAsync());
+    if (!kIsWeb && guid != null) {
+      unawaited(MessageInterface.patchLocalMessage(guid!, const MessageLocalPatch.effectPlayed()));
+    }
     return this;
   }
 

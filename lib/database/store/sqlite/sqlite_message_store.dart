@@ -1,3 +1,4 @@
+import 'package:bluebubbles/database/store/message_local_patch.dart';
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/database/sqlite/attachment_repo.dart';
 import 'package:bluebubbles/database/sqlite/db.dart';
@@ -74,9 +75,13 @@ mixin SqliteMessageStore implements MessageStore, SqliteStorePart {
         inputMessage.isBookmarked = existing?.isBookmarked ?? inputMessage.isBookmarked;
       }
 
-      // Without [chat] the message is saved unlinked, as ObjectBox's put of
-      // an unset ToOne stores no chat.
-      if (chat != null) inputMessage.chat.targetId = chat.id;
+      // An omitted relation is not an unlink request. Isolate serialization
+      // drops ToOne, so resolve omission against the row under the write lock.
+      if (chat != null) {
+        inputMessage.chat.targetId = chat.id;
+      } else if (!inputMessage.chat.hasValue && existing != null) {
+        inputMessage.chat.targetId = existing.chat.targetId;
+      }
       try {
         final row = messageToRow(inputMessage);
         if (existing != null) {
@@ -90,6 +95,34 @@ mixin SqliteMessageStore implements MessageStore, SqliteStorePart {
         if (!isUniqueViolation(e)) rethrow;
       }
       return inputMessage.id!;
+    });
+  }
+
+  @override
+  Future<bool> patchLocalMessage(String guid, MessageLocalPatch patch) {
+    patch = MessageLocalPatch.fromMap(patch.toMap());
+    return db.write((tx) async {
+      final existing = await _row(tx, 'guid = ?', [guid]);
+      if (existing == null) return false;
+      switch (patch.kind) {
+        case 'metadata':
+          final metadata = <String, dynamic>{...?existing.metadata};
+          metadata.removeWhere((key, _) => patch.removedKeys.contains(key));
+          metadata.addAll(patch.values);
+          existing.metadata = metadata;
+          await tx.execute('UPDATE messages SET metadata_json = ? WHERE id = ?', [existing.dbMetadata, existing.id]);
+          break;
+        case 'effectPlayed':
+          await tx.execute('UPDATE messages SET has_effect_played = ? WHERE id = ?', [1, existing.id]);
+          break;
+        case 'bookmark':
+          await tx.execute('UPDATE messages SET is_bookmarked = ? WHERE id = ?', [patch.bookmark! ? 1 : 0, existing.id]);
+          break;
+        case 'played':
+          await tx.execute('UPDATE messages SET date_played_us = ? WHERE id = ?', [patch.playedAt?.microsecondsSinceEpoch, existing.id]);
+          break;
+      }
+      return true;
     });
   }
 

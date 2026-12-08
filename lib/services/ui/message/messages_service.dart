@@ -814,27 +814,38 @@ class MessagesService extends GetxController {
   }
 
   void updateMessage(Message updated, {String? oldGuid}) {
-    // Try to find the message - check oldGuid first, then fallback to updated.guid
-    // This handles race conditions where the GUID was already replaced
-    Message? toUpdate;
-    if (oldGuid != null) {
-      toUpdate = struct.getMessage(oldGuid);
-    }
-    toUpdate ??= struct.getMessage(updated.guid!);
-    if (toUpdate == null) return;
+    final keys = {updated.guid!, ?oldGuid};
+    final inTimeline = keys.any((key) => struct.getMessage(key) != null);
+    final states = keys.map((key) => messageStates[key]).whereType<MessageState>().toList();
+    // Reconcile the old identity first, then the accepted identity. Merging
+    // real -> temp would reset send evidence before the sparse real update.
+    // Include states in each identity group, not after all cache owners.
+    final existing = [
+      for (final key in {?oldGuid, updated.guid!}) ...[
+        ...struct.existingMessages(key),
+        if (messageStates[key] != null) messageStates[key]!.message,
+      ],
+    ];
+    if (existing.isEmpty) return;
 
-    // Stored -> incoming: content freshness and send evidence are independent.
-    updated = Message.merge(toUpdate, updated);
-    struct.removeMessage(oldGuid ?? updated.guid!);
-    struct.removeAttachments(toUpdate.dbAttachments.map((e) => e.guid!));
-    struct.addMessages([updated]);
-
-    // Update MessageState - try oldGuid first, then fallback to updated.guid
-    MessageState? messageState;
-    if (oldGuid != null) {
-      messageState = messageStates[oldGuid];
+    // Reconcile all loaded projections before applying the accepted update.
+    // Sparse copies must not erase richer content or stronger receipt evidence.
+    var accepted = existing.first;
+    for (final cached in existing.skip(1)) {
+      if (!identical(accepted, cached)) accepted = Message.merge(accepted, cached);
     }
-    messageState ??= messageStates[updated.guid!];
+    updated = Message.merge(accepted, updated);
+    for (final cached in existing) {
+      if (!identical(cached, updated)) Message.merge(cached, updated);
+    }
+    struct.updateExisting(updated, oldGuid: oldGuid);
+    // Preserve normal main-message routing (notably temp reply promotion),
+    // without inserting thread-only parents into the timeline.
+    if (inTimeline) struct.addMessages([updated]);
+    for (final state in states.skip(1)) {
+      state.updateFromMessage(updated);
+    }
+    final messageState = states.firstOrNull;
 
     if (messageState != null) {
       messageState.updateFromMessage(updated);
@@ -856,20 +867,16 @@ class MessagesService extends GetxController {
         // _updateIndicatorsForMessage targets the correct messageStates entry.
         _renameIndicatorTracking(oldGuid, updated.guid!);
       }
-    } else if (updated.guid != null) {
-      // State doesn't exist, create it
-      final state = MessageState(updated);
-      state.onInit();
-      messageStates[updated.guid!] = state;
     }
 
     // Trigger granular update for this specific message
     messageUpdateTrigger[updated.guid!] = DateTime.now().millisecondsSinceEpoch;
 
     // Incrementally update indicator ownership; dates or GUID may have changed.
-    _updateIndicatorsForMessage(updated);
-
-    updateFunc.call(updated, oldGuid: oldGuid);
+    if (inTimeline) {
+      _updateIndicatorsForMessage(updated);
+      updateFunc.call(updated, oldGuid: oldGuid);
+    }
   }
 
   void removeMessage(Message toRemove) {
@@ -1271,8 +1278,7 @@ class MessagesService extends GetxController {
   /// Toggle bookmark status on a message
   /// Updates DB and MessageState
   void toggleBookmark(Message message) {
-    message.isBookmarked = !message.isBookmarked;
-    unawaited(message.saveAsync(updateIsBookmarked: true));
+    unawaited(message.setBookmark(!message.isBookmarked));
 
     // Update MessageState if it exists
     final messageState = getMessageStateIfExists(message.guid!);

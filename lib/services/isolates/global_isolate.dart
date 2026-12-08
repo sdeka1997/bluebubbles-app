@@ -794,6 +794,7 @@ enum IsolateRequestType {
   restoreMessage,
   fetchAssociatedMessagesAsync,
   saveMessageAsync,
+  patchLocalMessage,
   findOneAsync,
   findAsync,
   relinkMessagesToHandle,

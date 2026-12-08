@@ -1,4 +1,6 @@
+import 'package:bluebubbles/database/store/message_local_patch.dart';
 import 'dart:async';
+import 'package:bluebubbles/services/backend/interfaces/message_interface.dart';
 
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/helpers/network/metadata/models/url_metadata.dart';
@@ -145,7 +147,7 @@ abstract final class MessageMetadataStore {
     String? imageHash,
     String? iconHash,
   }) {
-    final map = <String, dynamic>{...?message.metadata};
+    final map = <String, dynamic>{};
 
     if (slot.storesMetadata) {
       // Clear stale metadata keys first so a refresh that finds fewer fields
@@ -159,13 +161,13 @@ abstract final class MessageMetadataStore {
     if (iconKey != null && iconHash != null) map[iconKey] = iconHash;
 
     _stamp(map, slot);
-    _save(message, map);
+    _save(message, map, remove: slot.storesMetadata ? UrlMetadata.jsonKeys.toList() : const []);
   }
 
   /// Records that an attempt completed without producing anything, so the
   /// fetch is not retried until the TTL elapses.
   static void markAttempted(Message message, {MetadataCacheSlot slot = MetadataCacheSlot.urlPreview}) {
-    final map = <String, dynamic>{...?message.metadata};
+    final map = <String, dynamic>{};
     _stamp(map, slot);
     _save(message, map);
   }
@@ -173,14 +175,13 @@ abstract final class MessageMetadataStore {
   /// Clears everything for [slot] so the next build refetches from scratch.
   /// Used by the manual "refresh preview" action.
   static void clear(Message message, {MetadataCacheSlot slot = MetadataCacheSlot.urlPreview}) {
-    final map = <String, dynamic>{...?message.metadata};
-    if (slot.storesMetadata) map.removeWhere((key, _) => UrlMetadata.jsonKeys.contains(key));
-    map.remove(slot.imageHashKey);
-    final iconKey = slot.iconHashKey;
-    if (iconKey != null) map.remove(iconKey);
-    map.remove(slot.attemptedKey);
-    map.remove(slot.attemptedAtKey);
-    _save(message, map);
+    _save(message, const {}, remove: [
+      if (slot.storesMetadata) ...UrlMetadata.jsonKeys,
+      slot.imageHashKey,
+      if (slot.iconHashKey != null) slot.iconHashKey!,
+      slot.attemptedKey,
+      slot.attemptedAtKey,
+    ]);
   }
 
   static void _stamp(Map<String, dynamic> map, MetadataCacheSlot slot) {
@@ -188,10 +189,12 @@ abstract final class MessageMetadataStore {
     map[slot.attemptedAtKey] = DateTime.now().millisecondsSinceEpoch;
   }
 
-  static void _save(Message message, Map<String, dynamic> map) {
-    message.metadata = map;
-    if (kIsWeb || message.id == null) return;
-    unawaited(message.saveAsync());
+  static void _save(Message message, Map<String, dynamic> map, {List<String> remove = const []}) {
+    message.metadata = <String, dynamic>{...?message.metadata}
+      ..removeWhere((key, _) => remove.contains(key))
+      ..addAll(map);
+    if (kIsWeb || message.id == null || message.guid == null) return;
+    unawaited(MessageInterface.patchLocalMessage(message.guid!, MessageLocalPatch.metadata(set: map, remove: remove)));
   }
 
   static String? _string(dynamic value) => value is String && value.isNotEmpty ? value : null;

@@ -1,4 +1,6 @@
 import 'package:bluebubbles/database/models.dart';
+import 'package:bluebubbles/database/store/message_local_patch.dart';
+import 'package:bluebubbles/services/backend/interfaces/message_interface.dart';
 import 'package:bluebubbles/helpers/network/metadata/metadata.dart';
 import 'package:bluebubbles/helpers/types/constants.dart';
 import 'package:bluebubbles/services/services.dart';
@@ -213,15 +215,13 @@ abstract final class MetadataHelper {
     if (downloaded == null) return null;
 
     // Persist the hash without disturbing the slot's attempt bookkeeping.
-    final map = <String, dynamic>{...?message.metadata};
-    if (isIcon) {
-      final key = slot.iconHashKey;
-      if (key != null) map[key] = downloaded.hash;
-    } else {
-      map[slot.imageHashKey] = downloaded.hash;
+    final key = isIcon ? slot.iconHashKey : slot.imageHashKey;
+    if (key != null) {
+      message.metadata = <String, dynamic>{...?message.metadata, key: downloaded.hash};
+      if (message.id != null && message.guid != null) {
+        await MessageInterface.patchLocalMessage(message.guid!, MessageLocalPatch.metadata(set: {key: downloaded.hash}));
+      }
     }
-    message.metadata = map;
-    if (!kIsWeb && message.id != null) await message.saveAsync();
 
     return downloaded;
   }

@@ -60,6 +60,7 @@ class IsolateActons {
     IsolateRequestType.restoreMessage: MessageActions.restoreMessage,
     IsolateRequestType.fetchAssociatedMessagesAsync: MessageActions.fetchAssociatedMessagesAsync,
     IsolateRequestType.saveMessageAsync: MessageActions.saveMessageAsync,
+    IsolateRequestType.patchLocalMessage: MessageActions.patchLocalMessage,
     IsolateRequestType.findOneAsync: MessageActions.findOneAsync,
     IsolateRequestType.findAsync: MessageActions.findAsync,
     IsolateRequestType.relinkMessagesToHandle: MessageActions.relinkMessagesToHandle,

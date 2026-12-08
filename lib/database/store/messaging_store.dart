@@ -1,3 +1,4 @@
+import 'package:bluebubbles/database/store/message_local_patch.dart';
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/database/sqlite/db.dart';
 import 'package:bluebubbles/database/sqlite/message_repo.dart' show MessageKey;
@@ -157,6 +158,9 @@ abstract interface class MessageStore {
   /// [updateIsBookmarked]) bookmark; links the sender by server ROWID; flags
   /// reactions both ways; links [chat] when given. Returns its id.
   Future<int> saveMessage(Message message, {Chat? chat, required bool updateIsBookmarked});
+
+  /// Updates only owned local fields; a missing/deleted row is never inserted.
+  Future<bool> patchLocalMessage(String guid, MessageLocalPatch patch);
 
   /// The id of the message [guid], else of a message associated with [associatedMessageGuid].
   Future<int?> findMessageId({String? guid, String? associatedMessageGuid});

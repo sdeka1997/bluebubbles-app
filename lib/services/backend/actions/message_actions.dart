@@ -1,3 +1,4 @@
+import 'package:bluebubbles/database/store/message_local_patch.dart';
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/database/store/messaging_store.dart';
 import 'package:bluebubbles/helpers/types/helpers/message_helper.dart';
@@ -62,6 +63,9 @@ class MessageActions {
       'associatedMessages': associatedMessages.map((e) => e.toMap()).toList(),
     };
   }
+
+  static Future<bool> patchLocalMessage(dynamic data) => MessagingStore.current.patchLocalMessage(
+      data['guid'] as String, MessageLocalPatch.fromMap(Map<String, dynamic>.from(data['patch'] as Map)));
 
   static Future<int> saveMessageAsync(dynamic data) async {
     final messageData = data['messageData'] as Map<String, dynamic>;

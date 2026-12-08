@@ -1,3 +1,4 @@
+import 'package:bluebubbles/database/store/message_local_patch.dart';
 import 'package:bluebubbles/database/store/messaging_store.dart';
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/env.dart';
@@ -7,6 +8,12 @@ import 'package:get_it/get_it.dart';
 import 'package:bluebubbles/services/isolates/global_isolate.dart';
 
 class MessageInterface {
+  static Future<bool> patchLocalMessage(String guid, MessageLocalPatch patch) async {
+    final data = {'guid': guid, 'patch': patch.toMap()};
+    if (isIsolate) return MessageActions.patchLocalMessage(data);
+    return GetIt.I<GlobalIsolate>().send<bool>(IsolateRequestType.patchLocalMessage, input: data);
+  }
+
   static Future<List<Message?>> getMessages() async {
     final isolate = GetIt.I<GlobalIsolate>();
 

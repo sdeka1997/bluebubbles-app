@@ -75,6 +75,49 @@ class ChatMessages {
     return _messages[guid] ?? _reactions[guid];
   }
 
+  /// Existing owners only: looking up an update must not load a timeline row.
+  List<Message> existingMessages(String guid) => <Message>[
+        if (_messages[guid] != null) _messages[guid]!,
+        if (_reactions[guid] != null) _reactions[guid]!,
+        for (final thread in _threads.values)
+          if (thread[guid] != null) thread[guid]!,
+      ];
+
+  /// Replace references without deleting a parent's replies or changing filing.
+  void updateExisting(Message message, {String? oldGuid}) {
+    final keys = {message.guid!, ?oldGuid};
+    void replace(Map<String, Message> map) {
+      if (!keys.any(map.containsKey)) return;
+      for (final key in keys) {
+        map.remove(key);
+      }
+      map[message.guid!] = message;
+    }
+
+    replace(_messages);
+    replace(_reactions);
+    for (final thread in _threads.values) {
+      replace(thread);
+    }
+    if (oldGuid != null && oldGuid != message.guid && _threads.containsKey(oldGuid)) {
+      final replies = _threads.remove(oldGuid)!;
+      final destination = _threads[message.guid!] ??= {};
+      for (final entry in replies.entries) {
+        final reply = entry.value;
+        if (reply.threadOriginatorGuid == oldGuid) reply.threadOriginatorGuid = message.guid;
+        final accepted = destination[entry.key];
+        if (accepted == null) {
+          destination[entry.key] = reply;
+        } else if (!identical(accepted, reply)) {
+          // Both buckets can contain the same reply. Reconcile rather than
+          // letting a sparse old-alias copy overwrite accepted evidence.
+          Message.merge(accepted, reply);
+        }
+      }
+    }
+    _attachments.addEntries(message.dbAttachments.map((e) => MapEntry(e.guid!, e)));
+  }
+
   Attachment? getAttachment(String guid) {
     return _attachments[guid];
   }
