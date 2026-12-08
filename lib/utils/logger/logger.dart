@@ -1,4 +1,7 @@
 import 'dart:async';
+import 'package:bluebubbles/utils/target_message_capture.dart';
+import 'package:bluebubbles/database/store/messaging_store.dart';
+import 'package:bluebubbles/utils/target_message_export.dart';
 import 'dart:convert';
 import 'dart:isolate';
 
@@ -40,6 +43,8 @@ const Map<Level, bool> defaultExcludeBoxes = {
 };
 
 class BaseLogger {
+  static int _clearEpoch = 0;
+  static int _archiveSequence = 0;
   LoggerFactory.Logger _logger = LoggerFactory.Logger();
 
   final StreamController<String> logStream = StreamController<String>.broadcast();
@@ -210,7 +215,14 @@ class BaseLogger {
     _logger = createLogger();
   }
 
-  Future<String> compressLogs() async {
+  Future<String> compressLogs({String targetMessageConfig = TargetMessageExport.configured}) async {
+    final epoch = _clearEpoch;
+    ZipFileEncoder? encoder;
+    File? ownedArchive;
+    var completed = false;
+    void checkEpoch() {
+      if (epoch != _clearEpoch) throw StateError('Log export invalidated by Clear Logs');
+    }
     try {
       final Directory logDir = Directory(Logger.logDir);
       if (!logDir.existsSync()) {
@@ -218,8 +230,10 @@ class BaseLogger {
       }
 
       final date = DateTime.now().toIso8601String().split('T').first;
-      final File zippedLogFile = File(join(FilesystemSvc.appDocDir.path, "bluebubbles-logs-$date.zip"));
-      if (zippedLogFile.existsSync()) zippedLogFile.deleteSync();
+      // Each export owns its archive: a cleared worker must not delete a newer export.
+      final suffix = '${DateTime.now().microsecondsSinceEpoch}-${_archiveSequence++}';
+      final File zippedLogFile = File(join(FilesystemSvc.appDocDir.path, "bluebubbles-logs-$date-$suffix.zip"));
+      ownedArchive = zippedLogFile;
 
       final List<FileSystemEntity> files = logDir.listSync();
       final List<FileSystemEntity> logFiles = files.where((file) => file.path.endsWith(".log")).toList();
@@ -230,21 +244,49 @@ class BaseLogger {
 
       final List<String> logPaths = logFiles.map((file) => file.path).toList();
 
-      final encoder = ZipFileEncoder();
+      encoder = ZipFileEncoder();
       encoder.create(zippedLogFile.path);
       for (final logPath in logPaths) {
         await encoder.addFile(File(logPath));
+        checkEpoch();
       }
       final diagnostics = utf8.encode(ComposerDiagnostics.instance.exportJson());
       encoder.addArchiveFile(ArchiveFile('composer-diagnostics-v2.json', diagnostics.length, diagnostics));
       final editor = utf8.encode(ComposerEditorDiagnostics.instance.exportJson());
       encoder.addArchiveFile(ArchiveFile('composer-editor-v1.json', editor.length, editor));
+      if (targetMessageConfig.isNotEmpty) {
+        List<Map<String, Object?>> snapshot;
+        try {
+          // Bound export waiting, not the underlying read-only SQL work.
+          snapshot = await TargetMessageExport.capture(targetMessageConfig, MessagingStore.current.db)
+              .timeout(const Duration(seconds: 5));
+        } on TimeoutException {
+          snapshot = [{'capture_timeout': 1}];
+        } catch (_) {
+          snapshot = [{'store_unavailable': 1}];
+        }
+        checkEpoch();
+        final target = utf8.encode(jsonEncode(snapshot));
+        encoder.addArchiveFile(ArchiveFile('target-message-v1.json', target.length, target));
+        final retained = utf8.encode(jsonEncode(TargetMessageCapture.export(targetMessageConfig)));
+        encoder.addArchiveFile(ArchiveFile('target-message-retained-v2.json', retained.length, retained));
+      }
       await encoder.close();
-
+      encoder = null;
+      checkEpoch();
+      completed = true;
       return zippedLogFile.path;
     } catch (e, stackTrace) {
-      error("Failed to compress logs", error: e, trace: stackTrace);
+      // Do not recreate plaintext logs after an explicit clear.
+      if (epoch == _clearEpoch) error("Failed to compress logs", error: e, trace: stackTrace);
       rethrow;
+    } finally {
+      try {
+        // No await on success after the final epoch check and before returning.
+        if (encoder != null) await encoder.close();
+      } finally {
+        if (!completed && ownedArchive != null && ownedArchive.existsSync()) ownedArchive.deleteSync();
+      }
     }
   }
 
@@ -386,6 +428,8 @@ class BaseLogger {
   }
 
   void clearLogs() {
+    _clearEpoch++;
+    TargetMessageCapture.clear();
     ComposerDiagnostics.instance.clear();
     ComposerEditorDiagnostics.instance.clear();
     try {

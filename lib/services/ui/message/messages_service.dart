@@ -1450,7 +1450,7 @@ class MessagesService extends GetxController {
   /// page loaded. Reset with the struct.
   MessagePageCursor? _olderCursor;
 
-  @visibleForTesting
+  /// Existing page cursor, exposed read-only for tests and targeted diagnostics.
   MessagePageCursor? get olderCursor => _olderCursor;
 
   /// Reads the next older page of the chat from the store into [struct] and

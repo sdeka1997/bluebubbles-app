@@ -1,3 +1,4 @@
+import 'package:bluebubbles/utils/target_message_capture.dart';
 import 'dart:ui';
 
 import 'package:bluebubbles/app/layouts/conversation_details/conversation_details.dart';
@@ -157,7 +158,13 @@ class CupertinoHeader extends StatelessWidget implements PreferredSizeWidget {
                       ),
                       Padding(
                           padding: const EdgeInsets.only(top: 5),
-                          child: Align(alignment: Alignment.topRight, child: ManualMark(controller: controller))),
+                          child: Align(alignment: Alignment.topRight, child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              TargetMessageCaptureButton(chat: controller.chat.guid),
+                              ManualMark(controller: controller),
+                            ],
+                          ))),
                     ]),
                   ),
                 ),

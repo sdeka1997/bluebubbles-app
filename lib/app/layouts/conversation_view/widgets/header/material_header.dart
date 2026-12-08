@@ -9,6 +9,7 @@ import 'package:bluebubbles/helpers/helpers.dart';
 import 'package:bluebubbles/services/services.dart';
 import 'package:flutter/material.dart' hide BackButton;
 import 'package:flutter/services.dart';
+import 'package:bluebubbles/utils/target_message_capture.dart';
 import 'package:flutter_acrylic/flutter_acrylic.dart';
 import 'package:get/get.dart';
 import 'package:universal_io/io.dart';
@@ -127,6 +128,7 @@ class MaterialHeader extends StatelessWidget implements PreferredSizeWidget {
                   },
                   itemBuilder: (context) {
                     return <PopupMenuItem<int>>[
+                      ...TargetMessageCapture.menuItems(controller.chat.guid),
                       PopupMenuItem(
                         value: 0,
                         child: Text(

@@ -37,6 +37,12 @@ class MessageKey implements Comparable<MessageKey> {
 class MessageRepo {
   MessageRepo(this.db) : attachments = AttachmentRepo(db);
 
+  /// Exact identity membership with the SAME predicate as paging. No entity
+  /// hydration, page movement, attachments, cache creation or writes.
+  Future<bool> containsTimelineGuid(int chatId, String guid) async =>
+      (await db.select('SELECT 1 FROM messages m WHERE m.guid = ? AND $_timelineEligibility LIMIT 1', [guid, chatId]))
+          .isNotEmpty;
+
   final DbReader db;
   final AttachmentRepo attachments;
 
@@ -45,9 +51,11 @@ class MessageRepo {
   /// sender this chat can't place (no handle on the phone matches the sender's
   /// server ROWID). Reactions are left out, so a page is always [limit] visible
   /// messages. The partial index holds exactly the rows the first two terms keep.
-  static const _timeline =
-      'FROM messages m INDEXED BY messages_timeline '
-      'WHERE m.chat_id = ? AND m.associated_message_guid IS NULL AND m.date_deleted_us IS NULL '
+  // Keep the paging access-path hint separate from logical eligibility: an
+  // exact GUID lookup must use the unique GUID index, not walk a chat timeline.
+  static const _timeline = 'FROM messages m INDEXED BY messages_timeline WHERE $_timelineEligibility';
+  static const _timelineEligibility =
+      'm.chat_id = ? AND m.associated_message_guid IS NULL AND m.date_deleted_us IS NULL '
       'AND m.date_created_us IS NOT NULL AND $transcriptVisibleSql AND $_senderKnown';
 
   /// The same rows including deleted ones (`includeDeleted`, e.g. Recently Deleted).

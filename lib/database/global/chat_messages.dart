@@ -82,6 +82,9 @@ class ChatMessages {
   // It isn't guaranteed that the thread originator will be in the regular
   // messages list, in case it is much older than the currently loaded messages.
   // Prefer to use this method to find originator.
+  /// Existing thread-only parent, without populating a cache or copying replies.
+  Message? peekThreadOriginator(String guid) => _threads[guid]?[guid];
+
   Message? getThreadOriginator(String guid) {
     final fromOriginatorList = _threads[guid]?[guid];
     if (fromOriginatorList == null) {
