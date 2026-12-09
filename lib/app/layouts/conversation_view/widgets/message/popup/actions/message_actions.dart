@@ -4,13 +4,56 @@ import 'package:bluebubbles/app/components/custom_text_editing_controllers.dart'
 import 'package:bluebubbles/app/layouts/conversation_details/dialogs/timeframe_picker.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/popup/message_popup_action_context.dart';
 import 'package:bluebubbles/helpers/helpers.dart';
+import 'package:bluebubbles/services/backend/refresh_send_status.dart';
 import 'package:bluebubbles/services/services.dart';
+import 'package:bluebubbles/utils/logger/logger.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:intl/intl.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:universal_io/io.dart';
+
+Future<void> refreshStatus(MessagePopupActionContext ctx) async {
+  final chatId = ctx.chat.id;
+  if (chatId == null || !canRefreshSendStatus(ctx.message, chatId)) return;
+  final guid = ctx.message.guid!;
+  final chatGuid = ctx.chat.guid;
+  final showSnack = ctx.showSnack;
+  ctx.popDetails();
+
+  final RefreshSendStatusResult result;
+  try {
+    result = await refreshSendStatus(HttpSvc.message, chatId, guid);
+  } catch (_, trace) {
+    // Do not surface request URLs, credentials, or message data in feedback.
+    Logger.warn('Unable to refresh send status', trace: trace, tag: 'RefreshSendStatus');
+    showSnack('Send status', 'Could not refresh send status.', type: SnackbarType.error);
+    return;
+  }
+  switch (result.outcome) {
+    case RefreshSendStatusOutcome.updated:
+    case RefreshSendStatusOutcome.alreadyOnDevice:
+      final updated = result.message!;
+      maybeFindMessagesSvc(chatGuid)?.applyRefreshedSendStatus(updated);
+      final tile = ChatsSvc.getChatState(chatGuid);
+      final latest = tile?.latestMessage.value;
+      if (latest != null && latest.applyRefreshedSendStatus(updated)) {
+        // Refresh the existing indicator without saving or changing the chat's latest pointer.
+        tile!.updateLatestMessageStatusInternal(latest.indicatorToShow);
+      }
+      showSnack(
+        'Send status',
+        result.outcome == RefreshSendStatusOutcome.updated
+            ? 'Send status updated.'
+            : 'Showing the send status already on this device.',
+      );
+    case RefreshSendStatusOutcome.unchanged:
+      showSnack('Send status', 'No newer send status is available.');
+    case RefreshSendStatusOutcome.unavailable:
+      showSnack('Send status', 'Could not refresh send status.', type: SnackbarType.error);
+  }
+}
 
 Future<void> remindLater(MessagePopupActionContext ctx) async {
   if (Platform.isAndroid) {

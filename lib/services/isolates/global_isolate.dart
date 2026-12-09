@@ -4,6 +4,7 @@ import 'dart:ui';
 
 import 'package:bluebubbles/utils/logger/logger.dart';
 import 'package:bluebubbles/helpers/backend/startup_tasks.dart';
+import 'package:bluebubbles/helpers/network/network_error_handler.dart';
 import 'package:bluebubbles/services/isolates/isolate_actions.dart';
 import 'package:bluebubbles/services/isolates/isolate_event.dart';
 import 'package:flutter/foundation.dart';
@@ -453,7 +454,10 @@ class GlobalIsolate {
         if (isolateResponse.ok) {
           requestInfo.completer.complete(isolateResponse.data);
         } else {
-          requestInfo.completer.completeError(isolateResponse.error ?? 'Unknown error');
+          final error = isolateResponse.error ?? 'Unknown error';
+          requestInfo.completer.completeError(
+            isolateResponse.sendTransportFailure ? SendTransportFailure(error) : error,
+          );
         }
 
         // Check drain first: if a stop was requested and this was the last in-flight
@@ -676,10 +680,19 @@ class GlobalIsolate {
       } catch (e, s) {
         Logger.error('Error in isolate action: [$type] $e', trace: s);
 
-        // Send standardized error response
-        sendPort.send(
-          IsolateResponse.error(uuid: uuid, error: e.toString(), message: "Error executing isolate action").toMap(),
-        );
+        final sendTransportFailure = switch (type) {
+          IsolateRequestType.sendTextMessage ||
+          IsolateRequestType.sendMultipartMessage ||
+          IsolateRequestType.sendAttachmentMessage ||
+          IsolateRequestType.sendTapback => SendTransportFailure.isNoResponseTransport(e),
+          _ => false,
+        };
+        sendPort.send(IsolateResponse.error(
+          uuid: uuid,
+          error: sendTransportFailure ? "Failed to receive response from server." : e.toString(),
+          message: "Error executing isolate action",
+          sendTransportFailure: sendTransportFailure,
+        ).toMap());
       }
     });
   }
@@ -863,7 +876,16 @@ class IsolateResponse<T> {
   /// Optional data payload
   final T? data;
 
-  IsolateResponse({required this.uuid, required this.ok, this.error, this.message, this.data});
+  final bool sendTransportFailure;
+
+  IsolateResponse({
+    required this.uuid,
+    required this.ok,
+    this.error,
+    this.message,
+    this.data,
+    this.sendTransportFailure = false,
+  });
 
   /// Create a success response
   factory IsolateResponse.success({required String uuid, String? message, T? data}) {
@@ -871,9 +893,13 @@ class IsolateResponse<T> {
   }
 
   /// Create an error response
-  factory IsolateResponse.error({required String uuid, required String error, String? message}) {
-    return IsolateResponse(uuid: uuid, ok: false, error: error, message: message);
-  }
+  factory IsolateResponse.error({
+    required String uuid,
+    required String error,
+    String? message,
+    bool sendTransportFailure = false,
+  }) =>
+      IsolateResponse(uuid: uuid, ok: false, error: error, message: message, sendTransportFailure: sendTransportFailure);
 
   /// Convert response to a map
   Map<String, dynamic> toMap() {
@@ -881,6 +907,7 @@ class IsolateResponse<T> {
       'uuid': uuid,
       'ok': ok,
       if (error != null) 'error': error,
+      if (sendTransportFailure) 'sendTransportFailure': true,
       if (message != null) 'message': message,
       if (data != null) 'data': data,
     };
@@ -892,6 +919,7 @@ class IsolateResponse<T> {
       uuid: map['uuid'] as String,
       ok: map['ok'] as bool,
       error: map['error'] as String?,
+      sendTransportFailure: map['sendTransportFailure'] == true,
       message: map['message'] as String?,
       data: map['data'] as T?,
     );

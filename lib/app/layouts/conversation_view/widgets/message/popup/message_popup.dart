@@ -23,6 +23,7 @@ import 'package:bluebubbles/app/wrappers/titlebar_wrapper.dart';
 import 'package:bluebubbles/app/state/message_state.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/shared/message_clone_scope.dart';
 import 'package:bluebubbles/app/state/message_state_scope.dart';
+import 'package:bluebubbles/services/backend/refresh_send_status.dart';
 import 'package:bluebubbles/services/services.dart';
 import 'package:collection/collection.dart';
 import 'package:emoji_picker_flutter/emoji_picker_flutter.dart' show EmojiPickerUtils;
@@ -695,6 +696,11 @@ class _MessagePopupState extends State<MessagePopup> with SingleTickerProviderSt
         onTap: () => popup_message_actions.messageInfo(_buildActionContext(DetailsMenuAction.MessageInfo)),
         action: DetailsMenuAction.MessageInfo,
       ),
+      if (canRefreshSendStatus(message, chat.id))
+        DetailsMenuActionWidget(
+          onTap: () => popup_message_actions.refreshStatus(_buildActionContext(DetailsMenuAction.RefreshSendStatus)),
+          action: DetailsMenuAction.RefreshSendStatus,
+        ),
       if (showRefreshPreview)
         DetailsMenuActionWidget(
           onTap: () => popup_media_actions.refreshPreview(_buildActionContext(DetailsMenuAction.RefreshPreview)),

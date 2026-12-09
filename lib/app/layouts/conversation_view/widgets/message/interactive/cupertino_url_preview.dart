@@ -59,7 +59,7 @@ class CupertinoUrlPreview extends StatelessWidget {
   // Shapes
   // ---------------------------------------------------------------------------
 
-  /// The full card: image on top, then title and site line.
+  /// The full card: image on top, then title, summary and site line.
   Widget _buildHero(BuildContext context, {required Message? message, required bool inReply}) {
     final webImageUrl = controller.webImageUrl;
     final previewImagePath = controller.previewImagePath.value;
@@ -116,18 +116,7 @@ class CupertinoUrlPreview extends StatelessWidget {
                         if (controller.hasIcon) _buildIcon(context),
                         if (controller.hasIcon) const SizedBox(width: 10),
                         Flexible(
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              _buildTitle(context, message),
-                              // I think it looks better without the summary -Zach
-                              // if (controller.hasSummary && !inReply) const SizedBox(height: 5),
-                              // if (controller.hasSummary && !inReply) _buildSummary(context),
-                              if (controller.showsSiteLine(message?.text)) const SizedBox(height: 5),
-                              if (controller.showsSiteLine(message?.text)) _buildSiteLine(context, inReply: inReply),
-                            ],
-                          ),
+                          child: _buildTextBlock(context, message: message, inReply: inReply, spacing: 5),
                         ),
                       ],
                     ),
@@ -142,9 +131,8 @@ class CupertinoUrlPreview extends StatelessWidget {
     );
   }
 
-  /// No image, but the page described itself: favicon, title and site line in a
-  /// single dense row — [_buildHero] without the image header, and tighter
-  /// padding with a smaller favicon to match.
+  /// No image, but the page described itself: [_buildHero] without the image
+  /// header, and tighter padding with a smaller favicon to match.
   Widget _buildCompact(BuildContext context, {required Message? message, required bool inReply}) {
     return Padding(
       padding: inReply
@@ -175,15 +163,7 @@ class CupertinoUrlPreview extends StatelessWidget {
                     if (controller.hasIcon) _buildIcon(context, size: 32),
                     if (controller.hasIcon) const SizedBox(width: 10),
                     Flexible(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          _buildTitle(context, message),
-                          if (controller.showsSiteLine(message?.text)) const SizedBox(height: 2),
-                          if (controller.showsSiteLine(message?.text)) _buildSiteLine(context, inReply: inReply),
-                        ],
-                      ),
+                      child: _buildTextBlock(context, message: message, inReply: inReply, spacing: 2),
                     ),
                   ],
                 ),
@@ -246,23 +226,48 @@ class CupertinoUrlPreview extends StatelessWidget {
   // Shared pieces
   // ---------------------------------------------------------------------------
 
-  Widget _buildTitle(BuildContext context, Message? message) {
-    return Text(
-      controller.titleFor(message?.text),
-      style: context.theme.textTheme.bodyMedium!.apply(fontWeightDelta: 2),
-      maxLines: 2,
-      overflow: TextOverflow.ellipsis,
+  static final _whitespace = RegExp(r'\s+');
+
+  Widget _buildTextBlock(
+    BuildContext context, {
+    required Message? message,
+    required bool inReply,
+    required double spacing,
+  }) {
+    final title = controller.titleFor(message?.text);
+    // Keep details cards, location attachments and compact reply previews as-is.
+    final summary = message == null || inReply || controller.file != null
+        ? null
+        : controller.summary?.trim().replaceAll(_whitespace, ' ');
+    final showSummary =
+        summary != null &&
+        summary.isNotEmpty &&
+        summary.toLowerCase() != title.trim().replaceAll(_whitespace, ' ').toLowerCase();
+    final showSiteLine = controller.showsSiteLine(message?.text);
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          title,
+          style: context.theme.textTheme.bodyMedium!.apply(fontWeightDelta: 2),
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+        ),
+        if (showSummary) ...[
+          SizedBox(height: spacing),
+          Text(
+            summary,
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+            style: context.theme.textTheme.labelMedium!.copyWith(fontWeight: FontWeight.normal),
+          ),
+        ],
+        if (showSiteLine) ...[SizedBox(height: spacing), _buildSiteLine(context, inReply: inReply)],
+      ],
     );
   }
-
-  // Widget _buildSummary(BuildContext context) {
-  //   return Text(
-  //     controller.summary ?? "",
-  //     maxLines: 3,
-  //     overflow: TextOverflow.ellipsis,
-  //     style: context.theme.textTheme.labelMedium!.copyWith(fontWeight: FontWeight.normal),
-  //   );
-  // }
 
   /// Trailing spinner shown while "Refresh Preview" is re-fetching.
   ///

@@ -562,6 +562,15 @@ class MessageState extends StatefulController {
     }
   }
 
+  /// Update the receipt observables without replacing cached message content or parts.
+  void applyRefreshedSendStatus(Message persisted) {
+    if (!message.applyRefreshedSendStatus(persisted)) return;
+    dateDelivered.value = message.dateDelivered;
+    dateRead.value = message.dateRead;
+    isDelivered.value = message.isDelivered;
+    _refreshSendStatus();
+  }
+
   /// Update state from database message object
   /// Used when message is refreshed from DB or merged with updates
   void updateFromMessage(Message updatedMessage) {

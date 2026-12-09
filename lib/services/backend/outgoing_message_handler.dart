@@ -1069,12 +1069,7 @@ class OutgoingMessageHandler {
     // Apple isSent is sufficient only for typed transport failures without a
     // server response; unknown errors and explicit rejections keep their handling.
     // Do not call handleSendError to classify here: it mutates the message.
-    final isTransportFailure = error is DioException &&
-        error.response == null &&
-        (error.type == DioExceptionType.connectionTimeout ||
-            error.type == DioExceptionType.sendTimeout ||
-            error.type == DioExceptionType.receiveTimeout ||
-            error.type == DioExceptionType.connectionError);
+    final isTransportFailure = error is SendTransportFailure || SendTransportFailure.isNoResponseTransport(error);
     if (error != null && m.id != null) {
       Message? confirmed;
       try {

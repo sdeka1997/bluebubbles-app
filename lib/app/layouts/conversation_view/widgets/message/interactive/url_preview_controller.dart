@@ -32,9 +32,7 @@ enum UrlPreviewLayout {
   /// the icon beside the host, since [titleFor] falls back to the host when
   /// nothing supplied a title.
   ///
-  /// The summary is not rendered in either shape. It is still parsed and
-  /// stored, and [hasSummary] still counts toward [hasDescribedContent], so a
-  /// page that supplied only a description still reaches this shape rather
+  /// A page that supplied only a description also reaches this shape rather
   /// than falling to [bare].
   compact,
 
@@ -323,7 +321,10 @@ class UrlPreviewController {
     return site!.trim().toLowerCase() != titleFor(messageText).trim().toLowerCase();
   }
 
-  String? get summary => effectiveData.summary ?? fetchedMetadata.value?.description;
+  String? get summary {
+    final payloadSummary = effectiveData.summary;
+    return isNullOrEmpty(payloadSummary) ? fetchedMetadata.value?.description : payloadSummary;
+  }
 
   bool get hasSummary =>
       !isNullOrEmpty(effectiveData.summary) || !isNullOrEmpty(fetchedMetadata.value?.description);

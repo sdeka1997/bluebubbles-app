@@ -246,6 +246,29 @@ class MessageRepo {
     return _single(rows);
   }
 
+  /// An exact, outgoing timeline row still linked to the requested live conversation.
+  Future<Message?> sendStatusTarget(String guid, int chatId) async {
+    final rows = await db.select(
+      'SELECT m.* FROM messages m JOIN chats c ON c.id = m.chat_id '
+      'WHERE m.guid = ? AND $_timelineEligibility AND c.date_deleted_us IS NULL '
+      "AND m.is_from_me = 1 AND m.error = 0 AND m.apple_chat_guid != ''",
+      [guid, chatId],
+    );
+    return rows.isEmpty ? null : messageFromRow(rows.single);
+  }
+
+  /// Apply only receipt evidence, leaving filing, ordering and content untouched.
+  Future<void> writeSendStatus(WriteTx tx, int id, Message evidence) => tx.execute(
+    'UPDATE messages SET is_sent = ?, is_delivered = ?, date_delivered_us = ?, date_read_us = ? WHERE id = ?',
+    [
+      evidence.isSent == null ? null : (evidence.isSent! ? 1 : 0),
+      evidence.isDelivered ? 1 : 0,
+      evidence.dateDelivered?.microsecondsSinceEpoch,
+      evidence.dateRead?.microsecondsSinceEpoch,
+      id,
+    ],
+  );
+
   Future<Message?> byId(int id) async => (await byIds([id]))[id];
 
   Future<Map<int, Message>> byIds(Iterable<int> ids) async {

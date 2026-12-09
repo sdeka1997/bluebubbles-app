@@ -1,3 +1,4 @@
+import 'package:bluebubbles/helpers/network/network_error_handler.dart';
 import 'package:bluebubbles/helpers/ui/ui_helpers.dart';
 import 'package:bluebubbles/utils/logger/logger.dart';
 import 'package:bluebubbles/services/services.dart';
@@ -364,6 +365,9 @@ class HttpService implements BaseApi {
 
 /// Intercepts API requests, responses, and errors and logs them to console
 class ApiInterceptor extends Interceptor {
+  // Opt in only on outgoing send routes, not other JSON API calls.
+  static const preserveSendTransportError = 'preserveSendTransportError';
+
   @override
   void onRequest(RequestOptions options, RequestInterceptorHandler handler) {
     Logger.info("Request: [${options.method}] ${options.path}", tag: "HTTP Service");
@@ -423,6 +427,10 @@ class ApiInterceptor extends Interceptor {
           'message': body.isEmpty ? 'Server returned ${err.response!.statusCode}' : body,
         }
       }, requestOptions: err.requestOptions, statusCode: err.response!.statusCode));
+    }
+    if (err.requestOptions.extra[preserveSendTransportError] == true &&
+        SendTransportFailure.isNoResponseTransport(err)) {
+      return super.onError(err, handler);
     }
     if (err.type.name.contains("Timeout")) {
       return handler.resolve(Response(data: {

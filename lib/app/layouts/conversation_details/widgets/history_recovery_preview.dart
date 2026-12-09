@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:bluebubbles/app/components/m3e/m3e.dart';
 import 'package:bluebubbles/app/layouts/settings/widgets/content/settings_leading_icon.dart';
@@ -127,6 +128,29 @@ class _PreviewPageState extends State<_PreviewPage> {
       setState(() => _busy = false);
       return;
     }
+    final ios = context.iOS;
+    final navigator = Navigator.of(context, rootNavigator: true);
+    Widget progressDialog(BuildContext context) => PopScope(
+      canPop: false,
+      child: ios
+          ? const CupertinoAlertDialog(
+              title: Text('Restoring messages…'),
+              content: Padding(padding: EdgeInsets.only(top: 16), child: CupertinoActivityIndicator()),
+            )
+          : const AlertDialog(
+              title: Text('Restoring messages…'),
+              content: SizedBox(height: 48, child: Center(child: CircularProgressIndicator())),
+            ),
+    );
+    final progress = ios
+        ? CupertinoDialogRoute<void>(context: context, builder: progressDialog, barrierDismissible: false)
+        : DialogRoute<void>(
+            context: context,
+            builder: progressDialog,
+            barrierDismissible: false,
+            themes: InheritedTheme.capture(from: context, to: navigator.context),
+          );
+    unawaited(navigator.push(progress));
     try {
       final committed = await _restore.restore(plan, ids, 'restore_${DateTime.now().microsecondsSinceEpoch}');
       // Commit belongs to the operation, not the route lifetime. Refresh even
@@ -158,6 +182,9 @@ class _PreviewPageState extends State<_PreviewPage> {
         _plan = null;
       });
     } finally {
+      // The progress route can outlive the review page. Remove only this route,
+      // even if another route is now above it.
+      if (navigator.mounted && progress.isActive) navigator.removeRoute(progress);
       if (mounted) setState(() => _busy = false);
     }
   }

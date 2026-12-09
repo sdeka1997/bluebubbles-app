@@ -2,6 +2,25 @@ import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/helpers/helpers.dart';
 import 'package:dio/dio.dart';
 
+/// A send's typed no-response Dio failure, after crossing the isolate boundary.
+/// The reply carries only the category and a display string, not a Dio object.
+class SendTransportFailure implements Exception {
+  const SendTransportFailure(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+
+  static bool isNoResponseTransport(Object? error) =>
+      error is DioException &&
+      error.response == null &&
+      (error.type == DioExceptionType.connectionTimeout ||
+          error.type == DioExceptionType.sendTimeout ||
+          error.type == DioExceptionType.receiveTimeout ||
+          error.type == DioExceptionType.connectionError);
+}
+
 /// The HTTP status code behind a failed API call, or null when the failure never reached the server.
 ///
 /// `ApiInterceptor` resolves every HTTP error carrying a response into a [Response], and

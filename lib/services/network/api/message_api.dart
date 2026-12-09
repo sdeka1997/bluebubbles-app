@@ -16,6 +16,8 @@ class MessageApi {
 
   Options get _awaitsIMessage => Options(receiveTimeout: awaitsIMessageTimeout);
 
+  Options get _sendOptions => _awaitsIMessage.copyWith(extra: const {ApiInterceptor.preserveSendTransportError: true});
+
   /// Get the number of messages in the server iMessage DB
   Future<Response> getCount({
     bool updated = false,
@@ -160,7 +162,7 @@ class MessageApi {
         "${_svc.apiRoot}/message/text",
         queryParameters: _svc.buildQueryParams(),
         data: data,
-        options: _awaitsIMessage,
+        options: _sendOptions,
         cancelToken: cancelToken,
       );
       return _svc.returnSuccessOrError(response);
@@ -220,11 +222,7 @@ class MessageApi {
         cancelToken: cancelToken,
         data: formData,
         onSendProgress: onSendProgress,
-        options: Options(
-          sendTimeout: _svc.dio.options.sendTimeout! * 12,
-          receiveTimeout: awaitsIMessageTimeout,
-          headers: _svc.headers,
-        ),
+        options: _sendOptions.copyWith(sendTimeout: _svc.dio.options.sendTimeout! * 12, headers: _svc.headers),
       );
       return _svc.returnSuccessOrError(response);
     });
@@ -265,7 +263,7 @@ class MessageApi {
         "${_svc.apiRoot}/message/multipart",
         queryParameters: _svc.buildQueryParams(),
         data: data,
-        options: _awaitsIMessage,
+        options: _sendOptions,
         cancelToken: cancelToken,
       );
       return _svc.returnSuccessOrError(response);
@@ -296,7 +294,7 @@ class MessageApi {
           "partIndex": partIndex,
           ...?chatLookup,
         },
-        options: _awaitsIMessage,
+        options: _sendOptions,
         cancelToken: cancelToken,
       );
       return _svc.returnSuccessOrError(response);

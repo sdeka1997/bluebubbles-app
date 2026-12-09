@@ -25,7 +25,7 @@ import '../database/sqlite/history_recovery_preview_test.dart' show seedMessage;
 import 'package:bluebubbles/utils/logger/logger.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
-import 'package:flutter/cupertino.dart' show CupertinoListTile, CupertinoThemeData;
+import 'package:flutter/cupertino.dart' show CupertinoActivityIndicator, CupertinoListTile, CupertinoThemeData;
 import 'package:flutter_test/flutter_test.dart' hide EventDispatcher;
 import 'package:get/get.dart';
 import 'package:get_it/get_it.dart';
@@ -236,20 +236,45 @@ void main() {
         await tester.pump();
         await tester.tap(find.text('Restore selected'));
         await tester.pumpAndSettle();
+        final previewContext = tester.element(find.text('Missing history preview'));
+        final navigator = Navigator.of(previewContext);
+        final previewRoute = ModalRoute.of(previewContext)!;
         await tester.tap(find.text('Confirm restore'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        final progress = find.text('Restoring messages…', skipOffstage: false);
+        expect(progress, findsOneWidget);
+        expect(find.byType(CupertinoActivityIndicator), findsOneWidget);
+        final progressRoute = ModalRoute.of(tester.element(progress))!;
+        await tester.binding.handlePopRoute();
+        await tester.pump();
+        expect(progress, findsOneWidget);
         if (leaveDuringApply) {
+          // User Back is now blocked. Simulate external removal of the review
+          // route to retain coverage of committed refresh after its disposal.
+          navigator.removeRoute(previewRoute);
+          navigator.push(MaterialPageRoute<void>(builder: (_) => const Scaffold(body: Text('New route'))));
           await tester.pump();
-          Navigator.of(tester.element(find.text('Missing history preview'))).pop();
-          await tester.pump(const Duration(seconds: 1));
+          await tester.pump(const Duration(milliseconds: 400));
         }
         await pumpRecoveryUntil(
           tester,
           () => leaveDuringApply
-              ? service.struct.getMessage('m1') != null && state.latestMessage.value?.guid == 'm1'
+              ? !progressRoute.isActive &&
+                    service.struct.getMessage('m1') != null &&
+                    state.latestMessage.value?.guid == 'm1'
               : find.textContaining('Selected associations restored.').evaluate().isNotEmpty ||
                     find.textContaining('Restore could not complete.').evaluate().isNotEmpty,
         );
-        if (!leaveDuringApply) expect(find.textContaining('Conversation history refreshed.'), findsOneWidget);
+        expect(progress, findsNothing);
+        if (leaveDuringApply) {
+          expect(find.text('Missing history preview', skipOffstage: false), findsNothing);
+          expect(find.text('New route'), findsOneWidget);
+          navigator.pop();
+          await tester.pumpAndSettle();
+        } else {
+          expect(find.textContaining('Conversation history refreshed.'), findsOneWidget);
+        }
         expect(service.struct.getMessage('m1'), isNotNull);
         expect(state.latestMessage.value?.guid, 'm1');
         expect(state.latestMessage.value?.isSent, isNull);

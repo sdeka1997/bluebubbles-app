@@ -804,9 +804,38 @@ class Message {
     return size;
   }
 
-  /// Reconcile independent server evidence into an incoming partial snapshot.
-  /// Does not inspect relations or manufacture a revision from creation/arrival time.
-  static void reconcileFields(Message stored, Message incoming) {
+  /// Apply a qualified persisted receipt to an existing projection without merging any other fields.
+  bool applyRefreshedSendStatus(Message persisted) {
+    if (guid != persisted.guid ||
+        id == null ||
+        id != persisted.id ||
+        chat.targetId == 0 ||
+        chat.targetId != persisted.chat.targetId ||
+        appleChatGuid != persisted.appleChatGuid ||
+        dateDeleted != null ||
+        associatedMessageGuid != null ||
+        !isTranscriptVisible ||
+        isFromMe != true ||
+        !persisted.hasSendSuccess) {
+      return false;
+    }
+    final evidence = Message(
+      guid: persisted.guid,
+      isFromMe: true,
+      isSent: persisted.isSent,
+      isDelievered: persisted.isDelivered,
+      dateDelivered: persisted.dateDelivered,
+      dateRead: persisted.dateRead,
+    );
+    _reconcileSendEvidence(this, evidence);
+    isSent = evidence.isSent;
+    isDelivered = evidence.isDelivered;
+    dateDelivered = evidence.dateDelivered;
+    dateRead = evidence.dateRead;
+    return true;
+  }
+
+  static void _reconcileSendEvidence(Message stored, Message incoming) {
     final sameAttempt = incoming.guid == null || stored.guid == incoming.guid;
     if (sameAttempt) {
       final strongerStored = stored.hasNewerSendEvidenceThan(incoming);
@@ -834,6 +863,12 @@ class Message {
       incoming.error = 0;
       incoming.errorMessage = null;
     }
+  }
+
+  /// Reconcile independent server evidence into an incoming partial snapshot.
+  /// Does not inspect relations or manufacture a revision from creation/arrival time.
+  static void reconcileFields(Message stored, Message incoming) {
+    _reconcileSendEvidence(stored, incoming);
     final staleEdit = stored.dateEdited != null &&
         (incoming.dateEdited == null || incoming.dateEdited!.isBefore(stored.dateEdited!));
     if (staleEdit) {

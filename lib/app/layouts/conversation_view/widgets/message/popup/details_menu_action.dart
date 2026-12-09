@@ -42,7 +42,13 @@ enum DetailsMenuAction {
   SelectMultiple(PlatformSupport.all, CupertinoIcons.checkmark_square, Icons.check_box_outlined, "Select Multiple"),
   MessageInfo(PlatformSupport.all, CupertinoIcons.info, Icons.info, "Message Info"),
   CancelSend(PlatformSupport.all, CupertinoIcons.xmark_circle, Icons.cancel_outlined, "Cancel Send"),
-  RefreshPreview(PlatformSupport.all, CupertinoIcons.arrow_clockwise, Icons.refresh, "Refresh Preview");
+  RefreshPreview(PlatformSupport.all, CupertinoIcons.arrow_clockwise, Icons.refresh, "Refresh Preview"),
+  RefreshSendStatus(
+    PlatformSupport.android | PlatformSupport.desktop,
+    CupertinoIcons.arrow_clockwise,
+    Icons.refresh,
+    "Refresh send status",
+  );
 
   const DetailsMenuAction(this.platformSupport, this.iosIcon, this.nonIosIcon, this.text);
 

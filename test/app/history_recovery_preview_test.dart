@@ -32,6 +32,40 @@ class DelayedFirstSnapshot implements Db {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+// Hold real recovery at the backup and post-commit refresh boundaries.
+class _HeldRecoveryDb extends DelayedFirstSnapshot {
+  _HeldRecoveryDb(Db inner) : super(inner, Completer<void>()..complete());
+
+  final backupStarted = Completer<void>();
+  final finishBackup = Completer<void>();
+  final refreshStarted = Completer<void>();
+  final finishRefresh = Completer<void>();
+  bool _committed = false;
+
+  @override
+  Future<void> backupForRecovery(File file) async {
+    backupStarted.complete();
+    await finishBackup.future;
+    await super.backupForRecovery(file);
+  }
+
+  @override
+  Future<T> recoveryWrite<T>(File backup, Future<T> Function(WriteTx) fn) async {
+    final result = await inner.recoveryWrite(backup, fn);
+    _committed = true;
+    return result;
+  }
+
+  @override
+  Future<T> snapshot<T>(Future<T> Function(DbReader) fn) async {
+    if (_committed) {
+      if (!refreshStarted.isCompleted) refreshStarted.complete();
+      await finishRefresh.future;
+    }
+    return super.snapshot(fn);
+  }
+}
+
 void main() {
   setUp(
     () => GetIt.I.registerSingleton<SettingsService>(
@@ -82,6 +116,8 @@ void main() {
     await tester.tap(find.text('Restore selected'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Confirm restore'));
+    await tester.pump();
+    expect(find.text('Restoring messages…'), findsOneWidget);
     await pumpRecoveryUntil(
       tester,
       () =>
@@ -90,6 +126,7 @@ void main() {
     );
     expect(find.textContaining('Restore could not complete.'), findsOneWidget);
     expect(find.textContaining('review is stale'), findsOneWidget);
+    expect(find.text('Restoring messages…'), findsNothing);
     final rows = await tester.runAsync(() => db.select('SELECT chat_id FROM messages'));
     expect(rows!.single['chat_id'], isNull);
   });
@@ -140,11 +177,12 @@ void main() {
     final rows = await tester.runAsync(() => db.select('SELECT chat_id FROM messages WHERE id IN (1, 101)'));
     expect(rows!.every((r) => r['chat_id'] == null), true);
   });
-  testWidgets('selection requires explicit confirmation before restoration', (tester) async {
+  testWidgets('confirmed restore blocks dismissal until commit and refresh finish', (tester) async {
     final dir = Directory.systemTemp.createTempSync('restore-ui');
     addTearDown(() => dir.deleteSync(recursive: true));
     final db = Db.memory();
     addTearDown(db.close);
+    final held = _HeldRecoveryDb(db);
     await tester.runAsync(() async {
       await db.database.customStatement("INSERT INTO chats (id, guid) VALUES (10, 'shown')");
       await db.database.customStatement("DELETE FROM storage_meta WHERE key = 'regroup_pending'");
@@ -153,7 +191,7 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
-          body: HistoryRecoveryPreviewEntry(chatGuid: 'shown', db: db, backupDirectory: dir),
+          body: HistoryRecoveryPreviewEntry(chatGuid: 'shown', db: held, backupDirectory: dir),
         ),
       ),
     );
@@ -167,14 +205,47 @@ void main() {
     await tester.tap(find.text('Restore selected'));
     await tester.pumpAndSettle();
     expect(find.text('Confirm restore'), findsOneWidget);
+    final progress = find.text('Restoring messages…');
+    expect(progress, findsNothing);
+    expect(held.backupStarted.isCompleted, isFalse);
     var rows = await tester.runAsync(() => db.select('SELECT chat_id FROM messages'));
     expect(rows!.single['chat_id'], isNull);
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
+    expect(progress, findsNothing);
+    expect(held.backupStarted.isCompleted, isFalse);
     await tester.tap(find.text('Restore selected'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Confirm restore'));
     await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(progress, findsOneWidget);
+    expect(tester.widget<CircularProgressIndicator>(find.byType(CircularProgressIndicator)).value, isNull);
+    await tester.tapAt(const Offset(10, 100));
+    await tester.pump();
+    expect(progress, findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    expect(progress, findsOneWidget);
+
+    Future<void> waitFor(Completer<void> started) async {
+      final clock = Stopwatch()..start();
+      while (!started.isCompleted) {
+        expect(clock.elapsed, lessThan(const Duration(seconds: 30)));
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 1)));
+        await tester.pump();
+      }
+    }
+
+    await waitFor(held.backupStarted);
+    rows = await tester.runAsync(() => db.select('SELECT chat_id FROM messages'));
+    expect(rows!.single['chat_id'], isNull);
+    held.finishBackup.complete();
+    await waitFor(held.refreshStarted);
+    rows = await tester.runAsync(() => db.select('SELECT chat_id FROM messages'));
+    expect(rows!.single['chat_id'], 10);
+    expect(progress, findsOneWidget);
+    held.finishRefresh.complete();
     await pumpRecoveryUntil(
       tester,
       () =>
@@ -183,7 +254,8 @@ void main() {
     );
     rows = await tester.runAsync(() => db.select('SELECT chat_id FROM messages'));
     expect(rows!.single['chat_id'], 10);
-    expect(find.textContaining('Selected associations restored.'), findsOneWidget);
+    expect(find.textContaining('Conversation history refreshed.'), findsOneWidget);
+    expect(progress, findsNothing);
   });
   testWidgets('details entry opens read-only review; no preselection or apply; refresh clears selection', (
     tester,

@@ -848,6 +848,18 @@ class MessagesService extends GetxController {
     }
   }
 
+  /// Refresh only send status on existing timeline, thread, and bubble owners.
+  void applyRefreshedSendStatus(Message persisted) {
+    final guid = persisted.guid!;
+    messageStates[guid]?.applyRefreshedSendStatus(persisted);
+    final timeline = struct.getMessage(guid);
+    for (final owner in struct.existingMessages(guid)) {
+      if (owner.applyRefreshedSendStatus(persisted) && identical(owner, timeline)) {
+        _updateIndicatorsForMessage(owner);
+      }
+    }
+  }
+
   void updateMessage(Message updated, {String? oldGuid}) {
     final keys = {updated.guid!, ?oldGuid};
     final inTimeline = keys.any((key) => struct.getMessage(key) != null);
