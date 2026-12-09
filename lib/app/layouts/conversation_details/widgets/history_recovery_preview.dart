@@ -25,7 +25,7 @@ class HistoryRecoveryPreviewEntry extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     Widget page(BuildContext _) =>
-        _PreviewPage(chatGuid: chatGuid, db: db ?? MessagingStore.current.db, backupDirectory: backupDirectory);
+        HistoryRecoveryReviewPage(chatGuid: chatGuid, db: db ?? MessagingStore.current.db, backupDirectory: backupDirectory);
     void open() => Navigator.of(
       context,
     ).push(context.iOS ? CupertinoPageRoute<void>(builder: page) : MaterialPageRoute<void>(builder: page));
@@ -47,16 +47,16 @@ class HistoryRecoveryPreviewEntry extends StatelessWidget {
   }
 }
 
-class _PreviewPage extends StatefulWidget {
-  const _PreviewPage({required this.chatGuid, required this.db, this.backupDirectory});
+class HistoryRecoveryReviewPage extends StatefulWidget {
+  const HistoryRecoveryReviewPage({super.key, required this.chatGuid, required this.db, this.backupDirectory});
   final String chatGuid;
   final Db db;
   final Directory? backupDirectory;
   @override
-  State<_PreviewPage> createState() => _PreviewPageState();
+  State<HistoryRecoveryReviewPage> createState() => _PreviewPageState();
 }
 
-class _PreviewPageState extends State<_PreviewPage> {
+class _PreviewPageState extends State<HistoryRecoveryReviewPage> {
   late Future<HistoryRecoveryInventory> _scan;
   final _selected = <int>{};
   RecoveryPlan? _plan;

@@ -1,7 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:bluebubbles/database/models.dart';
+import 'package:bluebubbles/database/sqlite/message_repair_inventory.dart';
+import 'package:bluebubbles/services/backend/check_pending_send_status.dart';
 import 'package:bluebubbles/services/backend/refresh_send_status.dart';
 import 'package:bluebubbles/services/network/api/base_api.dart';
 import 'package:bluebubbles/services/network/api/message_api.dart';
@@ -82,6 +85,93 @@ void main() {
     Future<RefreshSendStatusResult> run([String? guid]) =>
         refreshSendStatus(MessageApi(base), chat.id!, guid ?? target.guid!);
     Future<List<Map<String, Object?>>> rows() => fixture().db.select('SELECT * FROM messages ORDER BY id');
+    for (final batch in [false, true]) {
+      for (final duringUpdate in [false, true]) {
+        test('${batch ? 'batch' : 'exact'} status fails closed with regroup pending '
+            '${duringUpdate ? 'after the receipt update' : 'at writer entry'}', () async {
+          final db = fixture().db;
+          // Changing this stale topology is outside a status-only check.
+          await db.database.customStatement("UPDATE chats SET thread_key = 'stale-key' WHERE id = ?", [chat.id]);
+          if (duringUpdate) {
+            await db.database.customStatement("DELETE FROM storage_meta WHERE key = 'regroup_pending'");
+            await db.database.customStatement('''CREATE TRIGGER status_marks_regroup AFTER UPDATE OF is_sent ON messages
+              BEGIN INSERT OR IGNORE INTO storage_meta (key, value) VALUES ('regroup_pending', '1'); END''');
+          } else {
+            await db.database.customStatement(
+              "INSERT OR IGNORE INTO storage_meta (key, value) VALUES ('regroup_pending', '1')",
+            );
+          }
+          Future<List<List<Map<String, Object?>>>> snapshot() async => [
+            await rows(),
+            await db.select('SELECT * FROM chats ORDER BY id'),
+            await db.select('SELECT * FROM attachments ORDER BY id'),
+            await db.select("SELECT * FROM storage_meta WHERE key = 'regroup_pending'"),
+          ];
+          final before = await snapshot();
+          if (batch) {
+            final counts = await checkPendingSendStatus(
+              MessageApi(base),
+              fixture().store,
+              target.id!,
+              cancelToken: CancelToken(),
+            );
+            expect((counts.updated, counts.unavailable), (0, 1));
+          } else {
+            expect((await run()).outcome, RefreshSendStatusOutcome.unavailable);
+          }
+          expect(await snapshot(), before);
+          expect(requests, [('GET', '/api/v1/message/${target.guid}', 'chat')]);
+        });
+      }
+    }
+    test('batch uses exact sequential GETs across pages and reports mixed outcomes', () async {
+      final before = await rows();
+      final attachments = await fixture().db.select('SELECT * FROM attachments');
+      final progress = <int>[];
+      final counts = await checkPendingSendStatus(
+        MessageApi(base),
+        fixture().store,
+        await MessageRepairInventory(fixture().db).statusCeiling(),
+        cancelToken: CancelToken(),
+        pageSize: 1,
+        onProgress: (counts) => progress.add(counts.checked),
+      );
+      expect(requests, [
+        ('GET', '/api/v1/message/${target.guid}', 'chat'),
+        ('GET', '/api/v1/message/unrelated', 'chat'),
+      ]);
+      expect(progress, [1, 2]);
+      expect((counts.updated, counts.unavailable, counts.checked, counts.cancelled), (1, 1, 2, false));
+      expect(await rows(), [
+        {...before.first, 'is_sent': 1},
+        before.last,
+      ]);
+      expect(await fixture().db.select('SELECT * FROM attachments'), attachments);
+    });
+    test('cancel during an exact GET neither repairs it nor starts later GETs', () async {
+      final before = await rows();
+      final entered = Completer<void>();
+      final reply = Completer<void>();
+      beforeReply = () async {
+        entered.complete();
+        await reply.future;
+      };
+      final token = CancelToken();
+      final checking = checkPendingSendStatus(
+        MessageApi(base),
+        fixture().store,
+        await MessageRepairInventory(fixture().db).statusCeiling(),
+        cancelToken: token,
+      );
+      await entered.future.timeout(const Duration(seconds: 3));
+      token.cancel();
+      final counts = await checking.timeout(const Duration(seconds: 3));
+      reply.complete();
+      expect(counts.cancelled, isTrue);
+      expect(counts.updated, 0);
+      expect(requests, [('GET', '/api/v1/message/${target.guid}', 'chat')]);
+      expect(await rows(), before);
+    });
     test('one exact GET upgrades pending -> sent; all other columns and attachments unchanged', () async {
       final before = await rows();
       final attachments = await fixture().db.select('SELECT * FROM attachments');

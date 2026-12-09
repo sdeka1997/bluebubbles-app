@@ -6,6 +6,7 @@ import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/popup/
 import 'package:bluebubbles/helpers/helpers.dart';
 import 'package:bluebubbles/services/backend/refresh_send_status.dart';
 import 'package:bluebubbles/services/services.dart';
+import 'package:bluebubbles/services/ui/message/send_status_projection.dart';
 import 'package:bluebubbles/utils/logger/logger.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -34,14 +35,7 @@ Future<void> refreshStatus(MessagePopupActionContext ctx) async {
   switch (result.outcome) {
     case RefreshSendStatusOutcome.updated:
     case RefreshSendStatusOutcome.alreadyOnDevice:
-      final updated = result.message!;
-      maybeFindMessagesSvc(chatGuid)?.applyRefreshedSendStatus(updated);
-      final tile = ChatsSvc.getChatState(chatGuid);
-      final latest = tile?.latestMessage.value;
-      if (latest != null && latest.applyRefreshedSendStatus(updated)) {
-        // Refresh the existing indicator without saving or changing the chat's latest pointer.
-        tile!.updateLatestMessageStatusInternal(latest.indicatorToShow);
-      }
+      projectRefreshedSendStatus(chatGuid, result.message!);
       showSnack(
         'Send status',
         result.outcome == RefreshSendStatusOutcome.updated

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:bluebubbles/database/sqlite/app_database.dart';
 import 'package:bluebubbles/database/sqlite/chat_repo.dart';
@@ -58,24 +59,23 @@ abstract class DbReader {
 /// with SQLITE_BUSY when its read turns into a write (drift's `transaction()`
 /// sends a deferred `BEGIN`; see test/database/sqlite/write_contention_test.dart).
 class Db implements DbReader {
-  Db._(this.database, this._collector);
+  Db._(this.database, this._collector, [this._fileUri]);
 
   /// Opens [file] on this isolate, with no background isolate of its own.
   factory Db.file(File file) {
     final collector = _ChangeCollector();
+    final uri = Uri.file(file.absolute.path).toString();
     return Db._(
       AppDatabase(
         LazyDatabase(() {
           file.parent.createSync(recursive: true);
           // URI support is connection-scoped, including later read-only ATTACH.
           // Encode the main filename too, so literal ?/#/% remain path data.
-          return NativeDatabase.opened(
-            sqlite.sqlite3.open(Uri.file(file.absolute.path).toString(), uri: true),
-            setup: collector.setup,
-          );
+          return NativeDatabase.opened(sqlite.sqlite3.open(uri, uri: true), setup: collector.setup);
         }),
       ),
       collector,
+      uri,
     );
   }
 
@@ -94,6 +94,7 @@ class Db implements DbReader {
   static const busyTimeoutMs = 5000;
 
   final AppDatabase database;
+  final String? _fileUri;
   final _ChangeCollector _collector;
   final _changes = StreamController<DbChanges>.broadcast(sync: true);
   List<(String, List<Object?>)>? _recorded;
@@ -124,6 +125,15 @@ class Db implements DbReader {
   @override
   Future<T> snapshot<T>(Future<T> Function(DbReader reader) fn) => read(fn);
 
+  /// Runs a read-only snapshot on a separate isolate for file-backed stores.
+  /// Pass a top-level/static callback and sendable arguments/results, not a
+  /// closure that captures the store. A private in-memory DB cannot be shared.
+  Future<T> readOffIsolate<A, T>(A args, Future<T> Function(DbReader, A) fn) {
+    final uri = _fileUri;
+    if (uri == null) return snapshot((reader) => fn(reader, args));
+    return _runReadOnlySnapshot(uri, args, fn);
+  }
+
   /// Runs [fn] in a read transaction: one consistent snapshot, never blocks the
   /// writer. Inside a [write], runs in that write's transaction.
   Future<T> read<T>(Future<T> Function(DbReader reader) fn) async {
@@ -142,11 +152,27 @@ class Db implements DbReader {
     final tx = _currentTx;
     if (tx is WriteTx) return fn(tx);
     if (tx != null) throw StateError('Db.write inside Db.read: start the write first');
+    return _writeWithRetry(fn);
+  }
+
+  /// A status-only write must neither run nor clear queued thread regrouping.
+  /// Hold the writer lock for both checks; a trigger could queue it mid-write.
+  /// Returns null if regrouping is pending; the whole write is rolled back.
+  Future<T?> writeUnlessRegroupPending<T extends Object>(Future<T> Function(WriteTx tx) fn) async {
+    if (_currentTx != null) throw StateError('Status-only write requires its own transaction');
     try {
-      return await _writeOnce(fn);
+      return await _writeWithRetry(fn, rejectPendingRegroup: true);
+    } on _PendingRegroup {
+      return null;
+    }
+  }
+
+  Future<T> _writeWithRetry<T>(Future<T> Function(WriteTx tx) fn, {bool rejectPendingRegroup = false}) async {
+    try {
+      return await _writeOnce(fn, rejectPendingRegroup: rejectPendingRegroup);
     } on SqliteException catch (e) {
       if (!isBusy(e)) rethrow;
-      return await _writeOnce(fn);
+      return await _writeOnce(fn, rejectPendingRegroup: rejectPendingRegroup);
     }
   }
 
@@ -154,7 +180,11 @@ class Db implements DbReader {
   /// connection and detached after COMMIT/ROLLBACK. Never merges backup rows.
   Future<T> recoveryWrite<T>(File backup, Future<T> Function(WriteTx tx) fn) => _writeOnce(fn, recoveryBackup: backup);
 
-  Future<T> _writeOnce<T>(Future<T> Function(WriteTx tx) fn, {File? recoveryBackup}) {
+  Future<T> _writeOnce<T>(
+    Future<T> Function(WriteTx tx) fn, {
+    File? recoveryBackup,
+    bool rejectPendingRegroup = false,
+  }) {
     return database.exclusively(() async {
       if (recoveryBackup != null) {
         final uri = Uri.file(recoveryBackup.absolute.path).replace(queryParameters: {'mode': 'ro'});
@@ -166,8 +196,13 @@ class Db implements DbReader {
         _collector.begin();
         try {
           final result = await runZoned(() async {
+            if (rejectPendingRegroup) await _requireNoPendingRegroup(tx);
             final result = await fn(tx);
-            await ChatRepo(tx).regroupIfPending(tx);
+            if (rejectPendingRegroup) {
+              await _requireNoPendingRegroup(tx);
+            } else {
+              await ChatRepo(tx).regroupIfPending(tx);
+            }
             return result;
           }, zoneValues: {_zoneKey: tx});
           await database.customStatement('COMMIT');
@@ -230,6 +265,41 @@ class Db implements DbReader {
 
   /// SQLITE_BUSY, including BUSY_SNAPSHOT (a stale read that tried to write).
   static bool isBusy(Object e) => e is SqliteException && e.resultCode == 5;
+}
+
+class _PendingRegroup implements Exception {}
+
+Future<void> _requireNoPendingRegroup(DbReader reader) async {
+  if ((await reader.select("SELECT 1 FROM storage_meta WHERE key = 'regroup_pending'")).isNotEmpty) {
+    throw _PendingRegroup();
+  }
+}
+
+// Keeping the closure here ensures it captures no Db or UI-isolate objects.
+Future<T> _runReadOnlySnapshot<A, T>(String uri, A args, Future<T> Function(DbReader, A) fn) => Isolate.run(() async {
+  final raw = sqlite.sqlite3.open(uri, mode: sqlite.OpenMode.readOnly, uri: true);
+  try {
+    raw.execute('PRAGMA busy_timeout = ${Db.busyTimeoutMs}');
+    raw.execute('PRAGMA query_only = ON');
+    raw.execute('BEGIN');
+    return await fn(_ReadOnlySnapshot(raw), args);
+  } finally {
+    // Disposing closes the read transaction even when the query failed.
+    raw.dispose();
+  }
+}, debugName: 'SQLite read snapshot');
+
+class _ReadOnlySnapshot implements DbReader {
+  _ReadOnlySnapshot(this.raw);
+  final sqlite.Database raw;
+
+  @override
+  Future<List<Map<String, Object?>>> select(String sql, [List<Object?> args = const []]) async => [
+    for (final row in raw.select(sql, args)) Map<String, Object?>.of(row),
+  ];
+
+  @override
+  Future<T> snapshot<T>(Future<T> Function(DbReader reader) fn) => fn(this);
 }
 
 class _Tx implements DbReader {

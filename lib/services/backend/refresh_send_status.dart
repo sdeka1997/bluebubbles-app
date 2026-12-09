@@ -32,15 +32,25 @@ bool canRefreshSendStatus(Message message, int? chatId) =>
     message.sendStatus == MessageSendStatus.pending;
 
 /// Explicit, exact-GUID refresh. This is not a send, sync, or history recovery path.
-Future<RefreshSendStatusResult> refreshSendStatus(MessageApi api, int chatId, String guid) async {
-  if (!_isPermanent(guid)) return _unavailable;
-  final store = MessagingStore.current;
+Future<RefreshSendStatusResult> refreshSendStatus(
+  MessageApi api,
+  int chatId,
+  String guid, {
+  MessagingStore? source,
+  int? expectedId,
+  CancelToken? cancelToken,
+}) async {
+  if (!_isPermanent(guid) || cancelToken?.isCancelled == true) return _unavailable;
+  final store = source ?? MessagingStore.current;
   final before = await MessageRepo(store.db).sendStatusTarget(guid, chatId);
-  if (before == null) return _unavailable;
+  if (before == null || (expectedId != null && before.id != expectedId) || cancelToken?.isCancelled == true) {
+    return _unavailable;
+  }
   if (before.hasSendSuccess) return RefreshSendStatusResult(RefreshSendStatusOutcome.alreadyOnDevice, before);
   if (before.sendStatus != MessageSendStatus.pending) return _unchanged;
 
-  final evidence = await _fetchSendEvidence(api, before);
+  final evidence = await _fetchSendEvidence(api, before, cancelToken);
+  if (cancelToken?.isCancelled == true) return _unavailable;
   bool isSameTarget(Message? row) => row != null && row.id == before.id && row.appleChatGuid == before.appleChatGuid;
   RefreshSendStatusResult withoutWrite(Message? current) {
     if (!isSameTarget(current)) return _unavailable;
@@ -60,22 +70,24 @@ Future<RefreshSendStatusResult> refreshSendStatus(MessageApi api, int chatId, St
     return withoutWrite(afterFetch);
   }
 
-  return store.db.write((tx) async {
+  final result = await store.db.writeUnlessRegroupPending((tx) async {
     final repo = MessageRepo(tx);
     final current = await repo.sendStatusTarget(guid, chatId);
+    if (cancelToken?.isCancelled == true) return _unavailable;
     if (!isSameTarget(current) || !evidence.hasNewerSendEvidenceThan(current!)) return withoutWrite(current);
     Message.reconcileFields(current, evidence);
     await repo.writeSendStatus(tx, current.id!, evidence);
     final updated = (await store.messageByGuid(guid))!;
     return RefreshSendStatusResult(RefreshSendStatusOutcome.updated, updated);
   });
+  return result ?? _unavailable;
 }
 
-Future<Message?> _fetchSendEvidence(MessageApi api, Message target) async {
+Future<Message?> _fetchSendEvidence(MessageApi api, Message target, CancelToken? cancelToken) async {
   final guid = target.guid!;
   final Response response;
   try {
-    response = await api.fetchOne(guid, withQuery: 'chat');
+    response = await api.fetchOne(guid, withQuery: 'chat', cancelToken: cancelToken);
   } on DioException {
     return null;
   } on Response {

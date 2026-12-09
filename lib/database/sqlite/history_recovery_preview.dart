@@ -25,6 +25,25 @@ class HistoryRecoveryPreview {
   static const pageLimit = 100;
   static const excerptLimit = 256;
 
+  // Shared with the app-wide local discovery. An origin, unlike a current
+  // filing, identifies the destination, but never authorizes a restore.
+  static const liveRoutingSql = '''live_threads AS MATERIALIZED (
+      SELECT thread_key, min(id) AS id FROM chats WHERE date_deleted_us IS NULL AND thread_key IS NOT NULL GROUP BY thread_key
+    ), routing AS MATERIALIZED (
+      SELECT o.guid, CASE WHEN o.date_deleted_us IS NULL THEN coalesce(t.id, o.id) END AS destination_id
+      FROM chats o LEFT JOIN live_threads t ON t.thread_key = o.thread_key
+    )''';
+
+  // Alias p is the message projection; destination_id is the live destination,
+  // not the possibly stale chat_id. This is also used by the restore review.
+  static const excludedFromRecoveryTimelineSql =
+      'p.associated_message_guid IS NOT NULL OR p.date_created_us IS NULL '
+      'OR (p.is_from_me = 0 AND p.handle_id IS NOT NULL AND p.handle_id != 0 '
+      'AND p.original_rowid IS NOT NULL AND p.handle_relation_id IS NULL '
+      'AND NOT EXISTS (SELECT 1 FROM handles h WHERE h.original_rowid = p.handle_id) '
+      'AND EXISTS (SELECT 1 FROM chat_handles h WHERE h.chat_id = destination_id)) '
+      'OR (coalesce(p.item_type, 0) = 3 AND coalesce(p.group_action_type, 0) = 3)';
+
   static const _destination =
       'CASE WHEN o.date_deleted_us IS NULL THEN '
       'coalesce((SELECT min(t.id) FROM chats t WHERE t.thread_key = o.thread_key '
@@ -41,12 +60,7 @@ class HistoryRecoveryPreview {
     final id = selected.single['destination_id'];
     final restricted = onlyIds == null ? '' : ' AND m.id IN (${List.filled(onlyIds.length, '?').join(',')})';
     return (
-      '''WITH live_threads AS MATERIALIZED (
-      SELECT thread_key, min(id) AS id FROM chats WHERE date_deleted_us IS NULL AND thread_key IS NOT NULL GROUP BY thread_key
-    ), routing AS MATERIALIZED (
-      SELECT o.guid, CASE WHEN o.date_deleted_us IS NULL THEN coalesce(t.id, o.id) END AS destination_id
-      FROM chats o LEFT JOIN live_threads t ON t.thread_key = o.thread_key
-    ), copies AS MATERIALIZED (
+      '''WITH $liveRoutingSql, copies AS MATERIALIZED (
       SELECT c.id FROM chats c JOIN chats s ON s.id = ? WHERE c.id = s.id OR (s.thread_key IS NOT NULL AND c.thread_key = s.thread_key)
     ), candidates AS (
       SELECT m.id FROM routing r CROSS JOIN messages m INDEXED BY messages_apple_chat
@@ -65,12 +79,7 @@ class HistoryRecoveryPreview {
           "WHEN destination_id IS NULL THEN 'unknownOriginSkipped' "
           "WHEN destination_id != ? THEN 'otherConversationSkipped' "
           "WHEN guid IS NULL OR guid = '' THEN 'missingIdentitySkipped' "
-          "WHEN associated_message_guid IS NOT NULL OR date_created_us IS NULL "
-          'OR (is_from_me = 0 AND handle_id IS NOT NULL AND handle_id != 0 '
-          'AND original_rowid IS NOT NULL AND handle_relation_id IS NULL '
-          'AND NOT EXISTS (SELECT 1 FROM handles h WHERE h.original_rowid = p.handle_id) '
-          'AND EXISTS (SELECT 1 FROM chat_handles h WHERE h.chat_id = p.destination_id)) '
-          "OR (coalesce(item_type, 0) = 3 AND coalesce(group_action_type, 0) = 3) "
+          'WHEN $excludedFromRecoveryTimelineSql '
           "THEN 'timelineExcludedSkipped' "
           "WHEN chat_id = destination_id THEN 'alreadyAssociated' "
           "WHEN chat_id IS NULL THEN 'ambiguousUnlinked' "

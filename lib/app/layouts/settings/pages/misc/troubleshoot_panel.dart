@@ -5,6 +5,7 @@ import 'package:bluebubbles/app/layouts/conversation_details/dialogs/sync_time_r
 import 'package:bluebubbles/app/layouts/settings/dialogs/sync_dialog.dart';
 import 'package:bluebubbles/app/layouts/settings/pages/misc/cache_tuning_panel.dart';
 import 'package:bluebubbles/app/layouts/settings/pages/misc/handle_audit_panel.dart';
+import 'package:bluebubbles/app/layouts/settings/pages/misc/message_repair_panel.dart';
 import 'package:bluebubbles/app/layouts/settings/pages/misc/soft_deleted_chats_panel.dart';
 import 'package:bluebubbles/app/layouts/settings/pages/misc/logging_panel.dart';
 import 'package:bluebubbles/app/layouts/settings/widgets/content/log_level_selector.dart';
@@ -304,6 +305,20 @@ class _TroubleshootPanelState extends State<TroubleshootPanel> with ThemeHelpers
                   ]),
                 SettingsHeader(iosSubtitle: iosSubtitle, materialSubtitle: materialSubtitle, text: "Troubleshooting"),
                 SettingsSection(backgroundColor: tileColor, children: [
+                  if (!kIsWeb) ...[
+                    SettingsTile(
+                      onTap: () => NavigationSvc.pushSettings(context, const MessageRepairPanel()),
+                      leading: const SettingsLeadingIcon(
+                        iosIcon: CupertinoIcons.wrench,
+                        materialIcon: Icons.build_outlined,
+                        containerColor: Colors.indigo,
+                      ),
+                      title: "Message Repair",
+                      subtitle: "Review missing history and check stuck outgoing messages.",
+                      trailing: const NextButton(),
+                    ),
+                    const SettingsDivider(padding: EdgeInsets.only(left: 16.0)),
+                  ],
                   SettingsTile(
                     onTap: () => NavigationSvc.pushSettings(context, const SoftDeletedChatsPanel()),
                     leading: const SettingsLeadingIcon(
