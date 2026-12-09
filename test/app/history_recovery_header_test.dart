@@ -24,6 +24,8 @@ import '../database/sqlite/history_recovery_preview_test.dart' show seedMessage;
 
 import 'package:bluebubbles/utils/logger/logger.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/cupertino.dart' show CupertinoListTile, CupertinoThemeData;
 import 'package:flutter_test/flutter_test.dart' hide EventDispatcher;
 import 'package:get/get.dart';
 import 'package:get_it/get_it.dart';
@@ -148,7 +150,13 @@ void main() {
       try {
         await tester.pumpWidget(
           GetMaterialApp(
-            theme: ThemesService.whiteLightTheme,
+            theme: leaveDuringApply
+                ? ThemesService.whiteLightTheme.copyWith(
+                    colorScheme: const ColorScheme.dark(surface: Colors.black),
+                    scaffoldBackgroundColor: Colors.black,
+                    cupertinoOverrideTheme: const CupertinoThemeData(brightness: Brightness.light),
+                  )
+                : ThemesService.whiteLightTheme,
             home: Scaffold(
               body: ChatStateScope(
                 chatState: state,
@@ -200,6 +208,22 @@ void main() {
         expect(find.text('existing 2'), findsNothing);
         expect(find.text('Next page'), findsNothing);
         expect(tester.widget<Text>(find.text('selected history')).maxLines, greaterThan(1));
+        final label = find.text('selected history');
+        final rowContext = tester.element(label);
+        final surface = Theme.of(rowContext).scaffoldBackgroundColor;
+        final titleColor = tester.renderObject<RenderParagraph>(label).text.style!.color!;
+        final subtitle = tester
+            .widget<CupertinoListTile>(find.ancestor(of: label, matching: find.byType(CupertinoListTile)))
+            .subtitle!;
+        final dateColor = tester.renderObject<RenderParagraph>(find.byWidget(subtitle)).text.style!.color!;
+        double contrast(Color color) {
+          final a = Color.alphaBlend(color, surface).computeLuminance();
+          final b = surface.computeLuminance();
+          return a > b ? (a + .05) / (b + .05) : (b + .05) / (a + .05);
+        }
+
+        expect(contrast(titleColor), greaterThanOrEqualTo(4.5), reason: 'message excerpt must be readable');
+        expect(contrast(dateColor), greaterThanOrEqualTo(4.5), reason: 'message date must be readable');
         await tester.tap(find.text('selected history'));
         await tester.scrollUntilVisible(
           find.text('older recovered history'),

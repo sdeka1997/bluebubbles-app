@@ -258,11 +258,13 @@ class _PreviewPageState extends State<_PreviewPage> {
                       itemBuilder: (context, index) {
                         final row = rows[index];
                         final id = row['id'] as int;
+                        final colors = Theme.of(context).colorScheme;
                         final label = Text(
                           (row['text'] as String?)?.trim().isNotEmpty == true
                               ? row['text'] as String
                               : 'Message without text (local #$id)',
                           maxLines: HistoryRecoveryPreview.excerptLimit,
+                          style: TextStyle(color: colors.onSurface),
                         );
                         final date = row['date_created_us'] as int?;
                         final detail = date == null
@@ -271,6 +273,7 @@ class _PreviewPageState extends State<_PreviewPage> {
                                 MaterialLocalizations.of(
                                   context,
                                 ).formatMediumDate(DateTime.fromMicrosecondsSinceEpoch(date, isUtc: true).toLocal()),
+                                style: TextStyle(color: colors.onSurfaceVariant),
                               );
                         final checked = _selected.contains(id);
                         final enabled =
@@ -293,9 +296,7 @@ class _PreviewPageState extends State<_PreviewPage> {
                               subtitle: detail,
                               trailing: Icon(
                                 checked ? CupertinoIcons.check_mark_circled_solid : CupertinoIcons.circle,
-                                color: checked
-                                    ? CupertinoTheme.of(context).primaryColor
-                                    : CupertinoColors.secondaryLabel.resolveFrom(context),
+                                color: checked ? colors.primary : colors.onSurfaceVariant,
                               ),
                               onTap: enabled ? () => select(!checked) : null,
                             ),
