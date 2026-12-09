@@ -784,6 +784,23 @@ class ChatsService {
     }
   }
 
+  /// Accept the database's latest pointer after local association recovery.
+  /// Unlike live-message updates this may move backwards or clear, and never saves.
+  void acceptRecoveredChat(Chat accepted) {
+    final state = chatStates[accepted.guid];
+    if (state == null) return;
+    final latest = accepted.dbLatestMessage.target;
+    state.chat.dbLatestMessage.target = latest;
+    state.chat.latestMessage = latest;
+    state.chat.dbOnlyLatestMessageDate = accepted.dbOnlyLatestMessageDate;
+    state.updateLatestMessageInternal(latest);
+    state.updateSubtitleInternal(latest?.getNotificationText(
+      hideContactInfo: SettingsSvc.settings.redactedMode.value && SettingsSvc.settings.hideContactInfo.value,
+      hideMessageContent: SettingsSvc.settings.redactedMode.value && SettingsSvc.settings.hideMessageContent.value,
+    ));
+    _repositionChat(state.chat, immediate: true);
+  }
+
   bool updateChat(Chat updated, {bool override = false, bool immediate = true}) {
     if (headless) return false;
 

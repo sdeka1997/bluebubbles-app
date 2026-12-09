@@ -185,6 +185,22 @@ class MessagesViewState extends State<MessagesView> with MessagesServiceMixin, T
           onJumpToMessage: jumpToMessage,
         );
 
+        service.recoveryChanged = () {
+          if (!mounted || service.owner != this) return;
+          controller.messageListGate.run(() {
+            if (!mounted || service.owner != this) return;
+            _messages = service.struct.messages..sort(Message.sort);
+            service.messagesRef = _messages;
+            for (final message in _messages) {
+              createStateForMessage(message, controller);
+            }
+            noMoreMessages = false;
+            _listKey = GlobalKey<SliverAnimatedListState>();
+            _listVersion.value++;
+            setState(() {});
+          });
+        };
+
         // Recreate the list key to force SliverAnimatedList to rebuild with correct item count
         _listKey = GlobalKey<SliverAnimatedListState>();
         handlersInitialized = true;

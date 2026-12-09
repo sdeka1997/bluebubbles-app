@@ -1,0 +1,227 @@
+import 'dart:async';
+import '../support/recovery_completion.dart';
+import 'dart:io';
+import 'package:bluebubbles/app/layouts/conversation_details/widgets/history_recovery_preview.dart';
+import 'package:bluebubbles/database/sqlite/db.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import '../database/sqlite/history_recovery_preview_test.dart' show seedMessage;
+
+class DelayedFirstSnapshot implements Db {
+  DelayedFirstSnapshot(this.inner, this.release);
+  final Db inner;
+  final Completer<void> release;
+  int snapshots = 0;
+  @override
+  Future<T> snapshot<T>(Future<T> Function(DbReader) fn) async {
+    if (++snapshots == 1) await release.future;
+    return inner.snapshot(fn);
+  }
+
+  @override
+  Future<T> write<T>(Future<T> Function(WriteTx) fn) => inner.write(fn);
+  @override
+  Future<List<Map<String, Object?>>> select(String sql, [List<Object?> args = const []]) => inner.select(sql, args);
+  @override
+  Future<void> backupForRecovery(File file) => inner.backupForRecovery(file);
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+void main() {
+  testWidgets('late obsolete rescan cannot replace the displayed selection authority', (tester) async {
+    final dir = Directory.systemTemp.createTempSync('restore-epoch');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final db = Db.memory();
+    addTearDown(db.close);
+    final release = Completer<void>();
+    final gated = DelayedFirstSnapshot(db, release);
+    await tester.runAsync(() async {
+      await db.database.customStatement("INSERT INTO chats (id, guid) VALUES (10, 'shown')");
+      await db.database.customStatement("DELETE FROM storage_meta WHERE key = 'regroup_pending'");
+      await seedMessage(db, 1, {'apple_chat_guid': 'shown', 'text': 'reviewed text'});
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: HistoryRecoveryPreviewEntry(chatGuid: 'shown', db: gated, backupDirectory: dir),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Review missing history'));
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 100)));
+    await tester.pump();
+    expect(gated.snapshots, 1);
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.tap(find.byTooltip('Rescan (clears selection)'));
+    for (var i = 0; i < 10; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump();
+    }
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('reviewed text'));
+    await tester.pump();
+    await tester.runAsync(() => db.database.customStatement("UPDATE messages SET text = 'unseen edit' WHERE id = 1"));
+    release.complete();
+    for (var i = 0; i < 10; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump();
+    }
+    expect(find.text('reviewed text'), findsOneWidget);
+    await tester.tap(find.text('Restore selected'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Confirm restore'));
+    await pumpRecoveryUntil(
+      tester,
+      () =>
+          find.textContaining('Restore could not complete.').evaluate().isNotEmpty ||
+          find.textContaining('Selected associations restored.').evaluate().isNotEmpty,
+    );
+    expect(find.textContaining('Restore could not complete.'), findsOneWidget);
+    expect(find.textContaining('review is stale'), findsOneWidget);
+    final rows = await tester.runAsync(() => db.select('SELECT chat_id FROM messages'));
+    expect(rows!.single['chat_id'], isNull);
+  });
+  testWidgets('complete totals and page selection retain the same review authority', (tester) async {
+    final dir = Directory.systemTemp.createTempSync('restore-pages');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final db = Db.memory();
+    addTearDown(db.close);
+    await tester.runAsync(() async {
+      await db.database.customStatement("INSERT INTO chats (id, guid) VALUES (10, 'shown')");
+      await db.database.customStatement("DELETE FROM storage_meta WHERE key = 'regroup_pending'");
+      for (var id = 1; id <= 105; id++) {
+        await seedMessage(db, id, {'apple_chat_guid': 'shown', 'text': 'page row $id'});
+      }
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: HistoryRecoveryPreviewEntry(chatGuid: 'shown', db: db, backupDirectory: dir),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Review missing history'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('105 stored rows'), findsOneWidget);
+    expect(find.textContaining('105 ambiguous candidates'), findsOneWidget);
+    await tester.tap(find.text('page row 1'));
+    await tester.pump();
+    await tester.tap(find.text('Next page'));
+    await tester.pumpAndSettle();
+    expect(find.text('Selected for review: 1'), findsOneWidget);
+    expect(find.text('page row 101'), findsOneWidget);
+    await tester.tap(find.text('page row 101'));
+    await tester.pump();
+    await tester.tap(find.text('Previous page'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<CheckboxListTile>(find.ancestor(of: find.text('page row 1'), matching: find.byType(CheckboxListTile)))
+          .value,
+      true,
+    );
+    expect(find.text('Selected for review: 2'), findsOneWidget);
+    await tester.runAsync(() => db.database.customStatement("UPDATE messages SET text = 'changed' WHERE id = 105"));
+    await tester.tap(find.text('Next page'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Preview unavailable.'), findsOneWidget);
+    expect(find.textContaining('Review is stale'), findsOneWidget);
+    final rows = await tester.runAsync(() => db.select('SELECT chat_id FROM messages WHERE id IN (1, 101)'));
+    expect(rows!.every((r) => r['chat_id'] == null), true);
+  });
+  testWidgets('selection requires explicit confirmation before restoration', (tester) async {
+    final dir = Directory.systemTemp.createTempSync('restore-ui');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final db = Db.memory();
+    addTearDown(db.close);
+    await tester.runAsync(() async {
+      await db.database.customStatement("INSERT INTO chats (id, guid) VALUES (10, 'shown')");
+      await db.database.customStatement("DELETE FROM storage_meta WHERE key = 'regroup_pending'");
+      await seedMessage(db, 1, {'apple_chat_guid': 'shown', 'text': 'selected history'});
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: HistoryRecoveryPreviewEntry(chatGuid: 'shown', db: db, backupDirectory: dir),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Review missing history'));
+    await tester.pumpAndSettle();
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 100)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('selected history'));
+    await tester.pump();
+    expect(find.text('Restore selected'), findsOneWidget);
+    await tester.tap(find.text('Restore selected'));
+    await tester.pumpAndSettle();
+    expect(find.text('Confirm restore'), findsOneWidget);
+    var rows = await tester.runAsync(() => db.select('SELECT chat_id FROM messages'));
+    expect(rows!.single['chat_id'], isNull);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Restore selected'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Confirm restore'));
+    await tester.pump();
+    await pumpRecoveryUntil(
+      tester,
+      () =>
+          find.textContaining('Restore could not complete.').evaluate().isNotEmpty ||
+          find.textContaining('Selected associations restored.').evaluate().isNotEmpty,
+    );
+    rows = await tester.runAsync(() => db.select('SELECT chat_id FROM messages'));
+    expect(rows!.single['chat_id'], 10);
+    expect(find.textContaining('Selected associations restored.'), findsOneWidget);
+  });
+  testWidgets('details entry opens read-only review; no preselection or apply; refresh clears selection', (
+    tester,
+  ) async {
+    final dir = Directory.systemTemp.createTempSync('restore-ui');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final db = Db.memory();
+    addTearDown(db.close);
+    await tester.runAsync(() async {
+      await db.database.customStatement("INSERT INTO chats (id, guid) VALUES (10, 'shown')");
+      await db.database.customStatement("DELETE FROM storage_meta WHERE key = 'regroup_pending'");
+      await seedMessage(db, 1, {'apple_chat_guid': 'shown', 'text': 'Recognizable history'});
+      await seedMessage(db, 2, {'apple_chat_guid': 'shown', 'date_deleted_us': 1});
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: HistoryRecoveryPreviewEntry(chatGuid: 'shown', db: db, backupDirectory: dir),
+        ),
+      ),
+    );
+    expect(find.text('Review missing history'), findsOneWidget);
+    await tester.tap(find.text('Review missing history'));
+    await tester.pumpAndSettle();
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    });
+    await tester.pumpAndSettle();
+    expect(find.textContaining('2 stored rows'), findsOneWidget);
+    expect(find.textContaining('may have been intentionally deleted'), findsOneWidget);
+    expect(find.text('Recognizable history'), findsOneWidget);
+    expect(find.text('Selected for review: 0'), findsOneWidget);
+    final checks = tester.widgetList<CheckboxListTile>(find.byType(CheckboxListTile)).toList();
+    expect(checks.where((c) => c.onChanged != null).length, 1);
+    await tester.tap(find.text('Recognizable history'));
+    await tester.pump();
+    expect(find.text('Selected for review: 1'), findsOneWidget);
+    expect(find.text('Restore'), findsNothing);
+    await tester.tap(find.byTooltip('Rescan (clears selection)'));
+    await tester.pump();
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('Selected for review: 0'), findsOneWidget);
+    final rows = await tester.runAsync(() => db.select('SELECT chat_id, date_deleted_us FROM messages ORDER BY id'));
+    expect(rows!.first['chat_id'], isNull);
+    expect(rows.last['date_deleted_us'], 1);
+  });
+}

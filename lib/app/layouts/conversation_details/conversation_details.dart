@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart';
+import 'package:bluebubbles/app/layouts/conversation_details/widgets/history_recovery_preview.dart';
 import 'package:bluebubbles/app/layouts/conversation_details/material/chat_detail_theme.dart';
 import 'package:bluebubbles/app/layouts/conversation_details/material/material_chat_header.dart';
 import 'package:bluebubbles/app/layouts/conversation_details/material/material_chat_options.dart';
@@ -136,6 +138,8 @@ class _ConversationDetailsState extends State<ConversationDetails> with WidgetsB
               SettingsSvc.settings.skin.value == Skins.iOS
                   ? ChatOptions(chat: chat)
                   : ExpressiveChatOptions(chat: chat),
+              if (!kIsWeb)
+                SliverToBoxAdapter(child: HistoryRecoveryPreviewEntry(chatGuid: chat.guid)),
               MediaGridSection(chat: chat, media: media, selected: selected, isLoading: isLoadingAttachments),
               LinksSection(chat: chat),
               LocationsSection(chat: chat, locations: locations, isLoading: isLoadingAttachments),

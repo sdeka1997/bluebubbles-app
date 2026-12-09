@@ -1,0 +1,119 @@
+import 'package:bluebubbles/database/sqlite/db.dart';
+
+class HistoryRecoveryInventory {
+  const HistoryRecoveryInventory(
+    this.rows,
+    this.unassignedUnlinkedCount, {
+    this.counts = const {},
+    this.hasMore = false,
+    this.nextAfterId,
+  });
+  final List<Map<String, Object?>> rows;
+
+  /// Complete classification counts, NOT counts of the displayed page.
+  final Map<String, int> counts;
+  final bool hasMore;
+  final int? nextAfterId;
+  final int unassignedUnlinkedCount;
+  int get totalCount => counts.values.fold(0, (a, b) => a + b);
+}
+
+/// Read-only inventory, NEVER restore authority. Origin is not consent.
+class HistoryRecoveryPreview {
+  HistoryRecoveryPreview(this.db);
+  final DbReader db;
+  static const pageLimit = 100;
+  static const excerptLimit = 256;
+
+  static const _destination =
+      'CASE WHEN o.date_deleted_us IS NULL THEN '
+      'coalesce((SELECT min(t.id) FROM chats t WHERE t.thread_key = o.thread_key '
+      'AND t.date_deleted_us IS NULL AND o.thread_key IS NOT NULL), o.id) END';
+
+  // Resolve routing once, then union two INDEXED candidate-ID ranges. No
+  // correlated canonical lookup per message, and no whole-database text read.
+  Future<(String, List<Object?>)> _query(DbReader r, String guid, {int afterId = 0, List<int>? onlyIds}) async {
+    final selected = await r.select(
+      'SELECT $_destination AS destination_id FROM chats o WHERE o.guid = ? AND o.date_deleted_us IS NULL',
+      [guid],
+    );
+    if (selected.isEmpty) throw StateError('Conversation no longer exists. Reopen the preview.');
+    final id = selected.single['destination_id'];
+    final restricted = onlyIds == null ? '' : ' AND m.id IN (${List.filled(onlyIds.length, '?').join(',')})';
+    return (
+      '''WITH live_threads AS MATERIALIZED (
+      SELECT thread_key, min(id) AS id FROM chats WHERE date_deleted_us IS NULL AND thread_key IS NOT NULL GROUP BY thread_key
+    ), routing AS MATERIALIZED (
+      SELECT o.guid, CASE WHEN o.date_deleted_us IS NULL THEN coalesce(t.id, o.id) END AS destination_id
+      FROM chats o LEFT JOIN live_threads t ON t.thread_key = o.thread_key
+    ), copies AS MATERIALIZED (
+      SELECT c.id FROM chats c JOIN chats s ON s.id = ? WHERE c.id = s.id OR (s.thread_key IS NOT NULL AND c.thread_key = s.thread_key)
+    ), candidates AS (
+      SELECT m.id FROM routing r CROSS JOIN messages m INDEXED BY messages_apple_chat
+      WHERE r.destination_id = ? AND m.apple_chat_guid = r.guid AND m.apple_chat_guid IS NOT NULL AND m.id > ?$restricted
+      UNION
+      SELECT m.id FROM copies c CROSS JOIN messages m INDEXED BY messages_chat_time
+      WHERE m.chat_id = c.id AND +m.id > ?$restricted
+    ), projected AS (
+      SELECT m.id, m.guid, m.chat_id, m.apple_chat_guid, m.original_rowid,
+      m.date_created_us, m.date_deleted_us, m.is_sent, m.associated_message_guid,
+      m.item_type, m.group_action_type, m.is_from_me, m.handle_id, m.handle_relation_id,
+      o.destination_id FROM candidates c CROSS JOIN messages m ON m.id = c.id LEFT JOIN routing o ON o.guid = m.apple_chat_guid
+     ), classified AS ('''
+          'SELECT p.*, CASE '
+          "WHEN date_deleted_us IS NOT NULL THEN 'deletedSkipped' "
+          "WHEN destination_id IS NULL THEN 'unknownOriginSkipped' "
+          "WHEN destination_id != ? THEN 'otherConversationSkipped' "
+          "WHEN guid IS NULL OR guid = '' THEN 'missingIdentitySkipped' "
+          "WHEN associated_message_guid IS NOT NULL OR date_created_us IS NULL "
+          'OR (is_from_me = 0 AND handle_id IS NOT NULL AND handle_id != 0 '
+          'AND original_rowid IS NOT NULL AND handle_relation_id IS NULL '
+          'AND NOT EXISTS (SELECT 1 FROM handles h WHERE h.original_rowid = p.handle_id) '
+          'AND EXISTS (SELECT 1 FROM chat_handles h WHERE h.chat_id = p.destination_id)) '
+          "OR (coalesce(item_type, 0) = 3 AND coalesce(group_action_type, 0) = 3) "
+          "THEN 'timelineExcludedSkipped' "
+          "WHEN chat_id = destination_id THEN 'alreadyAssociated' "
+          "WHEN chat_id IS NULL THEN 'ambiguousUnlinked' "
+          "ELSE 'ambiguousMisfiled' END AS classification "
+          'FROM projected p) ',
+      [id, id, afterId, ...?onlyIds, afterId, ...?onlyIds, id],
+    );
+  }
+
+  Future<HistoryRecoveryInventory> scan(String guid, {int afterId = 0, int pageSize = pageLimit}) => db.snapshot((
+    r,
+  ) async {
+    if (pageSize < 1 || pageSize > pageLimit || afterId < 0) throw ArgumentError('Invalid recovery page');
+    final all = await _query(r, guid);
+    final totals = await r.select(
+      '${all.$1} SELECT classification, count(*) AS n FROM classified GROUP BY classification',
+      all.$2,
+    );
+    final query = await _query(r, guid, afterId: afterId);
+    final page = await r.select(
+      '${query.$1} SELECT p.*, substr(m.text, 1, $excerptLimit) AS text FROM classified p JOIN messages m ON m.id = p.id ORDER BY p.id LIMIT ?',
+      [...query.$2, pageSize + 1],
+    );
+    final rows = page.take(pageSize).map((r) => Map<String, Object?>.unmodifiable(r)).toList();
+    final unassigned = await r.select(
+      'SELECT count(*) AS n FROM messages m INDEXED BY messages_chat_time LEFT JOIN chats o ON o.guid = m.apple_chat_guid WHERE m.chat_id IS NULL AND (o.id IS NULL OR o.date_deleted_us IS NOT NULL)',
+    );
+    return HistoryRecoveryInventory(
+      List.unmodifiable(rows),
+      unassigned.single['n'] as int,
+      counts: Map.unmodifiable({for (final row in totals) row['classification'] as String: row['n'] as int}),
+      hasMore: page.length > pageSize,
+      nextAfterId: rows.isEmpty ? null : rows.last['id'] as int,
+    );
+  });
+
+  /// Compatibility entry point is bounded too. Restore uses explicit IDs only.
+  Future<List<Map<String, Object?>>> inventory(String guid, {List<int>? onlyIds}) async {
+    if (onlyIds == null) return (await scan(guid)).rows;
+    if (onlyIds.isEmpty || onlyIds.length > pageLimit) throw ArgumentError('Select at most $pageLimit rows');
+    return db.snapshot((r) async {
+      final query = await _query(r, guid, onlyIds: onlyIds);
+      return r.select('${query.$1} SELECT * FROM classified ORDER BY id', query.$2);
+    });
+  }
+}

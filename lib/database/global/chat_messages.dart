@@ -43,6 +43,12 @@ class ChatMessages {
     }
   }
 
+  /// Association recovery removes timeline ownership, not replies referencing
+  /// this parent from the former conversation.
+  void removeTimelineMessage(String guid) {
+    _messages.remove(guid);
+  }
+
   void removeMessage(String guid) {
     _messages.remove(guid);
     _reactions.remove(guid);

@@ -61,6 +61,40 @@ class MessagesService extends GetxController {
   late Function(String) jumpToMessage;
   late List<Message> messagesRef;
 
+  /// Local history mutation, not incoming-message delivery. Owned by the view.
+  void Function()? recoveryChanged;
+
+  int _recoveryGeneration = 0;
+
+  void acceptRecoveredAssociations(List<Message> accepted) {
+    _recoveryGeneration++;
+    final window = struct.messages..sort(Message.sort);
+    for (final message in accepted) {
+      final guid = message.guid!;
+      struct.updateExisting(message);
+      if (message.chat.targetId != chat.id) {
+        struct.removeTimelineMessage(guid);
+        if (struct.existingMessages(guid).isEmpty) {
+          messageStates.remove(guid)?.onClose();
+        } else {
+          messageStates[guid]?.updateFromMessage(message);
+        }
+      } else {
+        // Do not turn an old selected row into an isolated loaded island:
+        // jumping to it must still load its surrounding history from SQLite.
+        final insideWindow = window.isEmpty ||
+            (Message.sort(message, window.last) <= 0 &&
+                (!_historicalWindow || Message.sort(message, window.first) >= 0));
+        if (insideWindow) struct.addMessages([message]);
+        messageStates[guid]?.updateFromMessage(message);
+      }
+    }
+    // Preserve cursor, owner, composer and reply controller. No live-message
+    // callbacks: those animate, play sounds and request smart replies.
+    _recomputeDeliveredIndicators();
+    recoveryChanged?.call();
+  }
+
   final String tag;
   MessagesService(this.tag);
 
@@ -721,6 +755,7 @@ class MessagesService extends GetxController {
 
     struct.flush();
     _olderCursor = null;
+    _historicalWindow = false;
     messagesLoaded = false;
     messageUpdateTrigger.clear();
     for (final state in messageStates.values) {
@@ -1455,6 +1490,7 @@ class MessagesService extends GetxController {
   /// Where the next older page of this chat starts; null until the newest
   /// page loaded. Reset with the struct.
   MessagePageCursor? _olderCursor;
+  bool _historicalWindow = false;
 
   /// Existing page cursor, exposed read-only for tests and targeted diagnostics.
   MessagePageCursor? get olderCursor => _olderCursor;
@@ -1464,7 +1500,13 @@ class MessagesService extends GetxController {
   /// Returns the page, newest first.
   @visibleForTesting
   Future<List<Message>> loadOlderPage({int limit = 25}) async {
-    final page = await Chat.getOlderMessagesAsync(chat, after: _olderCursor, limit: limit);
+    final after = _olderCursor;
+    late MessagePage page;
+    int generation;
+    do {
+      generation = _recoveryGeneration;
+      page = await Chat.getOlderMessagesAsync(chat, after: after, limit: limit);
+    } while (generation != _recoveryGeneration);
     _olderCursor = page.next ?? _olderCursor;
     struct.addMessages(page.messages);
     return page.messages;
@@ -1475,7 +1517,13 @@ class MessagesService extends GetxController {
   /// with [around], newest first.
   @visibleForTesting
   Future<List<Message>> loadAroundPage(Message around, {int limit = 25}) async {
-    final page = await Chat.getMessagesAroundAsync(chat, around, limit: limit);
+    late MessagePage page;
+    int generation;
+    do {
+      generation = _recoveryGeneration;
+      page = await Chat.getMessagesAroundAsync(chat, around, limit: limit);
+    } while (generation != _recoveryGeneration);
+    _historicalWindow = true;
     _olderCursor = page.next ?? _olderCursor;
     struct.addMessages(page.messages);
     return page.messages;
@@ -1484,6 +1532,7 @@ class MessagesService extends GetxController {
   /// Loads the next older page of the chat (the newest page the first time,
   /// and after [close]/[reload]). Returns whether it found any messages.
   Future<bool> loadChunk(ConversationViewController controller, {int limit = 25}) async {
+    final generation = _recoveryGeneration;
     List<Message> _messages = [];
     // Rows of this chat on screen: the server fallback below pages by position.
     final offset = struct.messages.length + struct.reactions.length;
@@ -1492,6 +1541,9 @@ class MessagesService extends GetxController {
       Logger.debug("[loadChunk] Starting to load messages (offset: $offset, limit: $limit)", tag: "MessageReactivity");
 
       _messages = await loadOlderPage(limit: limit);
+      // Recovery owns the refreshed cache. Do not replay a pre-recovery chunk,
+      // including its second acceptance and MessageState construction below.
+      if (generation != _recoveryGeneration) return struct.messages.isNotEmpty;
       // Reactions come with the page; a message already on screen takes them over.
       for (final m in _messages) {
         messageStates[m.guid]?.updateAssociatedMessagesInternal(m.associatedMessages);
@@ -1506,6 +1558,7 @@ class MessagesService extends GetxController {
           chatData: chat.toMap(),
           messagesData: rawMessages,
         );
+        if (generation != _recoveryGeneration) return struct.messages.isNotEmpty;
         if (!kIsWeb) {
           // Prefer the bulk-loaded list (already hydrated via getMany on the main thread)
           // over a second link-query, which can return 0 for newly-created chats whose
@@ -1515,6 +1568,7 @@ class MessagesService extends GetxController {
             _messages = syncResult.messages;
           } else {
             _messages = await loadOlderPage(limit: limit);
+            if (generation != _recoveryGeneration) return struct.messages.isNotEmpty;
           }
 
           // Sync the chat's latestMessage into ChatState after the server fetch.
@@ -1555,6 +1609,7 @@ class MessagesService extends GetxController {
       return Future.error(e, s);
     }
 
+    if (generation != _recoveryGeneration) return struct.messages.isNotEmpty;
     struct.addMessages(_messages);
 
     // Create MessageStates for all loaded messages
@@ -1571,6 +1626,7 @@ class MessagesService extends GetxController {
       if (struct.getMessage(guid) != null) continue;
       // if not, fetch local and add to data
       final threadOriginator = await MessagingStore.current.messageByGuid(guid);
+      if (generation != _recoveryGeneration) return struct.messages.isNotEmpty;
       if (threadOriginator != null) {
         // create the state so it can be rendered in a reply bubble
         final c = getOrCreateState(threadOriginator);
@@ -1596,7 +1652,9 @@ class MessagesService extends GetxController {
   Future<void> loadSearchChunk(Message around, SearchMethod method) async {
     List<Message> _messages = [];
     if (method == SearchMethod.local) {
+      final generation = _recoveryGeneration;
       _messages = await loadAroundPage(around);
+      if (generation != _recoveryGeneration) return;
       // Create MessageStates for loaded messages
       _ensureMessageStates(_messages);
     } else {

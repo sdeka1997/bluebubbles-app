@@ -7,6 +7,7 @@ import 'package:drift/drift.dart';
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
 import 'package:sqlite3/common.dart' show CommonDatabase, SqliteUpdate;
+import 'package:sqlite3/sqlite3.dart' as sqlite;
 
 /// Rows changed by one committed [Db.write], by table name. Posted to the main
 /// isolate as `IsolateEvent.dbChanged` (db_change_events.dart) so it re-reads
@@ -62,12 +63,30 @@ class Db implements DbReader {
   /// Opens [file] on this isolate, with no background isolate of its own.
   factory Db.file(File file) {
     final collector = _ChangeCollector();
-    return Db._(AppDatabase(NativeDatabase(file, setup: collector.setup)), collector);
+    return Db._(
+      AppDatabase(
+        LazyDatabase(() {
+          file.parent.createSync(recursive: true);
+          // URI support is connection-scoped, including later read-only ATTACH.
+          // Encode the main filename too, so literal ?/#/% remain path data.
+          return NativeDatabase.opened(
+            sqlite.sqlite3.open(Uri.file(file.absolute.path).toString(), uri: true),
+            setup: collector.setup,
+          );
+        }),
+      ),
+      collector,
+    );
   }
 
   factory Db.memory() {
     final collector = _ChangeCollector();
-    return Db._(AppDatabase(NativeDatabase.memory(setup: collector.setup)), collector);
+    return Db._(
+      AppDatabase(
+        LazyDatabase(() => NativeDatabase.opened(sqlite.sqlite3.open(':memory:', uri: true), setup: collector.setup)),
+      ),
+      collector,
+    );
   }
 
   /// How long a write waits for another isolate's write (AppDatabase sets the
@@ -131,29 +150,41 @@ class Db implements DbReader {
     }
   }
 
-  Future<T> _writeOnce<T>(Future<T> Function(WriteTx tx) fn) {
+  /// Recovery-only read-only comparison source, attached exclusively to this
+  /// connection and detached after COMMIT/ROLLBACK. Never merges backup rows.
+  Future<T> recoveryWrite<T>(File backup, Future<T> Function(WriteTx tx) fn) => _writeOnce(fn, recoveryBackup: backup);
+
+  Future<T> _writeOnce<T>(Future<T> Function(WriteTx tx) fn, {File? recoveryBackup}) {
     return database.exclusively(() async {
-      await database.customStatement('BEGIN IMMEDIATE');
-      final tx = WriteTx._(this);
-      _collector.begin();
+      if (recoveryBackup != null) {
+        final uri = Uri.file(recoveryBackup.absolute.path).replace(queryParameters: {'mode': 'ro'});
+        await database.customStatement('ATTACH DATABASE ? AS recovery_before', [uri.toString()]);
+      }
       try {
-        final result = await runZoned(() async {
-          final result = await fn(tx);
-          await ChatRepo(tx).regroupIfPending(tx);
-          return result;
-        }, zoneValues: {_zoneKey: tx});
-        await database.customStatement('COMMIT');
-        final changes = _collector.commit(tx._marked);
-        if (!changes.isEmpty) _changes.add(changes);
-        return result;
-      } catch (_) {
-        _collector.discard();
+        await database.customStatement('BEGIN IMMEDIATE');
+        final tx = WriteTx._(this);
+        _collector.begin();
         try {
-          await database.customStatement('ROLLBACK');
-        } on SqliteException {
-          // SQLite already rolled back (some errors end the transaction themselves).
+          final result = await runZoned(() async {
+            final result = await fn(tx);
+            await ChatRepo(tx).regroupIfPending(tx);
+            return result;
+          }, zoneValues: {_zoneKey: tx});
+          await database.customStatement('COMMIT');
+          final changes = _collector.commit(tx._marked);
+          if (!changes.isEmpty) _changes.add(changes);
+          return result;
+        } catch (_) {
+          _collector.discard();
+          try {
+            await database.customStatement('ROLLBACK');
+          } on SqliteException {
+            // SQLite already rolled back (some errors end the transaction themselves).
+          }
+          rethrow;
         }
-        rethrow;
+      } finally {
+        if (recoveryBackup != null) await database.customStatement('DETACH DATABASE recovery_before');
       }
     });
   }
@@ -178,6 +209,18 @@ class Db implements DbReader {
     await database.customStatement('VACUUM');
     await database.customStatement('PRAGMA wal_checkpoint(TRUNCATE)');
     await database.customStatement("DELETE FROM storage_meta WHERE key = 'vacuum_pending'");
+  }
+
+  /// Consistent WAL-aware recovery snapshot. VACUUM cannot run inside a
+  /// transaction; serialize this connection and retain FULL synchronous mode
+  /// for the later journal/association commit. Callers must validate the backup
+  /// and revalidate their review generation under [write] before restoring.
+  Future<void> backupForRecovery(File target) async {
+    if (_currentTx != null) throw StateError('Recovery backup inside transaction');
+    await database.exclusively(() async {
+      await database.customStatement('PRAGMA synchronous = FULL');
+      await database.customStatement('VACUUM INTO ?', [target.path]);
+    });
   }
 
   Future<void> close() async {

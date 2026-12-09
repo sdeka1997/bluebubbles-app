@@ -485,9 +485,26 @@ class Message {
   // first condition is for macOS < 11 and second condition is for macOS >= 11
   bool get isLegacyUrlPreview =>
       (balloonBundleId == "com.apple.messages.URLBalloonProvider" && hasDdResults!) ||
-      ((hasDdResults! || isFromMe!) && (text ?? "").trim().isURL);
+      ((hasDdResults! || isFromMe!) && _singleHttpUrl != null);
 
-  String? get url => text?.replaceAll("\n", " ").split(" ").firstWhereOrNull((String e) => e.hasUrl);
+  // Preview only a whole HTTP(S) URL, not arbitrary URI schemes or prose.
+  // Get's isURL rejects valid one-character hostname labels such as x.com.
+  String? get _singleHttpUrl {
+    final value = (text ?? '').trim();
+    if (value.isEmpty || RegExp(r'\s').hasMatch(value)) return null;
+    final uri = Uri.tryParse(value);
+    if (uri == null ||
+        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        !uri.hasAuthority ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty) {
+      return null;
+    }
+    return value;
+  }
+
+  String? get url => _singleHttpUrl ??
+      text?.replaceAll("\n", " ").split(" ").firstWhereOrNull((String e) => e.hasUrl);
 
   bool get isInteractive => balloonBundleId != null && !isLegacyUrlPreview;
 
@@ -910,6 +927,10 @@ class Message {
       existing.dbAttachments.addAll(newMessage.dbAttachments);
     }
 
+    // Sparse receipts omit balloon identity/payload availability. Retain known
+    // values, while allowing a late Apple balloon to upgrade a plain message.
+    existing.balloonBundleId = newMessage.balloonBundleId ?? existing.balloonBundleId;
+    existing.hasApplePayloadData = existing.hasApplePayloadData || newMessage.hasApplePayloadData;
     existing.payloadData = newMessage.payloadData ?? existing.payloadData;
 
     if (!existing.wasDeliveredQuietly && newMessage.wasDeliveredQuietly) {
