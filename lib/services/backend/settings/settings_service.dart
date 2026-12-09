@@ -586,7 +586,7 @@ class SettingsService {
     } else {
       updateInfo = await checkForUpdate();
     }
-    if (Platform.isAndroid && updateProgress.value == null) await _deleteDownloadedUpdates();
+    if (Platform.isAndroid) await cleanupDownloadedUpdates();
     availableUpdate.value = updateInfo.available ? updateInfo : null;
   }
 
@@ -610,41 +610,133 @@ class SettingsService {
       return;
     }
 
-    final asset = apkAsset(update.latestRelease);
-    updateFailed.value = false;
-    updateProgress.value = 0;
-    try {
-      if (asset == null) throw Exception("Release ${update.version} has no APK");
-      await _deleteDownloadedUpdates();
-      final path = join(FilesystemSvc.appTempPath, "$_updateApkPrefix${update.code}.apk");
-      await Directory(FilesystemSvc.appTempPath).create(recursive: true);
-      await Dio().download(asset.browserDownloadUrl!, path, onReceiveProgress: (received, total) {
-        final size = total > 0 ? total : (asset.size ?? 0);
-        if (size > 0) updateProgress.value = (received / size).clamp(0, 1).toDouble();
-      });
+    await installAndroidUpdate(update, install: (path) async {
       if (!await ph.Permission.requestInstallPackages.isGranted) {
         await ph.Permission.requestInstallPackages.request();
       }
       final result = await OpenFilex.open(path, type: "application/vnd.android.package-archive");
       if (result.type != ResultType.done) throw Exception(result.message);
-      updateProgress.value = null;
+    });
+  }
+
+  @visibleForTesting
+  Future<void> installAndroidUpdate(
+    AppUpdateInfo update, {
+    required Future<void> Function(String) install,
+    Duration receiveTimeout = const Duration(seconds: 30),
+  }) async {
+    if (_androidUpdateInFlight) return;
+    _androidUpdateInFlight = true;
+    _updateCleanupGeneration++;
+    updateProgress.value = 0;
+    updateFailed.value = false;
+    Directory? attempt;
+    try {
+      final asset = apkAsset(update.latestRelease);
+      if (asset == null) throw StateError("Release ${update.version} has no APK");
+      await _deleteDownloadedUpdates(beforeDownload: true);
+      final temp = await FilesystemSvc.appTemp.create(recursive: true);
+      attempt = await temp.createTemp(_updateAttemptPrefix);
+      final path = join(attempt.path, "update.apk");
+      final partial = File("$path.part");
+      await _downloadUpdate(asset, partial, receiveTimeout);
+      final apk = await partial.rename(path);
+      await install(path);
+      // Start retention at handoff, even if the permission prompt kept the download waiting.
+      try {
+        await apk.setLastModified(DateTime.now());
+      } catch (e, s) {
+        Logger.warn("Failed to refresh the handed-off update timestamp", error: e, trace: s);
+      }
     } catch (e, s) {
       Logger.warn("Failed to download the app update", error: e, trace: s);
-      updateProgress.value = null;
+      if (attempt != null) await _deleteDownloadedUpdate(attempt);
       updateFailed.value = true;
+    } finally {
+      _androidUpdateInFlight = false;
+      updateProgress.value = null;
+    }
+  }
+
+  Future<void> _downloadUpdate(ReleaseAsset asset, File partial, Duration receiveTimeout) async {
+    final dio = Dio(BaseOptions(connectTimeout: const Duration(seconds: 15), receiveTimeout: receiveTimeout));
+    try {
+      final response = await dio.get<ResponseBody>(
+        asset.browserDownloadUrl!,
+        options: Options(
+          responseType: ResponseType.stream,
+          validateStatus: (status) => status == HttpStatus.ok,
+          receiveDataWhenStatusError: false,
+        ),
+      );
+      final body = response.data!;
+      final size = asset.size ?? 0;
+      final total = size > 0 ? size : body.contentLength;
+      final output = await partial.open(mode: FileMode.write);
+      int received = 0;
+      try {
+        // Dio bounds the wait for headers, but its body clock starts only at the first chunk.
+        // This timeout also covers headers followed by silence, without capping a steady transfer.
+        await for (final chunk in body.stream.timeout(receiveTimeout)) {
+          received += chunk.length;
+          if (size > 0 && received > size) throw StateError("Update download exceeds the release asset size");
+          await output.writeFrom(chunk);
+          if (total > 0) updateProgress.value = (received / total).clamp(0, 1).toDouble();
+        }
+      } finally {
+        await output.close();
+      }
+      if (received == 0 || (size > 0 && received != size)) {
+        throw StateError("Update download is empty or does not match the release asset size");
+      }
+    } finally {
+      dio.close(force: true);
     }
   }
 
   static const _updateApkPrefix = "BubbleBeam-update-";
+  static const _updateAttemptPrefix = "${_updateApkPrefix}attempt-";
+  // OpenFilex only launches the installer. Android may still need the APK after a resume
+  // check or process restart; leave completed downloads available for at least a day.
+  static const _updateApkRetention = Duration(days: 1);
+  bool _androidUpdateInFlight = false;
+  int _updateCleanupGeneration = 0;
 
-  /// The downloaded APK is only needed until it is installed, and it is about 150 MB.
-  Future<void> _deleteDownloadedUpdates() async {
+  @visibleForTesting
+  Future<void> cleanupDownloadedUpdates() => _deleteDownloadedUpdates();
+
+  /// Sweep abandoned partials and old APKs, but never let a scan outlive a newer attempt.
+  Future<void> _deleteDownloadedUpdates({bool beforeDownload = false}) async {
+    if (!beforeDownload && _androidUpdateInFlight) return;
+    final generation = _updateCleanupGeneration;
+    final cutoff = DateTime.now().subtract(_updateApkRetention);
     try {
-      final dir = Directory(FilesystemSvc.appTempPath);
+      final dir = FilesystemSvc.appTemp;
       if (!await dir.exists()) return;
-      await for (final file in dir.list()) {
-        if (file is File && basename(file.path).startsWith(_updateApkPrefix)) await file.delete();
+      await for (final entity in dir.list(followLinks: false)) {
+        if (generation != _updateCleanupGeneration) return;
+        final name = basename(entity.path);
+        final File apk;
+        if (entity is Directory && name.startsWith(_updateAttemptPrefix)) {
+          apk = File(join(entity.path, 'update.apk'));
+        } else if (entity is File && name.startsWith(_updateApkPrefix) && name.endsWith('.apk')) {
+          apk = entity;
+        } else {
+          continue;
+        }
+        if (await apk.exists() && !(await apk.lastModified()).isBefore(cutoff)) continue;
+        // The metadata lookup can suspend too. Already-issued deletes target only unique old paths.
+        if (generation != _updateCleanupGeneration) return;
+        await _deleteDownloadedUpdate(entity);
       }
+    } catch (e, s) {
+      Logger.warn("Failed to list downloaded updates", error: e, trace: s);
+    }
+  }
+
+  Future<void> _deleteDownloadedUpdate(FileSystemEntity entity) async {
+    try {
+      await entity.delete(recursive: entity is Directory);
     } catch (e, s) {
       Logger.warn("Failed to delete a downloaded update", error: e, trace: s);
     }

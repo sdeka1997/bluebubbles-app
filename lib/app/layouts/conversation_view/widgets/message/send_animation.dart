@@ -29,6 +29,12 @@ class _SendAnimationState extends CustomState<SendAnimation, SendData, Conversat
   Tween<double> tween = Tween<double>(begin: 1, end: 0);
   Control control = Control.stop;
 
+  late final ConversationViewController _sendController = controller;
+  late final Future<void> Function(SendData) _sendCallback = send;
+
+  bool get _ownsSendCallback =>
+      mounted && identical(controller, _sendController) && identical(_sendController.sendFunc, _sendCallback);
+
   // The padding applied to the ConversationTextField in its closed state
   // (bottom: 10 + top: 10) plus
   // the visual gap between the text field top edge and the bottom of the message list.
@@ -85,6 +91,7 @@ class _SendAnimationState extends CustomState<SendAnimation, SendData, Conversat
   // window: once the flight begins the target is a constant, so AnimatedPositioned
   // can never chase it regardless of what moves underneath.
   double? _frozenBottomOffset;
+  Object? _flight;
 
   // Total bottom offset for the AnimatedPositioned — how far above the bottom
   // of the Stack the animation bubble should land at the end of its travel.
@@ -103,7 +110,7 @@ class _SendAnimationState extends CustomState<SendAnimation, SendData, Conversat
   @override
   void initState() {
     super.initState();
-    controller.sendFunc = send;
+    _sendController.sendFunc = _sendCallback;
     // Capture the resting (empty, single-line) text field height from the
     // RenderBox after the first layout pass. Must be deferred because the widget hasn't been laid
     // out yet during initState.
@@ -133,15 +140,9 @@ class _SendAnimationState extends CustomState<SendAnimation, SendData, Conversat
           // call in handleNewMessage doesn't find a null currentState and no-op,
           // causing the sent message to never appear in the list.
           await Future.delayed(const Duration(milliseconds: 250));
-          if (!mounted) return;
-          await send(pendingData);
-
-          // Clear the text field and attachments now that the send has been queued,
-          // mirroring what ConversationTextField.sendMessage() does for normal sends.
-          controller.pickedAttachments.clear();
-          controller.textController.clear();
-          controller.subjectTextController.clear();
-          controller.replyToMessage = null;
+          // ChatCreator already captured and consumed this draft before navigating.
+          // The live composer may now contain a different draft.
+          await _sendCallback(pendingData);
         });
       });
     }
@@ -149,15 +150,20 @@ class _SendAnimationState extends CustomState<SendAnimation, SendData, Conversat
 
   @override
   void dispose() {
-    // The widget can be torn down mid-flight (user leaves the chat while the
-    // bubble is travelling), in which case onEnd never runs. Open the gate here
-    // so anything deferred behind this send still reaches the list.
-    controller.messageListGate.release();
+    if (identical(_sendController.sendFunc, _sendCallback)) {
+      _sendController.sendFunc = null;
+    }
+    // If this widget is torn down mid-flight, onEnd may never run. Release its
+    // hold without opening the gate for a successor's flight.
+    final flight = _flight;
+    if (flight != null) _sendController.messageListGate.release(flight);
     super.dispose();
   }
 
   Future<void> send(SendData data) async {
-    // do not add anything above this line, the attachments must be extracted first
+    if (!_ownsSendCallback) return;
+    // Keep using the original conversation if an already started send outlives the widget.
+    final controller = _sendController;
     final attachments = List<PlatformFile>.from(data.attachments);
     // text is mutable — reassigned during mention processing below
     String text = data.text;
@@ -178,8 +184,9 @@ class _SendAnimationState extends CustomState<SendAnimation, SendData, Conversat
     if (SettingsSvc.settings.scrollToBottomOnSend.value) {
       await controller.scrollToBottom();
     }
-    if (SettingsSvc.settings.sendSoundPath.value != null &&
-        !(isNullOrEmptyString(text) && isNullOrEmptyString(data.subject) && controller.pickedAttachments.isEmpty)) {
+    if (_ownsSendCallback &&
+        SettingsSvc.settings.sendSoundPath.value != null &&
+        !(isNullOrEmptyString(text) && isNullOrEmptyString(data.subject) && attachments.isEmpty)) {
       if (kIsDesktop) {
         Player player = Player();
         await player.setVolume(SettingsSvc.settings.soundVolume.value.toDouble());
@@ -306,7 +313,8 @@ class _SendAnimationState extends CustomState<SendAnimation, SendData, Conversat
       // The outgoing message this animation lands on is queued *after* the hold
       // but bypasses the gate in MessagesView.handleNewMessage, so the send is
       // never delayed by its own hold.
-      controller.messageListGate.hold();
+      final flight = _ownsSendCallback ? Object() : null;
+      if (flight != null) controller.messageListGate.hold(flight);
       OutgoingMsgHandler.queue(
         (_message.attributedBody.isNotEmpty)
             ? OutgoingMultipartMessage(
@@ -318,7 +326,9 @@ class _SendAnimationState extends CustomState<SendAnimation, SendData, Conversat
                 message: _message,
               ),
       );
+      if (flight == null) return;
       setState(() {
+        _flight = flight;
         // Freeze the landing target for the whole flight. Computed here rather
         // than in build() so it reflects the layout at the moment of the send —
         // notably after updateSmartReplyLayout() above has already zeroed the
@@ -332,7 +342,7 @@ class _SendAnimationState extends CustomState<SendAnimation, SendData, Conversat
         message = _message;
       });
     }
-    super.updateWidget(data);
+    if (_ownsSendCallback) super.updateWidget(data);
   }
 
   @override
@@ -344,18 +354,20 @@ class _SendAnimationState extends CustomState<SendAnimation, SendData, Conversat
     const curve = Curves.easeInOut;
     const buttonSize = 88;
     final messageBoxSize = NavigationSvc.width(context) - buttonSize;
+    final flight = _flight;
     return AnimatedPositioned(
       duration: Duration(milliseconds: message != null ? duration : 0),
       bottom: message != null ? _animationBottomOffset : 0,
       right: samsung ? -38 : -5.0,
       curve: curve,
       onEnd: () async {
-        if (message != null) {
+        if (flight != null && identical(_flight, flight)) {
           await Future.delayed(const Duration(milliseconds: 200));
           // If we were disposed during the delay, dispose() has already opened
-          // the gate — bail before touching state.
-          if (!mounted) return;
+          // its hold. A newer flight on this state also supersedes this callback.
+          if (!mounted || !identical(_flight, flight)) return;
           setState(() {
+            _flight = null;
             _frozenBottomOffset = null;
             tween = Tween<double>(begin: 1, end: 0);
             control = Control.stop;
@@ -363,7 +375,7 @@ class _SendAnimationState extends CustomState<SendAnimation, SendData, Conversat
           });
           // Released only once the animated bubble is gone, not when it lands,
           // so nothing shifts underneath it while it is still overlaid.
-          controller.messageListGate.release();
+          _sendController.messageListGate.release(flight);
         }
       },
       child: Visibility(

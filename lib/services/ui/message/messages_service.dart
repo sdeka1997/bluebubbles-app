@@ -1354,16 +1354,16 @@ class MessagesService extends GetxController {
 
     // --- Optional optimistic update (state may not exist) ---
     final preState = getMessageStateIfExists(messageGuid);
-    final partIdx = preState?.parts.indexWhere((p) => p.part == partIndex) ?? -1;
-    final String? originalText = partIdx >= 0 ? preState!.parts[partIdx].text : null;
-    final DateTime? originalDateEdited = preState?.dateEdited.value;
+    final optimisticPart = preState?.parts.firstWhereOrNull((p) => p.part == partIndex);
+    final originalText = optimisticPart?.text;
+    final originalRevision = preState?.message.dateEdited;
     if (preState != null) {
-      if (partIdx >= 0) {
-        preState.parts[partIdx].text = newText;
+      if (optimisticPart != null) {
+        // Preview the text only. A local clock value must not participate in
+        // reconciliation of authoritative edit revisions.
+        optimisticPart.text = newText;
         preState.parts.refresh();
       }
-
-      preState.updateDateEditedInternal(DateTime.now().toUtc());
 
       // Clear any stale edit error from a previous attempt.
       preState.updateErrorInternal(0);
@@ -1389,15 +1389,15 @@ class MessagesService extends GetxController {
     } catch (ex, stack) {
       Logger.error("Failed to edit message $messageGuid", error: ex, trace: stack, tag: "MessagesService");
 
-      // Re-fetch state — it may have been disposed while the request was in flight.
+      // Only roll back the preview this request still owns. A replacement
+      // state, newer revision, or changed part may have arrived in flight.
       final postState = getMessageStateIfExists(messageGuid);
-      if (postState != null) {
-        // Revert the optimistic text and dateEdited changes so the user sees the original content.
-        if (partIdx >= 0 && originalText != null) {
-          postState.parts[partIdx].text = originalText;
+      if (postState != null && identical(postState, preState) && postState.message.dateEdited == originalRevision) {
+        if (optimisticPart != null) {
+          if (!postState.parts.any((part) => identical(part, optimisticPart)) || optimisticPart.text != newText) return;
+          optimisticPart.text = originalText;
           postState.parts.refresh();
         }
-        postState.updateDateEditedInternal(originalDateEdited);
 
         // Derive a human-readable reason from the caught value.
         final String reason;

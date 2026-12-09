@@ -155,11 +155,11 @@ class _ConnectionIndicatorState extends State<ConnectionIndicator> {
   void _onSocketStateChanged(SocketState state) {
     if (!mounted) return;
     if (!SettingsSvc.settings.finishedSetup.value) return;
-    if (state == SocketState.reconnecting) {
+    if (state == SocketState.reconnecting || (state == SocketState.connecting && _hasHadConnectionFailure)) {
       _hasHadConnectionFailure = true;
       _hideTimer?.cancel();
       setState(() {
-        _displayState = SocketState.reconnecting;
+        _displayState = state;
         _isVisible = true;
       });
     } else if (state == SocketState.error) {
@@ -184,7 +184,7 @@ class _ConnectionIndicatorState extends State<ConnectionIndicator> {
         }
       });
     }
-    // connecting and disconnected: no indicator change
+    // An initial connection or a bare disconnect does not open the indicator.
   }
 
   @override

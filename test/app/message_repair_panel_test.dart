@@ -44,6 +44,51 @@ class _RecordingApi extends MessageApi {
 }
 
 void main() {
+  testWidgets('bulk review from the hub requires confirmation, then restores across chats', (tester) async {
+    GetIt.I.registerSingleton(SettingsService()..settings = (Settings()..skin.value = Skins.iOS));
+    final directory = Directory.systemTemp.createTempSync('repair-bulk-widget');
+    final db = Db.file(File('${directory.path}/live.sqlite'));
+    addTearDown(() async {
+      await db.close();
+      directory.deleteSync(recursive: true);
+      await GetIt.I.reset();
+    });
+    await tester.runAsync(() async {
+      await db.database.customStatement(
+        "INSERT INTO chats (id, guid, display_name) VALUES (10, 'first', 'First'), (20, 'second', 'Second')",
+      );
+      await db.database.customStatement("DELETE FROM storage_meta WHERE key = 'regroup_pending'");
+      await seedMessage(db, 1, {'apple_chat_guid': 'first', 'text': 'First message'});
+      await seedMessage(db, 2, {'apple_chat_guid': 'second', 'text': 'Second message'});
+      await seedMessage(db, 3, {'apple_chat_guid': 'unknown', 'text': 'Unmapped'});
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MessageRepairPanel(store: MessagingStore(db), backupDirectory: Directory('${directory.path}/backups')),
+      ),
+    );
+    await tester.tap(find.text('Scan this device'));
+    final action = find.text('Review across chats');
+    await pumpRecoveryUntil(tester, () => action.evaluate().isNotEmpty);
+    await tester.ensureVisible(action);
+    await tester.tap(action);
+    await tester.pump(const Duration(milliseconds: 400));
+    await pumpRecoveryUntil(tester, () => find.text('Second message').evaluate().isNotEmpty);
+    expect(find.text('Unmapped'), findsNothing);
+    await tester.tap(find.text('Select this page'));
+    await tester.pump();
+    await tester.tap(find.text('Restore selected'));
+    await tester.pumpAndSettle();
+    expect(find.text('Restore 2 selected messages?'), findsOneWidget);
+    final before = await tester.runAsync(() => db.select('SELECT chat_id FROM messages ORDER BY id'));
+    expect(before!.map((row) => row['chat_id']), [null, null, null]);
+    await tester.tap(find.text('Confirm restore'));
+    await pumpRecoveryUntil(tester, () => find.textContaining('Conversation history refreshed').evaluate().isNotEmpty);
+    final after = await tester.runAsync(() => db.select('SELECT chat_id FROM messages ORDER BY id'));
+    expect(after!.map((row) => row['chat_id']), [10, 20, null]);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('file-backed inventory finishes while the UI connection is occupied', (tester) async {
     GetIt.I.registerSingleton(SettingsService()..settings = (Settings()..skin.value = Skins.Material));
     final dir = Directory.systemTemp.createTempSync('repair-panel-reader');

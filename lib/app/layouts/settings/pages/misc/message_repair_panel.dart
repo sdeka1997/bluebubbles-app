@@ -89,15 +89,18 @@ class _MessageRepairPanelState extends State<MessageRepairPanel> {
     }
   }
 
-  void _review(RepairConversation conversation) {
-    Widget page(BuildContext _) => HistoryRecoveryReviewPage(
-      chatGuid: conversation.chatGuid,
-      db: _store.db,
-      backupDirectory: widget.backupDirectory,
-    );
-    Navigator.of(
+  Future<void> _review(RepairConversation? conversation) async {
+    Widget page(BuildContext _) => conversation == null
+        ? HistoryRecoveryReviewPage.bulk(db: _store.db, backupDirectory: widget.backupDirectory)
+        : HistoryRecoveryReviewPage(
+            chatGuid: conversation.chatGuid,
+            db: _store.db,
+            backupDirectory: widget.backupDirectory,
+          );
+    await Navigator.of(
       context,
     ).push(context.iOS ? CupertinoPageRoute<void>(builder: page) : MaterialPageRoute<void>(builder: page));
+    if (mounted) await _scan();
   }
 
   Future<void> _checkAll() async {
@@ -159,8 +162,9 @@ class _MessageRepairPanelState extends State<MessageRepairPanel> {
             if (history != null) ...[
               Text('Stuck on Sending', style: Theme.of(context).textTheme.titleLarge),
               Text(
-                '$_pending outgoing ${_pending == 1 ? 'message' : 'messages'} found at last scan. '
-                'Check all looks for newer send status on the server. It never resends messages.',
+                _pending == 0
+                    ? 'No stuck sends found.'
+                    : '$_pending outgoing ${_pending == 1 ? 'message' : 'messages'} to check.',
               ),
               if (_pending > 0)
                 Align(alignment: Alignment.centerLeft, child: _button('Check all', busy ? null : _checkAll)),
@@ -194,22 +198,37 @@ class _MessageRepairPanelState extends State<MessageRepairPanel> {
               ],
               const Divider(),
               Text('Missing history', style: Theme.of(context).textTheme.titleLarge),
-              const Text(
-                'Review each conversation and select only messages you want to restore. '
-                'Messages never downloaded to this device cannot be found by this scan.',
-              ),
-              Text(
-                '$_excluded excluded (deleted, not shown in history, or missing an ID). '
-                '$_unknownOrigin unlinked without a live, known origin; not offered for restore.',
-              ),
-              if (history.items.isEmpty) const Text('No possible restores on this page.'),
-              for (final conversation in history.items)
-                SettingsTile(
-                  title: conversation.label,
-                  subtitle: '${conversation.count} possible ${conversation.count == 1 ? 'restore' : 'restores'}',
-                  trailing: const NextButton(),
-                  onTap: busy ? null : () => _review(conversation),
+              if (history.items.isEmpty) const Text('No recoverable messages found.'),
+              if (history.items.isNotEmpty)
+                SettingsSection(
+                  backgroundColor: colors.surfaceContainer,
+                  children: [
+                    SettingsTile(
+                      title: 'Review across chats',
+                      subtitle: 'Select messages and restore them together',
+                      trailing: const NextButton(),
+                      onTap: busy ? null : () => _review(null),
+                    ),
+                    for (final conversation in history.items) ...[
+                      const SettingsDivider(),
+                      SettingsTile(
+                        title: conversation.label,
+                        subtitle: '${conversation.count} possible ${conversation.count == 1 ? 'restore' : 'restores'}',
+                        trailing: const NextButton(),
+                        onTap: busy ? null : () => _review(conversation),
+                      ),
+                    ],
+                  ],
                 ),
+              ExpansionTile(
+                title: const Text('About these results'),
+                children: [
+                  const ListTile(title: Text('Only messages already downloaded to this device can be found.')),
+                  if (_excluded > 0) ListTile(title: Text('$_excluded excluded from restoration.')),
+                  if (_unknownOrigin > 0)
+                    ListTile(title: Text('$_unknownOrigin cannot be matched to a live conversation.')),
+                ],
+              ),
               if (_pageStarts.length > 1 || history.nextAfterId != null)
                 Wrap(
                   children: [

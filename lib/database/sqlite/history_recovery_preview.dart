@@ -44,6 +44,47 @@ class HistoryRecoveryPreview {
       'AND EXISTS (SELECT 1 FROM chat_handles h WHERE h.chat_id = destination_id)) '
       'OR (coalesce(p.item_type, 0) = 3 AND coalesce(p.group_action_type, 0) = 3)';
 
+  // The same eligibility predicate feeds discovery, bulk review, and revalidation.
+  static const bulkCandidateWhere =
+      "p.chat_id IS NOT r.destination_id AND p.date_deleted_us IS NULL "
+      "AND p.guid IS NOT NULL AND p.guid != '' AND ($excludedFromRecoveryTimelineSql) IS NOT TRUE";
+  static const _bulkFrom =
+      'FROM routing r CROSS JOIN messages p INDEXED BY messages_apple_chat '
+      'JOIN chats c ON c.id = r.destination_id '
+      'WHERE p.apple_chat_guid = r.guid AND p.apple_chat_guid IS NOT NULL AND $bulkCandidateWhere';
+  static const _bulkColumns = 'p.id, p.guid, p.chat_id, p.apple_chat_guid, p.date_deleted_us, r.destination_id';
+
+  Future<HistoryRecoveryInventory> scanAll(DbReader r, {int afterId = 0}) async {
+    if (afterId < 0) throw ArgumentError('Invalid recovery page');
+    final total = (await r.select(
+      'WITH $liveRoutingSql SELECT count(*) AS n, count(p.chat_id) AS misfiled $_bulkFrom',
+    )).single;
+    final misfiled = total['misfiled'] as int;
+    final page = await r.select(
+      'WITH $liveRoutingSql SELECT $_bulkColumns, p.date_created_us, '
+      "substr(p.text, 1, $excerptLimit) AS text, "
+      "substr(coalesce(nullif(trim(c.display_name), ''), nullif(trim(c.latest_group_title), ''), "
+      "nullif(trim(c.chat_identifier), ''), c.guid), 1, 200) AS destination_label, "
+      "CASE WHEN p.chat_id IS NULL THEN 'ambiguousUnlinked' ELSE 'ambiguousMisfiled' END AS classification "
+      '$_bulkFrom AND p.id > ? ORDER BY p.id LIMIT ?',
+      [afterId, pageLimit + 1],
+    );
+    final rows = List<Map<String, Object?>>.unmodifiable(page.take(pageLimit).map(Map<String, Object?>.unmodifiable));
+    return HistoryRecoveryInventory(
+      rows,
+      0,
+      counts: {'ambiguousUnlinked': (total['n'] as int) - misfiled, 'ambiguousMisfiled': misfiled},
+      hasMore: page.length > pageLimit,
+      nextAfterId: rows.isEmpty ? null : rows.last['id'] as int,
+    );
+  }
+
+  Future<List<Map<String, Object?>>> selectedAcrossChats(DbReader r, List<int> ids) => r.select(
+    'WITH $liveRoutingSql SELECT $_bulkColumns $_bulkFrom '
+    'AND p.id IN (${List.filled(ids.length, '?').join(',')}) ORDER BY p.id',
+    ids,
+  );
+
   static const _destination =
       'CASE WHEN o.date_deleted_us IS NULL THEN '
       'coalesce((SELECT min(t.id) FROM chats t WHERE t.thread_key = o.thread_key '

@@ -95,9 +95,7 @@ class MessageRepairInventory {
         SELECT r.destination_id, count(*) AS n FROM routing r
         CROSS JOIN messages p INDEXED BY messages_apple_chat
         WHERE r.destination_id > ? AND p.apple_chat_guid = r.guid AND p.apple_chat_guid IS NOT NULL
-          AND p.chat_id IS NOT r.destination_id AND p.date_deleted_us IS NULL
-          AND p.guid IS NOT NULL AND p.guid != ''
-          AND (${HistoryRecoveryPreview.excludedFromRecoveryTimelineSql}) IS NOT TRUE
+          AND ${HistoryRecoveryPreview.bulkCandidateWhere}
         GROUP BY r.destination_id ORDER BY r.destination_id LIMIT ?
       )
       SELECT c.id, c.guid, g.n, substr(coalesce(nullif(trim(c.display_name), ''),

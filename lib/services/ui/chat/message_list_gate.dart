@@ -42,21 +42,21 @@ class MessageListGate {
   final Queue<GatedWork> _deferred = Queue<GatedWork>();
 
   Timer? _watchdog;
-  bool _held = false;
+  Object? _hold;
   bool _disposed = false;
 
   /// Whether work submitted right now would be deferred.
-  bool get isHeld => _held;
+  bool get isHeld => _hold != null;
 
   /// Number of units of work currently waiting for the gate to open.
   int get deferredCount => _deferred.length;
 
-  /// Closes the gate. Calling this while already held is a no-op beyond
-  /// restarting the watchdog — a second send extends the current hold rather
-  /// than nesting, and anything already queued stays queued.
-  void hold() {
+  /// Closes the gate for this flight's unique [token]. A second hold replaces
+  /// the token and restarts the watchdog rather than nesting. Deferred work
+  /// stays queued.
+  void hold(Object token) {
     if (_disposed) return;
-    _held = true;
+    _hold = token;
     _watchdog?.cancel();
     _watchdog = Timer(_maxHold, () {
       Logger.warn(
@@ -64,27 +64,27 @@ class MessageListGate {
         '${_deferred.length} deferred item(s)',
         tag: 'MessageListGate',
       );
-      release();
+      release(token);
     });
   }
 
   /// Runs [work] now if the gate is open, otherwise queues it until [release].
   void run(GatedWork work) {
-    if (_held && !_disposed) {
+    if (isHeld && !_disposed) {
       _deferred.add(work);
       return;
     }
     _invoke(work);
   }
 
-  /// Opens the gate and replays everything queued while it was held, in order.
-  void release() {
+  /// Opens the gate and replays deferred work in order if [token] still owns it.
+  void release(Object token) {
+    if (!identical(_hold, token)) return;
     _watchdog?.cancel();
     _watchdog = null;
-    if (!_held) return;
     // Open the gate before draining so that work which re-enters run() during
     // the drain executes inline instead of queueing behind the drain loop.
-    _held = false;
+    _hold = null;
     _drain();
   }
 
@@ -96,7 +96,7 @@ class MessageListGate {
     _disposed = true;
     _watchdog?.cancel();
     _watchdog = null;
-    _held = false;
+    _hold = null;
     _drain();
   }
 

@@ -24,8 +24,11 @@ class HistoryRecoveryPreviewEntry extends StatelessWidget {
   final Directory? backupDirectory;
   @override
   Widget build(BuildContext context) {
-    Widget page(BuildContext _) =>
-        HistoryRecoveryReviewPage(chatGuid: chatGuid, db: db ?? MessagingStore.current.db, backupDirectory: backupDirectory);
+    Widget page(BuildContext _) => HistoryRecoveryReviewPage(
+      chatGuid: chatGuid,
+      db: db ?? MessagingStore.current.db,
+      backupDirectory: backupDirectory,
+    );
     void open() => Navigator.of(
       context,
     ).push(context.iOS ? CupertinoPageRoute<void>(builder: page) : MaterialPageRoute<void>(builder: page));
@@ -49,7 +52,8 @@ class HistoryRecoveryPreviewEntry extends StatelessWidget {
 
 class HistoryRecoveryReviewPage extends StatefulWidget {
   const HistoryRecoveryReviewPage({super.key, required this.chatGuid, required this.db, this.backupDirectory});
-  final String chatGuid;
+  const HistoryRecoveryReviewPage.bulk({super.key, required this.db, this.backupDirectory}) : chatGuid = null;
+  final String? chatGuid;
   final Db db;
   final Directory? backupDirectory;
   @override
@@ -82,7 +86,8 @@ class _PreviewPageState extends State<HistoryRecoveryReviewPage> {
       ..clear()
       ..add(0);
     _plan = null;
-    final plan = await _restore.review(widget.chatGuid);
+    final chat = widget.chatGuid;
+    final plan = chat == null ? await _restore.reviewAll() : await _restore.review(chat);
     if (mounted && epoch == _reviewEpoch) _plan = plan;
     return plan.inventory;
   }
@@ -94,7 +99,7 @@ class _PreviewPageState extends State<HistoryRecoveryReviewPage> {
     setState(() => _busy = true);
     final title = Text('Restore ${ids.length} selected messages?');
     const content = Text(
-      'Confirm only if you recognize and want these messages back in this conversation. '
+      'Confirm only if you recognize and want these messages back. '
       'Nothing is resent and send status does not change. There is no automatic Undo.',
     );
     final accepted = context.iOS
@@ -205,7 +210,7 @@ class _PreviewPageState extends State<HistoryRecoveryReviewPage> {
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: BBAppBar(
-      titleText: 'Missing history preview',
+      titleText: widget.chatGuid == null ? 'Review across chats' : 'Missing history preview',
       backgroundColor: Theme.of(context).colorScheme.surface,
       leading: buildBackButton(context),
       actions: [
@@ -245,6 +250,24 @@ class _PreviewPageState extends State<HistoryRecoveryReviewPage> {
               ),
             ),
             Text('Selected for review: ${_selected.length}'),
+            if (widget.chatGuid == null && rows.isNotEmpty)
+              TextButton(
+                onPressed: _busy || _plan == null
+                    ? null
+                    : () => setState(() {
+                        final ids = rows.where(_candidate).map((row) => row['id'] as int).toSet();
+                        final combined = {..._selected, ...ids};
+                        if (_selected.containsAll(ids)) {
+                          _selected.removeAll(ids);
+                        } else if (combined.length <= HistoryRecoveryPreview.pageLimit) {
+                          _selected.addAll(ids);
+                        }
+                      }),
+                child: Text(
+                  _selected.containsAll(rows.map((row) => row['id'] as int)) ? 'Deselect page' : 'Select this page',
+                ),
+              ),
+            if (widget.chatGuid == null) const Text('Review the list first. Up to 100 messages per restore.'),
             if (snapshot.data!.hasMore || _pageStarts.length > 1)
               Row(
                 mainAxisAlignment: MainAxisAlignment.center,
@@ -294,14 +317,16 @@ class _PreviewPageState extends State<HistoryRecoveryReviewPage> {
                           style: TextStyle(color: colors.onSurface),
                         );
                         final date = row['date_created_us'] as int?;
-                        final detail = date == null
+                        final caption = [
+                          if (row['destination_label'] case final String label) label,
+                          if (date != null)
+                            MaterialLocalizations.of(
+                              context,
+                            ).formatMediumDate(DateTime.fromMicrosecondsSinceEpoch(date, isUtc: true).toLocal()),
+                        ];
+                        final detail = caption.isEmpty
                             ? null
-                            : Text(
-                                MaterialLocalizations.of(
-                                  context,
-                                ).formatMediumDate(DateTime.fromMicrosecondsSinceEpoch(date, isUtc: true).toLocal()),
-                                style: TextStyle(color: colors.onSurfaceVariant),
-                              );
+                            : Text(caption.join(' • '), style: TextStyle(color: colors.onSurfaceVariant));
                         final checked = _selected.contains(id);
                         final enabled =
                             !_busy &&

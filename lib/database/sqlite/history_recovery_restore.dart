@@ -26,7 +26,7 @@ class RecoveredAssociation {
 
 class RecoveryPlan {
   RecoveryPlan._(this.guid, this.inventory, this.stamp, this.schema);
-  final String guid;
+  final String? guid; // null denotes an explicitly reviewed multi-chat operation
   final HistoryRecoveryInventory inventory;
   final String stamp;
   final String schema;
@@ -41,19 +41,19 @@ class HistoryRecoveryRestore {
   static bool candidate(Map<String, Object?> r) =>
       r['classification'] == 'ambiguousUnlinked' || r['classification'] == 'ambiguousMisfiled';
 
-  Future<void> _stable(DbReader r) async {
+  static Future<void> _stable(DbReader r) async {
     if ((await r.select("SELECT 1 FROM storage_meta WHERE key = 'regroup_pending'")).isNotEmpty) {
       throw StateError('Conversation regroup pending. Wait, then review again. Nothing restored.');
     }
   }
 
-  Future<String> _stamp(DbReader r) async => jsonEncode(await r.select('SELECT * FROM history_recovery_clock'));
-  Future<String> _schema(DbReader r) async => jsonEncode([
+  static Future<String> _stamp(DbReader r) async => jsonEncode(await r.select('SELECT * FROM history_recovery_clock'));
+  static Future<String> _schema(DbReader r) async => jsonEncode([
     await r.select('PRAGMA user_version'),
     await r.select('SELECT type, name, sql FROM sqlite_master ORDER BY type, name'),
   ]);
 
-  Future<RecoveryPlan> review(String guid) async {
+  Future<void> _prepareReview() async {
     // Opt-in bookkeeping only. Never run on startup, and never flush a pending
     // regroup as an incidental effect of opening this page.
     await db.write((tx) async {
@@ -76,24 +76,48 @@ class HistoryRecoveryRestore {
       }
       await _stable(tx);
     });
+  }
+
+  Future<RecoveryPlan> review(String guid) async {
+    await _prepareReview();
     return db.snapshot((r) async {
       await _stable(r);
-      return RecoveryPlan._(guid, await HistoryRecoveryPreview(r).scan(guid, candidatesOnly: true), await _stamp(r), await _schema(r));
+      return RecoveryPlan._(
+        guid,
+        await HistoryRecoveryPreview(r).scan(guid, candidatesOnly: true),
+        await _stamp(r),
+        await _schema(r),
+      );
     });
+  }
+
+  Future<RecoveryPlan> reviewAll() async {
+    await _prepareReview();
+    return db.readOffIsolate((0, null, null), _readBulk);
+  }
+
+  static Future<RecoveryPlan> _readBulk(DbReader r, (int, String?, String?) args) async {
+    await _stable(r);
+    final stamp = await _stamp(r);
+    final schema = await _schema(r);
+    if (args.$2 != null && (stamp != args.$2 || schema != args.$3)) throw StateError('Review is stale');
+    return RecoveryPlan._(null, await HistoryRecoveryPreview(r).scanAll(r, afterId: args.$1), stamp, schema);
   }
 
   /// Another bounded page from the SAME immutable review generation. A live
   /// mutation invalidates it, never silently supplies fresh restore authority.
-  Future<RecoveryPlan> page(RecoveryPlan plan, int afterId) => db.snapshot((r) async {
-    await _stable(r);
-    if (await _stamp(r) != plan.stamp || await _schema(r) != plan.schema) throw StateError('Review is stale');
-    return RecoveryPlan._(
-      plan.guid,
-      await HistoryRecoveryPreview(r).scan(plan.guid, afterId: afterId, candidatesOnly: true),
-      plan.stamp,
-      plan.schema,
-    );
-  });
+  Future<RecoveryPlan> page(RecoveryPlan plan, int afterId) => plan.guid == null
+      ? db.readOffIsolate((afterId, plan.stamp, plan.schema), _readBulk)
+      : db.snapshot((r) async {
+          await _stable(r);
+          if (await _stamp(r) != plan.stamp || await _schema(r) != plan.schema) throw StateError('Review is stale');
+          return RecoveryPlan._(
+            plan.guid,
+            await HistoryRecoveryPreview(r).scan(plan.guid!, afterId: afterId, candidatesOnly: true),
+            plan.stamp,
+            plan.schema,
+          );
+        });
 
   // Compare in SQLite against the validated, read-only consistent backup.
   // Primary-key joins stream comparisons: no whole-message Dart maps/JSON or
@@ -227,8 +251,12 @@ class HistoryRecoveryRestore {
         if (await _stamp(tx) != plan.stamp || await _schema(tx) != plan.schema) {
           throw StateError('Review is stale. Review and select again.');
         }
-        final rows = await HistoryRecoveryPreview(tx).inventory(plan.guid, onlyIds: selected);
-        if (rows.length != selected.length || rows.any((r) => !candidate(r))) throw StateError('Invalid selection');
+        final preview = HistoryRecoveryPreview(tx);
+        final guid = plan.guid;
+        final rows = guid == null
+            ? await preview.selectedAcrossChats(tx, selected)
+            : (await preview.inventory(guid, onlyIds: selected)).where(candidate).toList();
+        if (rows.length != selected.length) throw StateError('Invalid selection');
         committed = CommittedHistoryRecovery(
           operation,
           rows.map(

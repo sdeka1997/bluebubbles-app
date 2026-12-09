@@ -114,12 +114,13 @@ void main() {
   test('teardown invalidates typing updates waiting behind send animation', () async {
     final changes = <bool>[];
     final watcher = ever(controller.showTypingIndicator, changes.add);
-    controller.messageListGate.hold();
+    final hold = Object();
+    controller.messageListGate.hold(hold);
     final start = event(true);
     store.pending[0].complete(chat);
     await start;
     SocketService().closeSocket();
-    controller.messageListGate.release();
+    controller.messageListGate.release(hold);
     watcher.dispose();
     expect(changes, isNot(contains(true)));
     expect(controller.showTypingIndicator.value, isFalse);
@@ -190,14 +191,15 @@ void main() {
   test('newer gated stop suppresses stale gated start without a flash', () async {
     final changes = <bool>[];
     final watcher = ever(controller.showTypingIndicator, changes.add);
-    controller.messageListGate.hold();
+    final hold = Object();
+    controller.messageListGate.hold(hold);
     final start = event(true);
     store.pending[0].complete(chat);
     await start;
     final stop = event(false);
     store.pending[1].complete(chat);
     await stop;
-    controller.messageListGate.release();
+    controller.messageListGate.release(hold);
     watcher.dispose();
     expect(changes, isNot(contains(true)));
     expect(controller.showTypingIndicator.value, isFalse);
