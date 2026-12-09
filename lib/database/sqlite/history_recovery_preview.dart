@@ -80,9 +80,12 @@ class HistoryRecoveryPreview {
     );
   }
 
-  Future<HistoryRecoveryInventory> scan(String guid, {int afterId = 0, int pageSize = pageLimit}) => db.snapshot((
-    r,
-  ) async {
+  Future<HistoryRecoveryInventory> scan(
+    String guid, {
+    int afterId = 0,
+    int pageSize = pageLimit,
+    bool candidatesOnly = false,
+  }) => db.snapshot((r) async {
     if (pageSize < 1 || pageSize > pageLimit || afterId < 0) throw ArgumentError('Invalid recovery page');
     final all = await _query(r, guid);
     final totals = await r.select(
@@ -90,8 +93,9 @@ class HistoryRecoveryPreview {
       all.$2,
     );
     final query = await _query(r, guid, afterId: afterId);
+    final filter = candidatesOnly ? "WHERE p.classification IN ('ambiguousUnlinked', 'ambiguousMisfiled')" : '';
     final page = await r.select(
-      '${query.$1} SELECT p.*, substr(m.text, 1, $excerptLimit) AS text FROM classified p JOIN messages m ON m.id = p.id ORDER BY p.id LIMIT ?',
+      '${query.$1} SELECT p.*, substr(m.text, 1, $excerptLimit) AS text FROM classified p JOIN messages m ON m.id = p.id $filter ORDER BY p.id LIMIT ?',
       [...query.$2, pageSize + 1],
     );
     final rows = page.take(pageSize).map((r) => Map<String, Object?>.unmodifiable(r)).toList();

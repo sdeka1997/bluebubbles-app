@@ -78,7 +78,7 @@ class HistoryRecoveryRestore {
     });
     return db.snapshot((r) async {
       await _stable(r);
-      return RecoveryPlan._(guid, await HistoryRecoveryPreview(r).scan(guid), await _stamp(r), await _schema(r));
+      return RecoveryPlan._(guid, await HistoryRecoveryPreview(r).scan(guid, candidatesOnly: true), await _stamp(r), await _schema(r));
     });
   }
 
@@ -89,7 +89,7 @@ class HistoryRecoveryRestore {
     if (await _stamp(r) != plan.stamp || await _schema(r) != plan.schema) throw StateError('Review is stale');
     return RecoveryPlan._(
       plan.guid,
-      await HistoryRecoveryPreview(r).scan(plan.guid, afterId: afterId),
+      await HistoryRecoveryPreview(r).scan(plan.guid, afterId: afterId, candidatesOnly: true),
       plan.stamp,
       plan.schema,
     );

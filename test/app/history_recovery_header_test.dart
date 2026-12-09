@@ -1,4 +1,5 @@
 import '../support/recovery_completion.dart';
+import 'package:bluebubbles/app/layouts/settings/widgets/layout/settings_section.dart';
 import 'package:bluebubbles/app/layouts/conversation_list/widgets/tile/cupertino_conversation_tile.dart';
 import 'package:bluebubbles/app/layouts/conversation_list/widgets/tile/conversation_tile.dart';
 import 'package:bluebubbles/app/layouts/conversation_list/pages/conversation_list.dart';
@@ -135,8 +136,8 @@ void main() {
           });
         }
       });
-      final chat = Chat(guid: 'shown', chatIdentifier: 'Fixture conversation')..id = 10;
-      final state = ChatState(Chat(guid: 'shown', chatIdentifier: 'Fixture conversation'));
+      final chat = Chat(guid: 'shown', chatIdentifier: 'Fixture conversation', style: 43)..id = 10;
+      final state = ChatState(Chat(guid: 'shown', chatIdentifier: 'Fixture conversation', style: 43));
       ChatsSvc.chatStates[chat.guid] = state;
       final controller = _Controller(chat);
       Get.put<ConversationViewController>(controller, tag: chat.guid);
@@ -176,7 +177,9 @@ void main() {
         final scrollOwner = controller.scrollController;
         final messageOwner = service.owner;
         await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
         expect(find.text('Details'), findsWidgets);
+        expect(find.text('0 OTHER MEMBERS'), findsOneWidget);
         await tester.scrollUntilVisible(
           find.text('Review missing history'),
           250,
@@ -185,12 +188,18 @@ void main() {
         await tester.pumpAndSettle();
         await tester.ensureVisible(find.text('Review missing history'));
         await tester.pumpAndSettle();
+        final section = find.ancestor(of: find.text('Review missing history'), matching: find.byType(SettingsSection));
+        expect(section, findsOneWidget);
+        expect(find.descendant(of: section, matching: find.text('Sync Messages')), findsOneWidget);
         await tester.tap(find.text('Review missing history'));
         await tester.pumpAndSettle();
         for (var i = 0; i < 10; i++) {
           await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
           await tester.pump();
         }
+        expect(find.text('existing 2'), findsNothing);
+        expect(find.text('Next page'), findsNothing);
+        expect(tester.widget<Text>(find.text('selected history')).maxLines, greaterThan(1));
         await tester.tap(find.text('selected history'));
         await tester.scrollUntilVisible(
           find.text('older recovered history'),

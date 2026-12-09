@@ -1,4 +1,11 @@
 import 'dart:io';
+import 'package:bluebubbles/app/components/m3e/m3e.dart';
+import 'package:bluebubbles/app/layouts/settings/widgets/content/settings_leading_icon.dart';
+import 'package:flutter/cupertino.dart';
+import 'package:bluebubbles/app/layouts/settings/widgets/content/settings_tile.dart';
+import 'package:bluebubbles/app/layouts/settings/widgets/content/next_button.dart';
+import 'package:bluebubbles/app/wrappers/bb_app_bar.dart';
+import 'package:bluebubbles/helpers/helpers.dart';
 import 'package:bluebubbles/services/ui/message/history_recovery_refresh.dart';
 import 'package:bluebubbles/database/sqlite/history_recovery_restore.dart';
 import 'package:bluebubbles/services/backend/filesystem/filesystem_service.dart';
@@ -15,17 +22,28 @@ class HistoryRecoveryPreviewEntry extends StatelessWidget {
   final Db? db;
   final Directory? backupDirectory;
   @override
-  Widget build(BuildContext context) => ListTile(
-    leading: const Icon(Icons.history),
-    title: const Text('Review missing history'),
-    subtitle: const Text('Review first • restore only with confirmation'),
-    onTap: () => Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) =>
-            _PreviewPage(chatGuid: chatGuid, db: db ?? MessagingStore.current.db, backupDirectory: backupDirectory),
-      ),
-    ),
-  );
+  Widget build(BuildContext context) {
+    Widget page(BuildContext _) =>
+        _PreviewPage(chatGuid: chatGuid, db: db ?? MessagingStore.current.db, backupDirectory: backupDirectory);
+    void open() => Navigator.of(
+      context,
+    ).push(context.iOS ? CupertinoPageRoute<void>(builder: page) : MaterialPageRoute<void>(builder: page));
+    const title = 'Review missing history';
+    const subtitle = 'Review messages that might be missing from this conversation';
+    return context.iOS
+        ? SettingsTile(
+            leading: const SettingsLeadingIcon(
+              iosIcon: CupertinoIcons.time,
+              materialIcon: Icons.history,
+              containerColor: Colors.indigo,
+            ),
+            title: title,
+            subtitle: subtitle,
+            trailing: const NextButton(),
+            onTap: open,
+          )
+        : M3EListTile(icon: Icons.history, title: title, supportingText: subtitle, onTap: open);
+  }
 }
 
 class _PreviewPage extends StatefulWidget {
@@ -73,22 +91,37 @@ class _PreviewPageState extends State<_PreviewPage> {
     final ids = Set<int>.of(_selected);
     if (plan == null || ids.isEmpty || _busy) return;
     setState(() => _busy = true);
-    final accepted = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text('Restore ${ids.length} selected messages?'),
-        content: Text(
-          'Destination: ${plan.guid}\n'
-          'These messages may have been intentionally deleted. Confirm only if you want this selected history returned. '
-          'Only local conversation associations change. No resend or send-status repair. '
-          'A private backup and journal are retained; automatic Undo is not available.',
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
-          TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('Confirm restore')),
-        ],
-      ),
+    final title = Text('Restore ${ids.length} selected messages?');
+    const content = Text(
+      'Confirm only if you recognize and want these messages back in this conversation. '
+      'Nothing is resent and send status does not change. There is no automatic Undo.',
     );
+    final accepted = context.iOS
+        ? await showCupertinoDialog<bool>(
+            context: context,
+            builder: (context) => CupertinoAlertDialog(
+              title: title,
+              content: content,
+              actions: [
+                CupertinoDialogAction(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+                CupertinoDialogAction(
+                  onPressed: () => Navigator.pop(context, true),
+                  child: const Text('Confirm restore'),
+                ),
+              ],
+            ),
+          )
+        : await showDialog<bool>(
+            context: context,
+            builder: (context) => AlertDialog(
+              title: title,
+              content: content,
+              actions: [
+                TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+                TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('Confirm restore')),
+              ],
+            ),
+          );
     if (!mounted) return;
     if (accepted != true) {
       setState(() => _busy = false);
@@ -142,21 +175,12 @@ class _PreviewPageState extends State<_PreviewPage> {
   static bool _candidate(Map<String, Object?> row) =>
       row['classification'] == 'ambiguousUnlinked' || row['classification'] == 'ambiguousMisfiled';
 
-  static const _labels = {
-    'ambiguousUnlinked': 'Unlinked • deletion intent unknown',
-    'ambiguousMisfiled': 'Different filing • deletion intent unknown',
-    'alreadyAssociated': 'Already associated • no repair proposed',
-    'deletedSkipped': 'Deleted • skipped',
-    'unknownOriginSkipped': 'No live exact origin • skipped',
-    'otherConversationSkipped': 'Exact origin maps elsewhere • skipped',
-    'missingIdentitySkipped': 'Missing message identity • skipped',
-    'timelineExcludedSkipped': 'Not a visible timeline row • skipped',
-  };
-
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(
-      title: const Text('Missing history preview'),
+    appBar: BBAppBar(
+      titleText: 'Missing history preview',
+      backgroundColor: Theme.of(context).colorScheme.surface,
+      leading: buildBackButton(context),
       actions: [
         IconButton(
           tooltip: 'Rescan (clears selection)',
@@ -189,79 +213,102 @@ class _PreviewPageState extends State<_PreviewPage> {
             Padding(
               padding: const EdgeInsets.all(16),
               child: Text(
-                '${snapshot.data!.totalCount} stored rows associated with or exactly mapped to this conversation; '
-                '$candidates ambiguous candidates.\n'
-                'These may have been intentionally deleted. Retained origin is not permission to restore. '
-                '${snapshot.data!.unassignedUnlinkedCount} unlinked rows across the whole database have no live exact origin; they cannot be assigned to this conversation. Absent rows are not inventoried. '
-                'Review does not restore history. Restore selected requires a separate confirmation; no messages are preselected.',
+                '${candidates == 1 ? '1 possible restore' : '$candidates possible restores'}.\n'
+                'These may have been intentionally deleted. Select only messages you want back.',
               ),
             ),
             Text('Selected for review: ${_selected.length}'),
-            Text('${rows.length} rows on this page • select at most ${HistoryRecoveryPreview.pageLimit}'),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                TextButton(
-                  onPressed: _busy || _plan == null || _pageStarts.length == 1
-                      ? null
-                      : () => setState(() {
-                          _pageStarts.removeLast();
-                          _scan = _page(_pageStarts.last)..ignore();
-                        }),
-                  child: const Text('Previous page'),
-                ),
-                TextButton(
-                  onPressed: _busy || _plan == null || !snapshot.data!.hasMore
-                      ? null
-                      : () => setState(() {
-                          final afterId = snapshot.data!.nextAfterId!;
-                          _pageStarts.add(afterId);
-                          // Attach an error listener immediately; FutureBuilder still receives
-                          // the same failed future and renders its error after the rebuild.
-                          _scan = _page(afterId)..ignore();
-                        }),
-                  child: const Text('Next page'),
-                ),
-              ],
-            ),
+            if (snapshot.data!.hasMore || _pageStarts.length > 1)
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  TextButton(
+                    onPressed: _busy || _plan == null || _pageStarts.length == 1
+                        ? null
+                        : () => setState(() {
+                            _pageStarts.removeLast();
+                            _scan = _page(_pageStarts.last)..ignore();
+                          }),
+                    child: const Text('Previous page'),
+                  ),
+                  TextButton(
+                    onPressed: _busy || _plan == null || !snapshot.data!.hasMore
+                        ? null
+                        : () => setState(() {
+                            final afterId = snapshot.data!.nextAfterId!;
+                            _pageStarts.add(afterId);
+                            // Attach an error listener immediately; FutureBuilder still receives
+                            // the same failed future and renders its error after the rebuild.
+                            _scan = _page(afterId)..ignore();
+                          }),
+                    child: const Text('Next page'),
+                  ),
+                ],
+              ),
             if (_result != null) Text(_result!),
             TextButton(
               onPressed: _busy || _selected.isEmpty || _plan == null ? null : _confirm,
               child: const Text('Restore selected'),
             ),
             Expanded(
-              child: ListView.builder(
-                itemCount: rows.length,
-                itemBuilder: (context, index) {
-                  final row = rows[index];
-                  final id = row['id'] as int;
-                  return CheckboxListTile(
-                    value: _selected.contains(id),
-                    onChanged:
-                        _busy ||
-                            !_candidate(row) ||
-                            (!_selected.contains(id) && _selected.length >= HistoryRecoveryPreview.pageLimit)
-                        ? null
-                        : (value) => setState(() {
-                            if (value == true) {
-                              _selected.add(id);
-                            } else {
-                              _selected.remove(id);
-                            }
-                          }),
-                    title: Text(
-                      (row['text'] as String?)?.isNotEmpty == true
-                          ? row['text'] as String
-                          : 'Stored message ${row['guid'] ?? id}',
+              child: rows.isEmpty
+                  ? const Center(child: Text('No messages available to restore.'))
+                  : ListView.builder(
+                      itemCount: rows.length,
+                      itemBuilder: (context, index) {
+                        final row = rows[index];
+                        final id = row['id'] as int;
+                        final label = Text(
+                          (row['text'] as String?)?.trim().isNotEmpty == true
+                              ? row['text'] as String
+                              : 'Message without text (local #$id)',
+                          maxLines: HistoryRecoveryPreview.excerptLimit,
+                        );
+                        final date = row['date_created_us'] as int?;
+                        final detail = date == null
+                            ? null
+                            : Text(
+                                MaterialLocalizations.of(
+                                  context,
+                                ).formatMediumDate(DateTime.fromMicrosecondsSinceEpoch(date, isUtc: true).toLocal()),
+                              );
+                        final checked = _selected.contains(id);
+                        final enabled =
+                            !_busy &&
+                            _candidate(row) &&
+                            (checked || _selected.length < HistoryRecoveryPreview.pageLimit);
+                        void select(bool? value) => setState(() {
+                          if (value == true) {
+                            _selected.add(id);
+                          } else {
+                            _selected.remove(id);
+                          }
+                        });
+                        if (context.iOS) {
+                          return Semantics(
+                            checked: checked,
+                            enabled: enabled,
+                            child: CupertinoListTile(
+                              title: label,
+                              subtitle: detail,
+                              trailing: Icon(
+                                checked ? CupertinoIcons.check_mark_circled_solid : CupertinoIcons.circle,
+                                color: checked
+                                    ? CupertinoTheme.of(context).primaryColor
+                                    : CupertinoColors.secondaryLabel.resolveFrom(context),
+                              ),
+                              onTap: enabled ? () => select(!checked) : null,
+                            ),
+                          );
+                        }
+                        return CheckboxListTile(
+                          value: checked,
+                          onChanged: enabled ? select : null,
+                          title: label,
+                          subtitle: detail,
+                        );
+                      },
                     ),
-                    subtitle: Text(
-                      '${_labels[row['classification']]}\n'
-                      'Origin: ${row['apple_chat_guid'] ?? 'unknown'} • local destination: ${row['destination_id'] ?? 'unknown'}\n'
-                      'Original ROWID: ${row['original_rowid'] ?? 'unknown'} • sent evidence: ${row['is_sent'] ?? 'unknown'}',
-                    ),
-                  );
-                },
-              ),
             ),
           ],
         );

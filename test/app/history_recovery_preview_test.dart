@@ -1,4 +1,8 @@
 import 'dart:async';
+import 'package:bluebubbles/database/models.dart';
+import 'package:bluebubbles/helpers/types/constants.dart';
+import 'package:bluebubbles/services/services.dart';
+import 'package:get_it/get_it.dart';
 import '../support/recovery_completion.dart';
 import 'dart:io';
 import 'package:bluebubbles/app/layouts/conversation_details/widgets/history_recovery_preview.dart';
@@ -29,6 +33,12 @@ class DelayedFirstSnapshot implements Db {
 }
 
 void main() {
+  setUp(
+    () => GetIt.I.registerSingleton<SettingsService>(
+      SettingsService()..settings = (Settings()..skin.value = Skins.Material),
+    ),
+  );
+  tearDown(() => GetIt.I.reset());
   testWidgets('late obsolete rescan cannot replace the displayed selection authority', (tester) async {
     final dir = Directory.systemTemp.createTempSync('restore-epoch');
     addTearDown(() => dir.deleteSync(recursive: true));
@@ -104,8 +114,7 @@ void main() {
     );
     await tester.tap(find.text('Review missing history'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('105 stored rows'), findsOneWidget);
-    expect(find.textContaining('105 ambiguous candidates'), findsOneWidget);
+    expect(find.textContaining('105 possible restores'), findsOneWidget);
     await tester.tap(find.text('page row 1'));
     await tester.pump();
     await tester.tap(find.text('Next page'));
@@ -203,12 +212,13 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 100));
     });
     await tester.pumpAndSettle();
-    expect(find.textContaining('2 stored rows'), findsOneWidget);
+    expect(find.textContaining('1 possible restore'), findsOneWidget);
     expect(find.textContaining('may have been intentionally deleted'), findsOneWidget);
     expect(find.text('Recognizable history'), findsOneWidget);
     expect(find.text('Selected for review: 0'), findsOneWidget);
     final checks = tester.widgetList<CheckboxListTile>(find.byType(CheckboxListTile)).toList();
-    expect(checks.where((c) => c.onChanged != null).length, 1);
+    expect(checks.length, 1);
+    expect(checks.single.onChanged, isNotNull);
     await tester.tap(find.text('Recognizable history'));
     await tester.pump();
     expect(find.text('Selected for review: 1'), findsOneWidget);

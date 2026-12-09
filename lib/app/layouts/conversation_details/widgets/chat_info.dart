@@ -47,33 +47,34 @@ class _ChatInfoState extends State<ChatInfo> with ThemeHelpers {
                   editable: !chat.isGroup,
                 ),
                 // A group's photo is changed on the iPhone or Mac.
-                Obx(() => !chat.isGroup && chat.customAvatarPath != null
-                    ? Positioned(
-                        right: -5,
-                        top: -5,
-                        child: DeferPointer(
-                          child: InkWell(
-                            onTap: () async {
-                              photo_actions.deletePhoto(context, chat);
-                            },
-                            child: Container(
-                              width: 30,
-                              height: 30,
-                              decoration: BoxDecoration(
-                                border: Border.all(color: context.theme.colorScheme.surface, width: 1),
-                                shape: BoxShape.circle,
-                                color: context.theme.colorScheme.tertiaryContainer,
-                              ),
-                              child: Icon(
-                                Icons.close,
-                                color: context.theme.colorScheme.onTertiaryContainer,
-                                size: 20,
+                if (!chat.isGroup)
+                  Obx(() => chat.customAvatarPath != null
+                      ? Positioned(
+                          right: -5,
+                          top: -5,
+                          child: DeferPointer(
+                            child: InkWell(
+                              onTap: () async {
+                                photo_actions.deletePhoto(context, chat);
+                              },
+                              child: Container(
+                                width: 30,
+                                height: 30,
+                                decoration: BoxDecoration(
+                                  border: Border.all(color: context.theme.colorScheme.surface, width: 1),
+                                  shape: BoxShape.circle,
+                                  color: context.theme.colorScheme.tertiaryContainer,
+                                ),
+                                child: Icon(
+                                  Icons.close,
+                                  color: context.theme.colorScheme.onTertiaryContainer,
+                                  size: 20,
+                                ),
                               ),
                             ),
                           ),
-                        ),
-                      )
-                    : const SizedBox.shrink()),
+                        )
+                      : const SizedBox.shrink()),
               ],
             ),
           ),

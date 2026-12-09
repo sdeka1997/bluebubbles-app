@@ -1,3 +1,4 @@
+import 'package:bluebubbles/app/layouts/conversation_details/widgets/history_recovery_preview.dart';
 import 'package:bluebubbles/app/components/m3e/m3e.dart';
 import 'package:bluebubbles/app/layouts/conversation_details/dialogs/chat_sync_dialog.dart';
 import 'package:bluebubbles/app/layouts/conversation_details/pages/chat_stats/chat_stats_page.dart';
@@ -444,6 +445,10 @@ class ExpressiveChatOptions extends StatelessWidget {
             );
           },
         ),
+      ),
+      _OptionRow(
+        enabled: !kIsWeb,
+        build: (context) => HistoryRecoveryPreviewEntry(chatGuid: chat.guid),
       ),
       _OptionRow(
         enabled: !kIsWeb,
