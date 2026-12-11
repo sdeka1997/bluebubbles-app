@@ -316,15 +316,33 @@ const reactionFlagRecompute = '$_flagReactions WHERE has_reactions IS NOT $_reac
 // chat's thread -- the lowest-id live chat sharing its thread_key -- else the
 // real chat itself. canonicalTwinFor (service_twin_helpers.dart) is the same
 // rule in Dart. No app code files a message under a thread.
-String _shownChat(String chat) =>
+String shownChatIdSql(String chat) =>
     'coalesce((SELECT min(t.id) FROM chats c JOIN chats t ON t.thread_key = c.thread_key '
     'AND t.date_deleted_us IS NULL WHERE c.id = $chat AND c.thread_key IS NOT NULL), $chat)';
 
-final _filedChat = _shownChat(
+final _filedChat = shownChatIdSql(
   'coalesce((SELECT id FROM chats WHERE guid = messages.apple_chat_guid), messages.chat_id)',
 );
 
 String _file(String where) => 'UPDATE messages SET chat_id = $_filedChat WHERE $where AND chat_id IS NOT $_filedChat';
+
+// Unread that only history, migration, or a separately authored state supplied
+// has no entry. This table is populated by the live message transaction only.
+const liveUnreadArrivalsTable = 'CREATE TABLE IF NOT EXISTS live_unread_arrivals ('
+    'chat_id INTEGER NOT NULL PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE, '
+    'message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE, '
+    'message_guid TEXT NOT NULL, '
+    'generation TEXT NOT NULL)';
+
+// The message-side cascade must not scan all conversations on ordinary deletes.
+const liveUnreadArrivalsMessageIndex =
+    'CREATE INDEX IF NOT EXISTS live_unread_arrivals_message ON live_unread_arrivals(message_id)';
+
+// Read timestamps must share the unread writer's commit, not a prefs snapshot
+// taken in a different engine or before the insertion acquires the lock.
+const appleReadCutoffsTable = 'CREATE TABLE IF NOT EXISTS apple_read_cutoffs ('
+    'chat_id INTEGER NOT NULL PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE, '
+    'read_at_us INTEGER NOT NULL)';
 
 /// v6 -> v7: builds before K15 moved a copy's messages into its thread
 /// without recording the Apple chat, and the v6 upgrade could only assume
@@ -568,7 +586,69 @@ class AppDatabase extends _$AppDatabase {
   AppDatabase.file(File file) : this(NativeDatabase.createInBackground(file));
 
   @override
-  int get schemaVersion => 9;
+  int get schemaVersion => 12;
+
+  // Deliberately no FK to messages: deleting a message must not erase the
+  // gesture's replay fence. Single-text-part slice; no multipart authority.
+  static const _notificationReplies = '''
+    CREATE TABLE IF NOT EXISTS notification_replies (
+      gesture_id TEXT PRIMARY KEY NOT NULL,
+      work_id TEXT UNIQUE NOT NULL,
+      envelope_hash TEXT NOT NULL,
+      config_hash TEXT NOT NULL,
+      part_hash TEXT NOT NULL,
+      temp_guid TEXT UNIQUE NOT NULL,
+      row_id INTEGER NOT NULL,
+      phase TEXT NOT NULL CHECK (phase IN ('prepared', 'dispatching', 'accepted', 'unconfirmed')),
+      owner_epoch TEXT,
+      accepted_guid TEXT,
+      claimed_origin_guid TEXT,
+      permanent_guid TEXT,
+      permanent_row_id INTEGER,
+      CHECK ((phase = 'prepared') = (owner_epoch IS NULL)),
+      CHECK ((phase = 'accepted') = (accepted_guid IS NOT NULL))
+    )
+  ''';
+
+  static const _notificationReplyOwner =
+      'CREATE UNIQUE INDEX IF NOT EXISTS notification_reply_permanent_owner ON notification_replies (permanent_guid)';
+
+  static const _unreadAuthoritySchema = [liveUnreadArrivalsTable, liveUnreadArrivalsMessageIndex, appleReadCutoffsTable];
+
+  Future<void> _upgradeNotificationSchema() async {
+    // Both parent branches used versions 10 and 11 for different layouts.
+    // Take the writer lock before inspecting the schema: another opener may
+    // have already read the same old version. Db.file sets busy_timeout first.
+    await customStatement('BEGIN IMMEDIATE');
+    try {
+      await customStatement(_notificationReplies);
+      // CREATE TABLE IF NOT EXISTS leaves older reply tables intact. Drift
+      // records user_version separately, so also accept completed DDL at an old version.
+      final columns = await customSelect('PRAGMA table_info(notification_replies)').get();
+      final names = columns.map((column) => column.read<String>('name')).toSet();
+      for (final (name, type) in [
+        ('claimed_origin_guid', 'TEXT'),
+        ('permanent_guid', 'TEXT'),
+        ('permanent_row_id', 'INTEGER'),
+      ]) {
+        if (!names.contains(name)) {
+          await customStatement('ALTER TABLE notification_replies ADD COLUMN $name $type');
+        }
+      }
+      for (final statement in _unreadAuthoritySchema) {
+        await customStatement(statement);
+      }
+      await customStatement(_notificationReplyOwner);
+      await customStatement('COMMIT');
+    } catch (_) {
+      try {
+        await customStatement('ROLLBACK');
+      } on SqliteException {
+        // Some SQLite errors already roll back the transaction.
+      }
+      rethrow;
+    }
+  }
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -578,6 +658,9 @@ class AppDatabase extends _$AppDatabase {
         ...schemaIndexes,
         ftsTable,
         themesTable,
+        _notificationReplies,
+        _notificationReplyOwner,
+        ..._unreadAuthoritySchema,
         ...latestPointerTriggers,
         ...attachmentFlagTriggers,
         ...reactionFlagTriggers,
@@ -623,6 +706,7 @@ class AppDatabase extends _$AppDatabase {
       if (from < 6) await _fileInThreads();
       if (from < 7) await customStatement(originRepairPending);
       if (from < 8) await _flagAttachmentsInDatabase();
+      if (from < 12) await _upgradeNotificationSchema();
     },
     beforeOpen: (_) async {
       await customStatement('PRAGMA foreign_keys = ON');

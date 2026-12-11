@@ -4,6 +4,7 @@ import 'package:bluebubbles/utils/logger/logger.dart';
 import 'package:bluebubbles/helpers/helpers.dart';
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/services/services.dart';
+import 'package:bluebubbles/services/network/api/fcm_api.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -21,64 +22,55 @@ CloudMessagingService get FirebaseSvc => GetIt.I<CloudMessagingService>();
 class CloudMessagingService {
   String? token;
 
-  /// So we can track the progress of the device registration process
-  Completer<void>? completer;
+  Future<void>? _registration;
 
-  /// Register this device with FCM
+  bool get _registrationEnabled {
+    final settings = SettingsSvc.settings;
+    return settings.finishedSetup.value &&
+        !settings.keepAppAlive.value &&
+        (kIsDesktop || kIsWeb || settings.enableFcm.value);
+  }
+
+  /// Register this device with FCM, sharing the same result with concurrent callers.
   Future<void> registerDevice() async {
-    // On mobile the user can disable FCM (e.g. they rely on UnifiedPush or the background service).
-    // Skip registration entirely in that case: nothing is attempted, so a transient Firebase failure
-    // can't surface the "Failed to register FCM device!" banner for a transport they aren't using.
-    // The server drops the device via its inactivity purge, so FCM stops being a delivery route.
-    if (!kIsDesktop && !kIsWeb && !SettingsSvc.settings.enableFcm.value) {
-      Logger.debug("FCM is disabled in settings, skipping registration", tag: 'FCM-Auth');
-      return;
-    }
-
-    // Make sure setup is complete, and that we aren't currently registering with FCM
-    // Users can also choose to disable FCM in settings
-    if (!SettingsSvc.settings.finishedSetup.value || SettingsSvc.settings.keepAppAlive.value) return;
-
-    if (completer != null && !completer!.isCompleted) {
-      return completer!.future;
-    } else {
-      completer = Completer<void>();
-    }
-
-    // The completer must always resolve here, no matter which path _registerDevice()
-    // takes (return, throw, or an exception type neither of its catch clauses expects).
-    // Leaving it pending would hang every future caller of registerDevice() forever,
-    // since they all await this same completer while one is in-flight (see above).
-    try {
-      await _registerDevice();
-      if (!completer!.isCompleted) completer!.complete();
-    } catch (e, s) {
-      if (!completer!.isCompleted) completer!.completeError(e, s);
-      rethrow;
-    }
+    if (!_registrationEnabled) return;
+    await (_registration ??= _registerDevice().whenComplete(() => _registration = null));
   }
 
   Future<void> _registerDevice() async {
-    // Get a unique name for this device
-    bool closeCompleter = false;
+    final http = HttpSvc;
+    final settings = SettingsSvc.settings;
+    final address = settings.serverAddress.value;
+    final authKey = settings.guidAuthKey.value;
+    final apiRoot = http.apiRoot;
+    final startingToken = token;
+
+    bool isCurrent(String? expectedToken) =>
+        _registrationEnabled &&
+        identical(HttpSvc, http) &&
+        settings.serverAddress.value == address &&
+        settings.guidAuthKey.value == authKey &&
+        http.apiRoot == apiRoot &&
+        token == expectedToken;
+
+    Future<void> postToken(String registrationToken) async {
+      final name = (await getDeviceName()).trim();
+      await http.fcm.addDevice(name, registrationToken.trim(), isCurrent: () => isCurrent(registrationToken));
+      Logger.info('Device registration successful!', tag: 'FCM-Auth');
+    }
+
+    bool skipAuth = false;
 
     // Make sure FCM data is available
     if (SettingsSvc.fcmData.isNull) {
       Logger.warn("No FCM Auth data found. Skipping FCM authentication", tag: 'FCM-Auth');
-      closeCompleter = true;
+      skipAuth = true;
     }
 
-    // If we've already got a token, re-register with this token
-    if (!isNullOrEmpty(token)) {
-      Logger.debug("Already authorized FCM device! Token: $token", tag: 'FCM-Auth');
-      Logger.info('Registering device with server...', tag: 'FCM-Auth');
-      String deviceName = await getDeviceName();
-      await HttpSvc.fcm.addDevice(deviceName.trim(), token!.trim()).then((_) {
-        Logger.info('Device registration successful!', tag: 'FCM-Auth');
-      }).catchError((ex) {
-        throw Exception("Failed to add FCM device to the server! Token: $token, ${ex.toString()}");
-      });
-      closeCompleter = true;
+    // A cached native token avoids reauth, not the server's inactivity refresh.
+    if (!isNullOrEmpty(startingToken)) {
+      await postToken(startingToken!);
+      skipAuth = true;
     }
 
     // Don't do anything if on web or desktop
@@ -86,11 +78,11 @@ class CloudMessagingService {
       await getOrCreateUniqueId();
       Logger.debug("Platform ${kIsWeb ? "web" : Platform.operatingSystem} detected, not authing with FCM!",
           tag: 'FCM-Auth');
-      closeCompleter = true;
+      skipAuth = true;
     }
 
-    // Close out of the registration process when requested
-    if (closeCompleter) {
+    // Do not request a new token when the cached/platform path handled registration.
+    if (skipAuth) {
       return;
     }
 
@@ -100,20 +92,24 @@ class CloudMessagingService {
       // First, try to auth with FCM with the current data
       Logger.info('Authenticating with FCM', tag: 'FCM-Auth');
       result = await MethodChannelSvc.actions.firebaseAuth(fcmData: SettingsSvc.fcmData.toMap());
-    } on PlatformException catch (ex, stack) {
+    } on PlatformException catch (ex) {
+      if (!isCurrent(startingToken)) throw const FcmRegistrationSuperseded();
       // Don't try to re-auth if device is de-Googled
       if (ex.toString().contains("Google Play Services is not available")) return;
-      Logger.error('Failed to perform initial FCM authentication!', error: ex, trace: stack, tag: 'FCM-Auth');
+      Logger.error('Failed to perform initial FCM authentication!', tag: 'FCM-Auth');
 
       // If the first try fails, let's try again with new FCM data from the server
       Logger.info('Fetching FCM data from the server...', tag: 'FCM-Auth');
-      final response = await HttpSvc.fcm.getServiceAccount().catchError((err) {
+      if (!isCurrent(startingToken)) throw const FcmRegistrationSuperseded();
+      final response = await http.fcm.getServiceAccount().catchError((err) {
         if (err is Response) {
           return err;
         } else {
           return Response(requestOptions: RequestOptions(), statusCode: 500);
         }
       });
+
+      if (!isCurrent(startingToken)) throw const FcmRegistrationSuperseded();
 
       // If we get valid FCM data, redo the FCM auth, otherwise error out
       if (response.statusCode == 200 && response.data['data'] is Map<String, dynamic>) {
@@ -124,18 +120,20 @@ class CloudMessagingService {
           // Parse and save new FCM data, then retry auth with FCM
           FCMData fcmData = FCMData.fromMap(fcmMeta);
           await SettingsSvc.saveFCMData(fcmData);
+          if (!isCurrent(startingToken)) throw const FcmRegistrationSuperseded();
           result = await MethodChannelSvc.actions.firebaseAuth(fcmData: fcmData.toMap());
-        } on PlatformException catch (e, stack) {
-          // If we fail a second time, error out
-          Logger.error("Failed to register with FCM", error: e, trace: stack, tag: 'FCM-Auth');
-          rethrow;
+        } on PlatformException {
+          // A fallback can reject after a reconnect supersedes its settings.
+          if (!isCurrent(startingToken)) throw const FcmRegistrationSuperseded();
+          throw const FcmRegistrationFailure('Firebase authentication failed');
         }
       } else {
-        Logger.error('Failed to register with FCM - API error ${response.statusCode}: ${response.data}',
-            tag: 'FCM-Auth');
+        Logger.error('Failed to register with FCM - API error ${response.statusCode}', tag: 'FCM-Auth');
         throw Exception("API Error ${response.statusCode}");
       }
     }
+
+    if (!isCurrent(startingToken)) throw const FcmRegistrationSuperseded();
 
     // Make sure we got a valid response back from the FCM auth
     if (isNullOrEmpty(result)) {
@@ -146,14 +144,7 @@ class CloudMessagingService {
           "reopening the app.");
     }
 
-    // Register the FCM device to the server
     token = result;
-    Logger.info('Registering device with server...', tag: 'FCM-Auth');
-    String deviceName = await getDeviceName();
-    await HttpSvc.fcm.addDevice(deviceName.trim(), token!.trim()).then((_) {
-      Logger.info('Device registration successful!', tag: 'FCM-Auth');
-    }).catchError((ex) {
-      throw Exception("Failed to add FCM device to the server! Token: $token, ${ex.toString()}");
-    });
+    await postToken(result!);
   }
 }

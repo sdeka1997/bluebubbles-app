@@ -4,6 +4,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.core.app.NotificationCompat
@@ -15,11 +16,13 @@ import com.bluebubbles.messaging.Constants
 import com.bluebubbles.messaging.MainActivity
 import com.bluebubbles.messaging.R
 import com.bluebubbles.messaging.models.MethodCallHandlerImpl
+import com.bluebubbles.messaging.services.backend_ui_interop.ReplyHandoff
 import com.bluebubbles.messaging.services.intents.InternalIntentReceiver
 import com.bluebubbles.messaging.services.system.PushShareTargetsHandler
 import com.bluebubbles.messaging.utils.Utils
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.util.UUID
 
 class CreateIncomingMessageNotification: MethodCallHandlerImpl() {
     companion object {
@@ -125,15 +128,20 @@ class CreateIncomingMessageNotification: MethodCallHandlerImpl() {
             PendingIntent.FLAG_IMMUTABLE
         )
 
-        // intent and action for 'mark as read'
+        // Bind the committed unread generation to this presentation, never to the
+        // replaceable notification slot. Extras alone don't identify a PendingIntent.
+        val unreadGeneration = call.argument<String>("unread_generation")?.takeIf { it.isNotBlank() }
+        val readPresentation = UUID.randomUUID().toString()
+        extras.putString("unreadGeneration", unreadGeneration)
+        extras.putString("readPresentation", readPresentation)
         val markAsReadIntent = PendingIntent.getBroadcast(
             context,
             notificationId + Constants.pendingIntentMarkReadOffset,
             Intent(context, InternalIntentReceiver::class.java)
                 .putExtras(extras)
                 .putExtra("notificationId", notificationId)
-                .setType("MarkChatRead"),
-            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                .setDataAndType(Uri.parse("bubblebeam-mark-read:$readPresentation"), "MarkChatRead"),
+            PendingIntent.FLAG_IMMUTABLE
         )
         val markAsReadAction = NotificationCompat.Action.Builder(0, "Mark read", markAsReadIntent)
             .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_MARK_AS_READ)
@@ -141,15 +149,7 @@ class CreateIncomingMessageNotification: MethodCallHandlerImpl() {
             .build()
 
         // intent and action for quick reply
-        val replyIntent = PendingIntent.getBroadcast(
-            context,
-            notificationId,
-            Intent(context, InternalIntentReceiver::class.java)
-                .putExtras(extras)
-                .putExtra("notificationId", notificationId)
-                .setType("ReplyChat"),
-            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
+        val replyIntent = ReplyHandoff.action(context, notificationId, extras)
         val replyAction = NotificationCompat.Action.Builder(0, "Reply", replyIntent)
             .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_REPLY)
             .setShowsUserInterface(false)

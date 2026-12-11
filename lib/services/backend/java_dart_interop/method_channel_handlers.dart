@@ -7,6 +7,7 @@ import 'package:bluebubbles/database/store/messaging_store.dart';
 import 'package:bluebubbles/helpers/backend/settings_helpers.dart';
 import 'package:bluebubbles/helpers/helpers.dart';
 import 'package:bluebubbles/services/services.dart';
+import '../notification_reply.dart';
 import 'package:bluebubbles/utils/logger/logger.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -38,7 +39,7 @@ abstract class MethodChannelServiceDelegate {
 }
 
 class MethodChannelHandlers {
-  MethodChannelHandlers(this.service) {
+  MethodChannelHandlers(this.service, {this.replyProcessEpoch, this.loadReplyProcessEpoch, this.beforeReplyDispatch}) {
     _handlers = {
       MethodChannelInboundMethods.newServerUrl: _handleNewServerUrl,
       MethodChannelInboundMethods.newMessage: _handleNewMessage,
@@ -68,6 +69,12 @@ class MethodChannelHandlers {
   }
 
   final MethodChannelServiceDelegate service;
+
+  @visibleForTesting
+  final String? replyProcessEpoch;
+  final Future<String?> Function()? loadReplyProcessEpoch;
+  @visibleForTesting
+  final Future<void> Function(Message)? beforeReplyDispatch;
   late final Map<String, Future<bool> Function(MethodCall, Map<String, dynamic>?)> _handlers;
 
   Future<bool> handle(MethodCall call, Map<String, dynamic>? arguments) async {
@@ -279,70 +286,27 @@ class MethodChannelHandlers {
   }
 
   Future<bool> _handleReplyChat(MethodCall _, Map<String, dynamic>? arguments) async {
+    final notConfirmed = PlatformException(code: 'reply-not-confirmed');
+    if (arguments?['protocolVersion'] != 1) throw notConfirmed;
+    final epoch = replyProcessEpoch ?? await loadReplyProcessEpoch?.call();
+    if (epoch == null || epoch.isEmpty) return _retry();
+    if (!GetIt.I.isRegistered<OutgoingMessageHandler>() || !GetIt.I.isRegistered<HttpService>()) return _retry();
+    final reply = NotificationReply.fromEnvelope(arguments, epoch);
+    if (reply == null) throw notConfirmed;
     await Database.waitForInit();
-    Logger.info('Received reply to message from Kotlin');
-    final Map<String, dynamic>? data = arguments;
-    if (data == null) return _ok();
-
-    // Guards against the same reply being delivered twice (e.g. WorkManager
-    // redelivering the event). This is a duplicate, not a failure — return _ok() so
-    // the worker stops, rather than _retry() which would burn the retry budget
-    // re-discovering the same duplicate.
-    final recentReply = PrefsSvc.messaging.getRecentReply();
-    final recentReplyGuid = recentReply?.messageGuid;
-    final recentReplyText = recentReply?.text;
-    if (recentReplyGuid == data['messageGuid'] && recentReplyText == data['text']) {
-      Logger.info('Ignoring duplicate reply for message ${data['messageGuid']}');
-      return _ok();
+    final prepared = await OutgoingMsgHandler.prepareDurableReply(reply, arguments!['text'] as String);
+    switch (prepared.phase) {
+      case 'accepted':
+        return true;
+      case 'dispatching':
+        return false;
+      case 'prepared':
+        await beforeReplyDispatch?.call(prepared.message!);
+        final outcome = await OutgoingMsgHandler.queueDurableReply(reply, prepared.chat!, prepared.message!);
+        if (outcome == ReplySendOutcome.confirmed) return true;
+        if (outcome == ReplySendOutcome.inProgress || outcome == ReplySendOutcome.retryable) return _retry();
     }
-
-    final Chat? chat = await MessagingStore.current.chatByGuid(data['chatGuid']);
-    if (chat == null) return _retry();
-
-    // Held so the temp GUID assigned during queueing can be used to check the
-    // send outcome below.
-    final replyMessage = Message(
-      text: data['text'],
-      dateCreated: DateTime.now(),
-      hasAttachments: false,
-      isFromMe: true,
-      handleId: 0,
-    );
-
-    final Completer<void> completer = Completer();
-    OutgoingMsgHandler.queue(
-      OutgoingMessage(
-        completer: completer,
-        chat: chat,
-        message: replyMessage,
-        clearNotificationsIfFromMe: false,
-      ),
-    );
-
-    await completer.future;
-
-    // A failed send is finalized inside the handler — the message is persisted with
-    // an error code — and the completer still completes *normally*, so waiting on it
-    // says nothing about success. Re-read the queued message to find out. On success
-    // the temp GUID is swapped for the real one and this lookup finds nothing.
-    final tempGuid = replyMessage.guid;
-    final sent = tempGuid == null ? null : await MessagingStore.current.messageByGuid(tempGuid);
-    if (sent != null && sent.error != 0) {
-      Logger.error('Reply failed to send (error ${sent.error}); requesting retry');
-      return _retry();
-    }
-
-    // Only now that the send has actually resolved is it safe to record this reply
-    // as "recent". Writing it earlier meant a failed send poisoned its own retry:
-    // the retry saw the cache entry, treated itself as a duplicate, and dropped the
-    // message while reporting success.
-    await PrefsSvc.messaging.setRecentReply(
-      messageGuid: data['messageGuid'],
-      text: data['text'],
-    );
-    Logger.info('Updated recent reply cache to ${PrefsSvc.messaging.getRecentReplyRaw()}');
-
-    return _ok();
+    throw notConfirmed;
   }
 
   Future<bool> _handleArchiveChat(MethodCall _, Map<String, dynamic>? arguments) async {
@@ -362,24 +326,28 @@ class MethodChannelHandlers {
   }
 
   Future<bool> _handleMarkChatRead(MethodCall _, Map<String, dynamic>? arguments) async {
-    if (!service.headless && LifecycleSvc.isAlive) return _ok();
-    await Database.waitForInit();
-    Logger.info('Received markAsRead from Kotlin');
-
-    try {
-      if (arguments != null) {
-        final Chat? chat = await MessagingStore.current.chatByGuid(arguments['chatGuid']);
-        if (chat != null) {
-          await chat.toggleHasUnreadAsync(false, clearLocalNotifications: false);
-          ChatsSvc.getChatState(chat.guid)?.updateHasUnreadInternal(false);
-          return await _ok();
-        }
-      }
-    } catch (e, s) {
-      return Future.error(e, s);
+    final chatGuid = arguments?['chatGuid'];
+    final messageGuid = arguments?['messageGuid'];
+    final generation = arguments?['unreadGeneration'];
+    // Legacy or invalid work cannot infer authority. Acknowledge it as a
+    // terminal no-op, not as evidence that any chat was marked read.
+    if (chatGuid is! String ||
+        chatGuid.isEmpty ||
+        messageGuid is! String ||
+        messageGuid.isEmpty ||
+        generation is! String ||
+        generation.isEmpty) {
+      return _ok();
     }
 
-    return _retry();
+    await Database.waitForInit();
+    final changedGuid = await MessagingStore.current.consumeLiveUnreadArrival(chatGuid, messageGuid, generation);
+    // Notify the mounted projection, not with the old transaction's value.
+    // Do not send a chat-wide Apple receipt for this conditional local action.
+    if (changedGuid != null && GetIt.I.isRegistered<ChatsService>()) {
+      await ChatsSvc.refreshMountedUnread(changedGuid);
+    }
+    return _ok();
   }
 
   Future<bool> _handleChatReadStatusChanged(MethodCall _, Map<String, dynamic>? arguments) async {

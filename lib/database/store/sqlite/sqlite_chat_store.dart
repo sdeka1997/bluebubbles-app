@@ -23,6 +23,53 @@ import 'package:collection/collection.dart';
 /// [Db.write]; address formatting and contact lookup stay in ChatActions.
 mixin SqliteChatStore implements ChatStore, MessageStore, SqliteStorePart {
   @override
+  Future<String?> consumeLiveUnreadArrival(String chatGuid, String messageGuid, String generation) =>
+      db.write((tx) => ChatRepo(tx).consumeLiveUnreadArrival(tx, chatGuid, messageGuid, generation));
+
+  @override
+  Future<bool?> chatUnread(int id, String guid) async {
+    final rows = await db.select(
+      'SELECT has_unread_message FROM chats WHERE id = ? AND guid = ? AND date_deleted_us IS NULL',
+      [id, guid],
+    );
+    return rows.isEmpty ? null : rows.single['has_unread_message'] == 1;
+  }
+
+  @override
+  Future<Chat?> applyTimestampedAppleRead(String originGuid, DateTime readAt) => db.write((tx) async {
+    final repo = ChatRepo(tx);
+    await repo.regroupIfPending(tx);
+    final filing = await repo.liveArrivalFiling(originGuid);
+    if (filing == null || !filing.originIsLive) return null;
+    final owner = await repo.byId(filing.ownerId);
+    if (owner == null || owner.dateDeleted != null) return null;
+    if (!await repo.recordAppleRead(tx, owner.id!, readAt)) return null;
+    return owner..hasUnreadMessage = false;
+  });
+
+  @override
+  Future<DateTime?> appleReadCutoffForGuid(String guid) => db.snapshot((reader) async {
+    final repo = ChatRepo(reader);
+    final filing = await repo.liveArrivalFiling(guid);
+    return filing == null ? null : repo.appleReadCutoff(filing.ownerId);
+  });
+
+  @override
+  Future<bool> unarchiveAfterLiveArrival(int ownerId, String ownerGuid, String originGuid) => db.write((tx) async {
+    final repo = ChatRepo(tx);
+    await repo.regroupIfPending(tx);
+    final filing = await repo.liveArrivalFiling(originGuid);
+    if (filing == null || !filing.originIsLive || filing.ownerId != ownerId) return false;
+    final rows = await tx.select(
+      'SELECT 1 FROM chats WHERE id = ? AND guid = ? AND is_archived = 1 AND date_deleted_us IS NULL',
+      [ownerId, ownerGuid],
+    );
+    if (rows.isEmpty) return false;
+    await tx.execute('UPDATE chats SET is_archived = 0, is_pinned = 0 WHERE id = ?', [ownerId]);
+    return true;
+  });
+
+  @override
   Future<List<Chat>> markChatsRead(List<int> chatIds) {
     return db.write((tx) async {
       final chats = await ChatRepo(tx).byIds(chatIds);
@@ -42,6 +89,9 @@ mixin SqliteChatStore implements ChatStore, MessageStore, SqliteStorePart {
       final chat = existing ?? inputChat;
       _applyChatUpdates(chat, inputChat, updateFlags);
       await repo.upsert(tx, [chat]);
+      if (updateFlags['updateHasUnreadMessage'] == true) {
+        await repo.retireUnreadAuthority(tx, [chat.id!]);
+      }
       return chat.id;
     });
   }
@@ -66,7 +116,9 @@ mixin SqliteChatStore implements ChatStore, MessageStore, SqliteStorePart {
       if (chat == null) return;
       chat.dateDeleted = DateTime.now().toUtc();
       chat.hasUnreadMessage = false;
-      await ChatRepo(tx).upsert(tx, [chat]);
+      final repo = ChatRepo(tx);
+      await repo.upsert(tx, [chat]);
+      await repo.retireUnreadAuthority(tx, [chat.id!]);
     });
   }
 
@@ -87,6 +139,8 @@ mixin SqliteChatStore implements ChatStore, MessageStore, SqliteStorePart {
     Chat inputChat,
     Message inputLatest, {
     required bool checkForMessageText,
+    String? liveOriginGuid,
+    DateTime? chatReadAt,
   }) {
     return db.write((tx) async {
       final messages = MessageRepo(tx);
@@ -94,7 +148,16 @@ mixin SqliteChatStore implements ChatStore, MessageStore, SqliteStorePart {
       final chats = ChatRepo(tx);
       final attachments = AttachmentRepo(tx);
 
-      final existing = await messages.byGuid(inputMessage.guid ?? '');
+      final guid = inputMessage.guid;
+      if (liveOriginGuid != null && (guid == null || guid.isEmpty || guid.startsWith('temp-'))) {
+        throw StateError('Live arrival is missing a permanent message GUID');
+      }
+      final existing = await messages.byGuid(guid ?? '');
+      // A history import or independent writer can win after ingress's first
+      // lookup. Do not let a loser's new-message path overwrite or alert.
+      if (liveOriginGuid != null && existing != null) {
+        return <String, dynamic>{'messageId': existing.id, 'isNewer': false, 'alreadyStored': true};
+      }
       if (existing != null) {
         inputMessage.id = existing.id;
         inputMessage.text ??= existing.text;
@@ -134,7 +197,15 @@ mixin SqliteChatStore implements ChatStore, MessageStore, SqliteStorePart {
         if (reportedRowId != null) await handles.adoptServerRowIds(tx, [(handleToLink!, reportedRowId)]);
       }
 
-      final dbChat = await chats.byGuid(inputChat.guid);
+      Chat? dbChat;
+      if (liveOriginGuid != null) {
+        await chats.regroupIfPending(tx);
+        final filing = await chats.liveArrivalFiling(liveOriginGuid);
+        dbChat = filing == null ? null : await chats.byId(filing.ownerId);
+        if (dbChat == null) throw StateError('Live arrival origin disappeared before persistence');
+      } else {
+        dbChat = await chats.byGuid(inputChat.guid);
+      }
       if (dbChat != null) inputMessage.chat.targetId = dbChat.id;
 
       int? messageId;
@@ -142,6 +213,7 @@ mixin SqliteChatStore implements ChatStore, MessageStore, SqliteStorePart {
         await messages.upsert(tx, [inputMessage]);
         messageId = inputMessage.id;
       } catch (e, s) {
+        if (liveOriginGuid != null) rethrow;
         if (!isUniqueViolation(e)) {
           Logger.error('[addMessageToChat] Failed to save message!', error: e, trace: s);
         }
@@ -169,6 +241,7 @@ mixin SqliteChatStore implements ChatStore, MessageStore, SqliteStorePart {
               try {
                 await attachments.upsert(tx, [attachment]);
               } catch (e, s) {
+                if (liveOriginGuid != null) rethrow;
                 if (isUniqueViolation(e)) {
                   Logger.warn('[addMessageToChat] UniqueViolationException for attachment ${attachment.guid}');
                 } else {
@@ -182,13 +255,53 @@ mixin SqliteChatStore implements ChatStore, MessageStore, SqliteStorePart {
         }
       }
 
-      var isNewer = false;
-      if (messageId != null && checkForMessageText && inputMessage.isTranscriptVisible) {
-        isNewer =
-            inputMessage.dateCreated!.isAfter(inputLatest.dateCreated!) ||
-            (inputMessage.guid != inputLatest.guid && inputMessage.dateCreated == inputLatest.dateCreated);
+      bool newerThan(Message latest) =>
+          messageId != null && checkForMessageText && inputMessage.isTranscriptVisible &&
+          (inputMessage.dateCreated!.isAfter(latest.dateCreated!) ||
+              (inputMessage.guid != latest.guid && inputMessage.dateCreated == latest.dateCreated));
+      if (liveOriginGuid == null) {
+        return <String, dynamic>{'messageId': messageId, 'isNewer': newerThan(inputLatest)};
       }
-      return <String, dynamic>{'messageId': messageId, 'isNewer': isNewer};
+
+      if (messageId == null) throw StateError('Live arrival insert did not return a message');
+      await chats.regroupIfPending(tx);
+      final filing = await chats.liveArrivalFiling(liveOriginGuid);
+      final accepted = await messages.byId(messageId);
+      if (filing == null || accepted == null || accepted.guid != guid || accepted.appleChatGuid != liveOriginGuid ||
+          accepted.chat.targetId != filing.ownerId) {
+        throw StateError('Live arrival did not persist at its exact origin and current owner');
+      }
+      final owner = await chats.byId(filing.ownerId);
+      if (owner == null) throw StateError('Live arrival owner disappeared before persistence');
+      String? unreadGeneration;
+      if (filing.originIsLive && owner.dateDeleted == null && checkForMessageText &&
+          accepted.isTranscriptVisible && accepted.dateDeleted == null) {
+        final committedCutoff = await chats.appleReadCutoff(owner.id!);
+        // A legacy pref sampled outside this writer is only applicable to the
+        // same owner; new Apple reads persist their cutoff under this lock.
+        final legacyCutoff = owner.guid == inputChat.guid ? chatReadAt : null;
+        final cutoff = legacyCutoff != null && (committedCutoff == null || legacyCutoff.isAfter(committedCutoff))
+            ? legacyCutoff
+            : committedCutoff;
+        if (unreadAfterIncomingMessage(
+              isFromMe: accepted.isFromMe ?? false,
+              dateRead: accepted.dateRead,
+              dateCreated: accepted.dateCreated,
+              chatReadAt: cutoff,
+            ) == true) {
+          unreadGeneration = await chats.recordLiveUnreadArrival(tx, accepted);
+          owner.hasUnreadMessage = true;
+        }
+      }
+      // Pass the transaction's hydrated objects through the existing SendPort.
+      // There is no fallible post-COMMIT lookup in the live/retryable path.
+      return <String, dynamic>{
+        'messageId': messageId,
+        'isNewer': newerThan(dbChat!.dbLatestMessage.target ?? Message(dateCreated: DateTime.fromMillisecondsSinceEpoch(0))),
+        'unreadGeneration': unreadGeneration,
+        'liveMessage': accepted,
+        'liveOwner': owner,
+      };
     });
   }
 

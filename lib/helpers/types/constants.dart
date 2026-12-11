@@ -115,6 +115,7 @@ enum ClientMessageError {
   editFailed, // 10006 — message edit rejected or failed
   unsendFailed, // 10007 — message unsend rejected or failed
   userCanceled, // 10008 — manually canceled by the user from conversation details
+  confirmationUnavailable, // 10009 — the request got no response; outcome unknown
 }
 
 enum Skins {

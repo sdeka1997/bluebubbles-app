@@ -471,7 +471,14 @@ class ChatsService {
   /// has fully loaded (e.g. opened via deep-link or chat creator). The returned
   /// state is cached in [chatStates] so subsequent lookups return the same instance.
   ChatState getOrCreateChatState(Chat chat) {
-    return chatStates.putIfAbsent(chat.guid, () => ChatState(chat));
+    final mounted = getChatState(chat.guid);
+    if (mounted != null) return mounted;
+
+    final state = chatStates[chat.guid] = ChatState(chat);
+    // A read may have committed while no state was mounted. Reconcile this
+    // detached snapshot once, without re-reading on subsequent tile builds.
+    unawaited(refreshMountedUnread(chat.guid));
+    return state;
   }
 
   /// Set up listeners on a ChatState to track unread count changes
@@ -666,6 +673,8 @@ class ChatsService {
 
   void close() {
     countSub?.cancel();
+    _unreadRefreshes.clear();
+    _bulkReadTargets.clear();
     _listVersionUpdateTimer?.cancel();
     _redactedModeListener?.cancel();
     _hideContactInfoListener?.cancel();
@@ -801,6 +810,35 @@ class ChatsService {
     _repositionChat(state.chat, immediate: true);
   }
 
+  final _unreadRefreshes = <String, Object>{};
+  // A null request is a failed bulk target whose SQLite state is not yet known.
+  final _bulkReadTargets = <String, ({int id, Object? request})>{};
+
+  /// Mutation replies and hydrated snapshots are invalidations, not unread
+  /// values: SQLite can commit a newer read/unread before a reply reaches us.
+  Future<void> refreshMountedUnread(String guid) async {
+    if (kIsWeb || headless) return;
+    final state = getChatState(guid);
+    final id = state?.chat.id;
+    if (state == null || id == null) return;
+    final refresh = _unreadRefreshes[guid] = Object();
+    try {
+      final unread = await MessagingStore.current.chatUnread(id, guid);
+      if (identical(_unreadRefreshes[guid], refresh) &&
+          identical(getChatState(guid), state) &&
+          state.chat.id == id) {
+        final bulk = _bulkReadTargets[guid];
+        if (bulk != null && bulk.id == id && bulk.request == null) _bulkReadTargets.remove(guid);
+        if (unread != null) state.updateHasUnreadInternal(unread);
+      }
+    } catch (e, s) {
+      // A projection error must not turn a committed action into a retry.
+      Logger.warn('Failed to refresh mounted unread', error: e, trace: s, tag: 'ChatsService');
+    } finally {
+      if (identical(_unreadRefreshes[guid], refresh)) _unreadRefreshes.remove(guid);
+    }
+  }
+
   bool updateChat(Chat updated, {bool override = false, bool immediate = true}) {
     if (headless) return false;
 
@@ -822,8 +860,16 @@ class ChatsService {
       final spamChanged =
           updated.isFilteredAsSpam != null && updated.isFilteredAsSpam != state.chat.isFilteredAsSpam;
 
+      final persisted = !kIsWeb && state.chat.id != null;
+      final bulk = _bulkReadTargets[updated.guid];
+      final bulkPending = bulk?.request != null && bulk?.id == state.chat.id;
+      // Passive hydration would sample the old bit while the bulk write is
+      // queued. Committed mutation paths can still call refreshMountedUnread.
+      if (persisted && !bulkPending && (updated.hasUnreadMessage ?? false) != state.hasUnreadMessage.value) {
+        unawaited(refreshMountedUnread(updated.guid));
+      }
       if (updated != state.chat || override) {
-        state.updateFromChat(updated);
+        state.updateFromChat(updated, updateUnread: !persisted);
       }
 
       if (sortOrderChanged || override) {
@@ -875,6 +921,7 @@ class ChatsService {
   void removeChat(Chat toRemove) {
     if (headless) return;
     chatStates.remove(toRemove.guid);
+    if (_bulkReadTargets[toRemove.guid]?.request == null) _bulkReadTargets.remove(toRemove.guid);
     _sortedChats.removeWhere((c) => c.guid == toRemove.guid);
     _scheduleListVersionUpdate(immediate: true);
   }
@@ -883,18 +930,28 @@ class ChatsService {
   /// that set are affected (e.g. the currently filtered/visible subset) —
   /// otherwise every unread chat is marked, regardless of any active filter.
   Future<void> markAllAsRead({Set<String>? chatGuids}) async {
+    final targets = <String, int>{};
+    final request = Object();
+    var succeeded = false;
     try {
       // Phase 1: instant UI update from in-memory state — no DB query needed
-      final unreadStates = chatStates.values
-          .where((s) => s.hasUnreadMessage.value && (chatGuids == null || chatGuids.contains(s.chat.guid)))
-          .toList();
-      final chatIds = <int>[];
-
+      final unreadStates = chatStates.values.where((state) {
+        final guid = state.chat.guid;
+        if (chatGuids != null && !chatGuids.contains(guid)) return false;
+        final bulk = _bulkReadTargets[guid];
+        return state.hasUnreadMessage.value || (bulk != null && bulk.id == state.chat.id && bulk.request == null);
+      }).toList();
       for (final state in unreadStates) {
-        state.hasUnreadMessage.value = false;
+        final guid = state.chat.guid;
         final id = state.chat.id;
         if (id != null) {
-          chatIds.add(id);
+          targets[guid] = id;
+          _bulkReadTargets[guid] = (id: id, request: request);
+        }
+        // A readback started before this optimistic change must not undo it.
+        _unreadRefreshes.remove(guid);
+        state.updateHasUnreadInternal(false);
+        if (id != null) {
           if (!kIsDesktop && !kIsWeb) {
             MethodChannelSvc.actions.deleteNotification(
               notificationId: id,
@@ -904,15 +961,34 @@ class ChatsService {
         }
       }
 
-      if (chatIds.isEmpty) return;
+      if (targets.isEmpty) return;
 
       // Phase 2: DB write + HTTP calls dispatched to background isolate
       final shouldMark =
           SettingsSvc.settings.enablePrivateAPI.value && SettingsSvc.settings.privateMarkChatAsRead.value;
-      await ChatInterface.markAllChatsRead(chatIds: chatIds, shouldMarkOnServer: shouldMark);
+      await ChatInterface.markAllChatsRead(chatIds: targets.values.toList(), shouldMarkOnServer: shouldMark);
+      succeeded = true;
     } catch (e, stack) {
       Logger.error("Error marking all chats as read", error: e, trace: stack, tag: "ChatsService");
       showToast("Failed to mark all chats as read!", isError: true);
+    } finally {
+      // Reconcile from SQLite whether the request succeeded or failed: another
+      // write may have won meanwhile, or local commit may have preceded an error.
+      final readbacks = <Future<void>>[];
+      for (final target in targets.entries) {
+        final guid = target.key;
+        final id = target.value;
+        // An older request must not release a newer request's projection guard.
+        if (!identical(_bulkReadTargets[guid]?.request, request)) continue;
+        final stillMounted = getChatState(guid)?.chat.id == id;
+        if (succeeded || !stillMounted) {
+          _bulkReadTargets.remove(guid);
+        } else {
+          _bulkReadTargets[guid] = (id: id, request: null);
+        }
+        if (stillMounted) readbacks.add(refreshMountedUnread(guid));
+      }
+      await Future.wait(readbacks);
     }
   }
 
@@ -1320,8 +1396,18 @@ class ChatsService {
 
     // Update service state
     updateChat(chat);
+    await _projectUnreadAfterWrite(chat, hasUnread);
 
     return chat;
+  }
+
+  Future<void> _projectUnreadAfterWrite(Chat chat, bool value) async {
+    final state = getChatState(chat.guid);
+    if (kIsWeb || state?.chat.id == null) {
+      state?.updateHasUnreadInternal(value);
+    } else {
+      await refreshMountedUnread(chat.guid);
+    }
   }
 
   /// Add message to chat with full service orchestration
@@ -1404,30 +1490,41 @@ class ChatsService {
   }) async {
     final state = getChatState(chat.guid);
 
-    if (state != null && state.hasUnreadMessage.value == value && !force) return;
+    // A same-bit explicit action still supersedes notification authority, but
+    // must not introduce a receipt that the old no-op would not have sent.
+    final sameMountedValue = state?.hasUnreadMessage.value == value;
+    if (!force && (sameMountedValue || (!isChatActive(chat.guid) && chat.hasUnreadMessage == value))) {
+      chat.hasUnreadMessage = value;
+      await chat.saveAsync(updateHasUnreadMessage: true);
+      await _projectUnreadAfterWrite(chat, value);
+      return;
+    }
 
     // Update DB with active chat awareness
     await _toggleChatHasUnread(chat, value,
         force: force, clearLocalNotifications: clearLocalNotifications, privateMark: privateMark);
-
-    // Update state if available
-    state?.updateHasUnreadInternal(value);
   }
 
-  /// Apply unread state received from the server without echoing it back to Apple.
-  ///
-  /// This deliberately bypasses [_toggleChatHasUnread], whose active-chat logic
-  /// forces `privateMark` back to true. Reconciliation must remain local-only
-  /// even when the conversation is open.
-  Future<void> setChatHasUnreadFromServer(Chat chat, bool value, {DateTime? readAt}) async {
-    // Remember when Apple marked it read before anything can short-circuit: a
-    // message sent before then can still arrive afterwards and must neither
-    // notify nor mark the chat unread again.
-    if (!value && readAt != null && GetIt.I.isRegistered<SharedPreferencesService>()) {
-      await PrefsSvc.messaging.setChatReadAt(chat.guid, readAt);
+  /// Commit the unread bit and the timestamp consumed by live arrival together.
+  Future<void> applyTimestampedAppleRead(String originGuid, DateTime readAt) async {
+    final owner = await MessagingStore.current.applyTimestampedAppleRead(originGuid, readAt);
+    if (owner == null) return;
+    updateChat(owner);
+    await refreshMountedUnread(owner.guid);
+    try {
+      if (kIsDesktop) await NotificationsSvc.clearDesktopNotificationsForChat(owner.guid);
+      await ChatInterface.clearNotificationForChat(chatId: owner.id!, chatGuid: owner.guid);
+    } catch (e, s) {
+      Logger.warn('Failed to clear notifications after Apple read', error: e, trace: s, tag: 'ChatsService');
     }
+  }
+
+  /// Apply a server state without a timestamp, without echoing back to Apple.
+  /// Bypasses [_toggleChatHasUnread], whose active-chat logic can force a receipt.
+  Future<void> setChatHasUnreadFromServer(Chat chat, bool value, {bool fromCatchUp = false}) async {
     final state = getChatState(chat.guid);
-    if (state != null &&
+    if (fromCatchUp &&
+        state != null &&
         !shouldApplyServerUnreadUpdate(localUnread: state.hasUnreadMessage.value, serverUnread: value)) {
       return;
     }
@@ -1440,7 +1537,7 @@ class ChatsService {
       privateMark: false,
     );
     updateChat(chatToUpdate);
-    state?.updateHasUnreadInternal(value);
+    await _projectUnreadAfterWrite(chatToUpdate, value);
   }
 
   /// Set chat muted status

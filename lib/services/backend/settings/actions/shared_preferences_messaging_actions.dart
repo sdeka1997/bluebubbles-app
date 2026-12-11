@@ -7,16 +7,8 @@ class ReplyToMessageState {
   const ReplyToMessageState({required this.messageGuid, required this.messagePart});
 }
 
-class RecentReplyState {
-  final String messageGuid;
-  final String text;
-
-  const RecentReplyState({required this.messageGuid, required this.text});
-}
-
 class SharedPreferencesMessagingActions {
   static const String _lastOpenedChatKey = 'lastOpenedChat';
-  static const String _recentReplyKey = 'recent-reply';
   static const String _replyToMessagePrefix = 'replyToMessage';
   static const String _replyToMessagePartPrefix = 'replyToMessagePart';
   static const String _chatReadAtPrefix = 'chatReadAt';
@@ -62,21 +54,6 @@ class SharedPreferencesMessagingActions {
     return ReplyToMessageState(messageGuid: messageGuid, messagePart: messagePart);
   }
 
-  RecentReplyState? getRecentReply() {
-    final raw = service.i.getString(_recentReplyKey);
-    if (raw == null || raw.isEmpty) return null;
-
-    final divider = raw.indexOf('/');
-    if (divider <= 0 || divider >= raw.length - 1) return null;
-
-    return RecentReplyState(
-      messageGuid: raw.substring(0, divider),
-      text: raw.substring(divider + 1),
-    );
-  }
-
-  String? getRecentReplyRaw() => service.i.getString(_recentReplyKey);
-
   /// When the server last reported [chatGuid] read. Kept in prefs rather than
   /// memory so the headless DartWorker engine and the app see the same value,
   /// and read past the per-engine cache, which never sees the other's writes.
@@ -87,9 +64,5 @@ class SharedPreferencesMessagingActions {
 
   Future<void> setChatReadAt(String chatGuid, DateTime at) async {
     await service.uncached.setInt('${_chatReadAtPrefix}_$chatGuid', at.millisecondsSinceEpoch);
-  }
-
-  Future<void> setRecentReply({required String messageGuid, required String text}) async {
-    await service.i.setString(_recentReplyKey, '$messageGuid/$text');
   }
 }

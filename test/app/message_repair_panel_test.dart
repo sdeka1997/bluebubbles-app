@@ -9,6 +9,7 @@ import 'package:bluebubbles/helpers/types/constants.dart';
 import 'package:bluebubbles/services/network/api/message_api.dart';
 import 'package:bluebubbles/services/services.dart';
 import 'package:dio/dio.dart';
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get_it/get_it.dart';
@@ -45,9 +46,15 @@ class _RecordingApi extends MessageApi {
 
 void main() {
   testWidgets('bulk review from the hub requires confirmation, then restores across chats', (tester) async {
+    tester.view.physicalSize = const Size(393, 750);
+    tester.view.devicePixelRatio = 1;
+    tester.view.padding = const FakeViewPadding(bottom: 34);
+    tester.view.viewPadding = tester.view.padding;
+    addTearDown(tester.view.reset);
     GetIt.I.registerSingleton(SettingsService()..settings = (Settings()..skin.value = Skins.iOS));
     final directory = Directory.systemTemp.createTempSync('repair-bulk-widget');
     final db = Db.file(File('${directory.path}/live.sqlite'));
+    final link = 'https://example.test/article?data=${'x' * 310}#end';
     addTearDown(() async {
       await db.close();
       directory.deleteSync(recursive: true);
@@ -61,9 +68,15 @@ void main() {
       await seedMessage(db, 1, {'apple_chat_guid': 'first', 'text': 'First message'});
       await seedMessage(db, 2, {'apple_chat_guid': 'second', 'text': 'Second message'});
       await seedMessage(db, 3, {'apple_chat_guid': 'unknown', 'text': 'Unmapped'});
+      await seedMessage(db, 4, {'apple_chat_guid': 'first', 'text': link});
     });
     await tester.pumpWidget(
       MaterialApp(
+        theme: ThemeData.dark(),
+        builder: (context, child) => CupertinoTheme(
+          data: const CupertinoThemeData(brightness: Brightness.dark),
+          child: child!,
+        ),
         home: MessageRepairPanel(store: MessagingStore(db), backupDirectory: Directory('${directory.path}/backups')),
       ),
     );
@@ -75,17 +88,54 @@ void main() {
     await tester.pump(const Duration(milliseconds: 400));
     await pumpRecoveryUntil(tester, () => find.text('Second message').evaluate().isNotEmpty);
     expect(find.text('Unmapped'), findsNothing);
+    expect(find.text('First'), findsOneWidget);
+    expect(find.text('Second'), findsOneWidget);
+    final compactLink = find.text('example.test');
+    expect(compactLink, findsOneWidget);
+    expect(tester.getTopLeft(compactLink).dy, lessThan(tester.getTopLeft(find.text('Second')).dy));
+    expect(find.text(link), findsNothing);
+    await tester.tap(find.byTooltip('View full link'));
+    await pumpRecoveryUntil(tester, () => find.text(link).evaluate().isNotEmpty);
+    await tester.tap(find.text('Done'));
+    await tester.pumpAndSettle();
+    expect(find.text('0 selected'), findsOneWidget);
+    final restore = find.text('Restore selected');
+    final reviewList = find.byType(ListView);
+    expect(tester.getBottomLeft(reviewList).dy, lessThanOrEqualTo(tester.getTopLeft(restore).dy));
+    expect(tester.getBottomLeft(restore).dy, lessThan(716));
+    tester.view.physicalSize = const Size(393, 340);
+    await tester.pumpAndSettle();
+    final footerPosition = tester.getCenter(restore);
+    final lastMessage = find.text('Second message');
+    expect(lastMessage.hitTestable(), findsNothing);
+    await tester.drag(reviewList, const Offset(0, -300));
+    await tester.pumpAndSettle();
+    expect(lastMessage.hitTestable(), findsOneWidget);
+    expect(tester.getBottomLeft(lastMessage).dy, lessThan(tester.getBottomLeft(reviewList).dy));
+    expect(tester.getCenter(restore), footerPosition);
+    expect(tester.getBottomLeft(restore).dy, lessThan(306));
+    tester.view.physicalSize = const Size(393, 750);
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Select this page'));
     await tester.pump();
-    await tester.tap(find.text('Restore selected'));
+    expect(find.text('3 selected'), findsOneWidget);
+    await tester.tap(restore);
     await tester.pumpAndSettle();
-    expect(find.text('Restore 2 selected messages?'), findsOneWidget);
+    expect(find.text('Restore 3 selected messages?'), findsOneWidget);
     final before = await tester.runAsync(() => db.select('SELECT chat_id FROM messages ORDER BY id'));
-    expect(before!.map((row) => row['chat_id']), [null, null, null]);
+    expect(before!.map((row) => row['chat_id']), [null, null, null, null]);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(Directory('${directory.path}/backups').existsSync(), isFalse);
+    final cancelled = await tester.runAsync(() => db.select('SELECT chat_id FROM messages ORDER BY id'));
+    expect(cancelled, before);
+    expect(find.text('3 selected'), findsOneWidget);
+    await tester.tap(restore);
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Confirm restore'));
     await pumpRecoveryUntil(tester, () => find.textContaining('Conversation history refreshed').evaluate().isNotEmpty);
     final after = await tester.runAsync(() => db.select('SELECT chat_id FROM messages ORDER BY id'));
-    expect(after!.map((row) => row['chat_id']), [10, 20, null]);
+    expect(after!.map((row) => row['chat_id']), [10, 20, null, 10]);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

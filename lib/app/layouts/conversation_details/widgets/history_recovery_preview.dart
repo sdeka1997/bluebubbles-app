@@ -80,6 +80,16 @@ class _PreviewPageState extends State<HistoryRecoveryReviewPage> {
     return next.inventory;
   }
 
+  void _movePage({int? nextAfterId}) => setState(() {
+    if (nextAfterId == null) {
+      _pageStarts.removeLast();
+    } else {
+      _pageStarts.add(nextAfterId);
+    }
+    // FutureBuilder displays this same future's error after the rebuild.
+    _scan = _page(_pageStarts.last)..ignore();
+  });
+
   Future<HistoryRecoveryInventory> _review() async {
     final epoch = ++_reviewEpoch;
     _pageStarts
@@ -207,6 +217,283 @@ class _PreviewPageState extends State<HistoryRecoveryReviewPage> {
   static bool _candidate(Map<String, Object?> row) =>
       row['classification'] == 'ambiguousUnlinked' || row['classification'] == 'ambiguousMisfiled';
 
+  Future<void> _viewMessage(int id, {required bool isLink}) async {
+    final plan = _plan;
+    if (plan == null || _busy) return;
+    // Read the exact reviewed row on demand. No link opening or metadata fetch.
+    final fullText = _restore.readMessageDetail(plan, id)..ignore();
+    Widget content() => FutureBuilder<String?>(
+      future: fullText,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState != ConnectionState.done) return const Text('Loading message…');
+        final text = snapshot.data;
+        if (text == null) return const Text('Message unavailable. Rescan to update the review.');
+        return SelectableText(text);
+      },
+    );
+    final title = Text(isLink ? 'Original link' : 'Original message');
+    if (context.iOS) {
+      await showCupertinoDialog<void>(
+        context: context,
+        builder: (context) => CupertinoAlertDialog(
+          title: title,
+          content: content(),
+          actions: [CupertinoDialogAction(onPressed: () => Navigator.pop(context), child: const Text('Done'))],
+        ),
+      );
+    } else {
+      await showDialog<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: title,
+          scrollable: true,
+          content: content(),
+          actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('Done'))],
+        ),
+      );
+    }
+  }
+
+  Widget _bulkReview(BuildContext context, HistoryRecoveryInventory inventory, int candidates) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    const limit = HistoryRecoveryPreview.pageLimit;
+    final rows = inventory.rows;
+    // Group only this page by canonical destination ID, never by display name.
+    // The original ID-ordered inventory still owns paging and restore authority.
+    final groups = <int, List<Map<String, Object?>>>{};
+    for (final row in rows) {
+      (groups[row['destination_id'] as int] ??= []).add(row);
+    }
+    final groupedRows = [for (final group in groups.values) ...group];
+    final pageIds = rows.where(_candidate).map((row) => row['id'] as int).toSet();
+    final deselectPage = _selected.containsAll(pageIds);
+    final remaining = limit - _selected.length;
+    final fits = pageIds.difference(_selected).length <= remaining;
+    final canAct = !_busy && _plan != null;
+    final canRestore = canAct && _selected.isNotEmpty;
+    final pageCount = (candidates + limit - 1) ~/ limit;
+    final disabledReason = remaining == 0
+        ? '$limit-message limit reached. Deselect a message to add another.'
+        : !fits
+        ? 'Only $remaining ${remaining == 1 ? 'slot' : 'slots'} left. Select messages individually or deselect others.'
+        : null;
+    final header = Padding(
+      padding: const EdgeInsets.only(top: 12, bottom: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '${candidates == 1 ? '1 possible restore' : '$candidates possible restores'}. '
+            'These may have been intentionally deleted. Select only messages you want back.',
+            style: TextStyle(color: colors.onSurfaceVariant),
+          ),
+          if (rows.isNotEmpty)
+            Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                if (pageCount > 1) ...[
+                  IconButton(
+                    tooltip: 'Previous page',
+                    onPressed: canAct && _pageStarts.length > 1 ? _movePage : null,
+                    icon: const Icon(Icons.chevron_left),
+                  ),
+                  Text('Page ${_pageStarts.length} of $pageCount'),
+                  IconButton(
+                    tooltip: 'Next page',
+                    onPressed: canAct && inventory.hasMore
+                        ? () => _movePage(nextAfterId: inventory.nextAfterId!)
+                        : null,
+                    icon: const Icon(Icons.chevron_right),
+                  ),
+                ],
+                TextButton(
+                  onPressed: canAct && pageIds.isNotEmpty && (deselectPage || fits)
+                      ? () => setState(() {
+                          if (deselectPage) {
+                            _selected.removeAll(pageIds);
+                          } else {
+                            _selected.addAll(pageIds);
+                          }
+                        })
+                      : null,
+                  child: Text(deselectPage ? 'Deselect this page' : 'Select this page'),
+                ),
+              ],
+            ),
+          if (pageCount > 1 && disabledReason == null)
+            Text('Selections carry across pages. Up to $limit per restore.', style: theme.textTheme.bodySmall),
+          if (disabledReason != null) Text(disabledReason, style: theme.textTheme.bodySmall),
+          if (rows.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 24),
+              child: Text('No messages available to restore.'),
+            ),
+        ],
+      ),
+    );
+    return SafeArea(
+      top: false,
+      bottom: false,
+      child: Column(
+        children: [
+          Expanded(
+            child: ListView.builder(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+              itemCount: groupedRows.length + 1,
+              itemBuilder: (context, index) {
+                if (index == 0) return header;
+                final row = groupedRows[index - 1];
+                final groupStart = index == 1 || groupedRows[index - 2]['destination_id'] != row['destination_id'];
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (groupStart)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 12, bottom: 6),
+                        child: Semantics(
+                          header: true,
+                          child: Text(
+                            row['destination_label'] as String? ?? 'Conversation',
+                            style: theme.textTheme.titleSmall?.copyWith(color: colors.onSurfaceVariant),
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      )
+                    else
+                      const Divider(height: 1, indent: 12, endIndent: 12),
+                    Material(color: colors.surfaceContainerLow, child: _messageTile(context, row, bulk: true)),
+                  ],
+                );
+              },
+            ),
+          ),
+          if (rows.isNotEmpty || _result != null)
+            Material(
+              color: colors.surfaceContainer,
+              child: SafeArea(
+                top: false,
+                minimum: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (_result case final String result)
+                      Semantics(
+                        liveRegion: true,
+                        child: Text(
+                          result,
+                          style: theme.textTheme.bodySmall,
+                          maxLines: 4,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    if (rows.isNotEmpty)
+                      Wrap(
+                        alignment: WrapAlignment.spaceBetween,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 12,
+                        runSpacing: 4,
+                        children: [
+                          Text('${_selected.length} selected', style: theme.textTheme.titleMedium),
+                          if (context.iOS)
+                            CupertinoButton.filled(
+                              color: colors.primary,
+                              foregroundColor: canRestore ? colors.onPrimary : colors.onSurfaceVariant,
+                              disabledColor: colors.surfaceContainerHighest,
+                              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                              onPressed: canRestore ? _confirm : null,
+                              child: const Text('Restore selected'),
+                            )
+                          else
+                            FilledButton(
+                              onPressed: canRestore ? _confirm : null,
+                              child: const Text('Restore selected'),
+                            ),
+                        ],
+                      ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _messageTile(BuildContext context, Map<String, Object?> row, {bool bulk = false}) {
+    final id = row['id'] as int;
+    final colors = Theme.of(context).colorScheme;
+    final text = row['text'] as String?;
+    final hasText = text?.trim().isNotEmpty == true;
+    final linkHost = bulk ? row['link_host'] as String? : null;
+    final label = Text(
+      linkHost ?? (hasText ? text! : 'Message without text (local #$id)'),
+      maxLines: bulk ? 2 : HistoryRecoveryPreview.excerptLimit,
+      overflow: bulk ? TextOverflow.ellipsis : null,
+      style: TextStyle(color: colors.onSurface),
+    );
+    final date = row['date_created_us'] as int?;
+    final caption = [
+      if (!bulk)
+        if (row['destination_label'] case final String label) label,
+      if (date != null)
+        MaterialLocalizations.of(
+          context,
+        ).formatMediumDate(DateTime.fromMicrosecondsSinceEpoch(date, isUtc: true).toLocal()),
+      if (bulk)
+        if (row['link_path'] case final String path) path,
+    ];
+    final detail = caption.isEmpty
+        ? null
+        : Text(
+            caption.join(' • '),
+            style: TextStyle(color: colors.onSurfaceVariant),
+            maxLines: bulk ? 1 : null,
+            overflow: bulk ? TextOverflow.ellipsis : null,
+          );
+    final checked = _selected.contains(id);
+    final enabled = !_busy && _candidate(row) && (checked || _selected.length < HistoryRecoveryPreview.pageLimit);
+    void select(bool? value) => setState(() {
+      if (value == true) {
+        _selected.add(id);
+      } else {
+        _selected.remove(id);
+      }
+    });
+    final Widget tile;
+    if (context.iOS) {
+      tile = Semantics(
+        checked: checked,
+        enabled: enabled,
+        child: CupertinoListTile(
+          title: label,
+          subtitle: detail,
+          padding: bulk ? const EdgeInsets.symmetric(horizontal: 12, vertical: 6) : null,
+          trailing: Icon(
+            checked ? CupertinoIcons.check_mark_circled_solid : CupertinoIcons.circle,
+            color: checked ? colors.primary : colors.onSurfaceVariant,
+          ),
+          onTap: enabled ? () => select(!checked) : null,
+        ),
+      );
+    } else {
+      tile = CheckboxListTile(value: checked, onChanged: enabled ? select : null, title: label, subtitle: detail);
+    }
+    if (!bulk || (!hasText && linkHost == null)) return tile;
+    final isLink = linkHost != null;
+    return Row(
+      children: [
+        Expanded(child: tile),
+        IconButton(
+          tooltip: isLink ? 'View full link' : 'View message',
+          icon: Icon(isLink ? Icons.link : Icons.subject),
+          onPressed: _busy || _plan == null ? null : () => _viewMessage(id, isLink: isLink),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: BBAppBar(
@@ -237,9 +524,11 @@ class _PreviewPageState extends State<HistoryRecoveryReviewPage> {
             child: Text('Preview unavailable. ${snapshot.error}. No data changed. Reopen or rescan this conversation.'),
           );
         }
-        final rows = snapshot.data!.rows;
+        final inventory = snapshot.data!;
+        final rows = inventory.rows;
         final counts = snapshot.data!.counts;
         final candidates = (counts['ambiguousUnlinked'] ?? 0) + (counts['ambiguousMisfiled'] ?? 0);
+        if (widget.chatGuid == null) return _bulkReview(context, inventory, candidates);
         return Column(
           children: [
             Padding(
@@ -250,47 +539,18 @@ class _PreviewPageState extends State<HistoryRecoveryReviewPage> {
               ),
             ),
             Text('Selected for review: ${_selected.length}'),
-            if (widget.chatGuid == null && rows.isNotEmpty)
-              TextButton(
-                onPressed: _busy || _plan == null
-                    ? null
-                    : () => setState(() {
-                        final ids = rows.where(_candidate).map((row) => row['id'] as int).toSet();
-                        final combined = {..._selected, ...ids};
-                        if (_selected.containsAll(ids)) {
-                          _selected.removeAll(ids);
-                        } else if (combined.length <= HistoryRecoveryPreview.pageLimit) {
-                          _selected.addAll(ids);
-                        }
-                      }),
-                child: Text(
-                  _selected.containsAll(rows.map((row) => row['id'] as int)) ? 'Deselect page' : 'Select this page',
-                ),
-              ),
-            if (widget.chatGuid == null) const Text('Review the list first. Up to 100 messages per restore.'),
             if (snapshot.data!.hasMore || _pageStarts.length > 1)
               Row(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   TextButton(
-                    onPressed: _busy || _plan == null || _pageStarts.length == 1
-                        ? null
-                        : () => setState(() {
-                            _pageStarts.removeLast();
-                            _scan = _page(_pageStarts.last)..ignore();
-                          }),
+                    onPressed: _busy || _plan == null || _pageStarts.length == 1 ? null : _movePage,
                     child: const Text('Previous page'),
                   ),
                   TextButton(
                     onPressed: _busy || _plan == null || !snapshot.data!.hasMore
                         ? null
-                        : () => setState(() {
-                            final afterId = snapshot.data!.nextAfterId!;
-                            _pageStarts.add(afterId);
-                            // Attach an error listener immediately; FutureBuilder still receives
-                            // the same failed future and renders its error after the rebuild.
-                            _scan = _page(afterId)..ignore();
-                          }),
+                        : () => _movePage(nextAfterId: snapshot.data!.nextAfterId!),
                     child: const Text('Next page'),
                   ),
                 ],
@@ -305,62 +565,7 @@ class _PreviewPageState extends State<HistoryRecoveryReviewPage> {
                   ? const Center(child: Text('No messages available to restore.'))
                   : ListView.builder(
                       itemCount: rows.length,
-                      itemBuilder: (context, index) {
-                        final row = rows[index];
-                        final id = row['id'] as int;
-                        final colors = Theme.of(context).colorScheme;
-                        final label = Text(
-                          (row['text'] as String?)?.trim().isNotEmpty == true
-                              ? row['text'] as String
-                              : 'Message without text (local #$id)',
-                          maxLines: HistoryRecoveryPreview.excerptLimit,
-                          style: TextStyle(color: colors.onSurface),
-                        );
-                        final date = row['date_created_us'] as int?;
-                        final caption = [
-                          if (row['destination_label'] case final String label) label,
-                          if (date != null)
-                            MaterialLocalizations.of(
-                              context,
-                            ).formatMediumDate(DateTime.fromMicrosecondsSinceEpoch(date, isUtc: true).toLocal()),
-                        ];
-                        final detail = caption.isEmpty
-                            ? null
-                            : Text(caption.join(' • '), style: TextStyle(color: colors.onSurfaceVariant));
-                        final checked = _selected.contains(id);
-                        final enabled =
-                            !_busy &&
-                            _candidate(row) &&
-                            (checked || _selected.length < HistoryRecoveryPreview.pageLimit);
-                        void select(bool? value) => setState(() {
-                          if (value == true) {
-                            _selected.add(id);
-                          } else {
-                            _selected.remove(id);
-                          }
-                        });
-                        if (context.iOS) {
-                          return Semantics(
-                            checked: checked,
-                            enabled: enabled,
-                            child: CupertinoListTile(
-                              title: label,
-                              subtitle: detail,
-                              trailing: Icon(
-                                checked ? CupertinoIcons.check_mark_circled_solid : CupertinoIcons.circle,
-                                color: checked ? colors.primary : colors.onSurfaceVariant,
-                              ),
-                              onTap: enabled ? () => select(!checked) : null,
-                            ),
-                          );
-                        }
-                        return CheckboxListTile(
-                          value: checked,
-                          onChanged: enabled ? select : null,
-                          title: label,
-                          subtitle: detail,
-                        );
-                      },
+                      itemBuilder: (context, index) => _messageTile(context, rows[index]),
                     ),
             ),
           ],

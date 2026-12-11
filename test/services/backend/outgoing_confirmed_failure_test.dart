@@ -109,7 +109,7 @@ void main() {
     });
 
     for (final type in DioExceptionType.values) {
-      test('sent-only confirmation classifies Dio $type without mutation', () async {
+      test('sent-only confirmation classifies Dio $type and persists definitive rejection', () async {
         final pending = await fixture().message('temp-classify', chat, t0);
         await fixture().store.replaceMessage(
           pending.guid,
@@ -136,12 +136,14 @@ void main() {
           expect(result.error, 0);
           expect(pending.error, 0);
         }
-        expect((await fixture().store.messageById(pending.id!))!.error, 0);
+        final stored = (await fixture().store.messageById(pending.id!))!;
+        expect(stored.error, transport ? 0 : isNot(0));
+        expect(stored.isSent, isTrue, reason: 'the Apple bit is preserved; rejection is stored separately');
       });
     }
 
     for (final evidence in ['pending', 'unknown', 'unmatched', 'apple-error', 'incoming', 'temporary']) {
-      test('typed transport failure does not suppress $evidence', () async {
+      test('typed transport failure never invents success with $evidence', () async {
         final pending = await fixture().message('temp-negative', chat, t0);
         if (evidence == 'unmatched') {
           final other = await fixture().message('real-unrelated', chat, t0 + 1);
@@ -162,11 +164,17 @@ void main() {
             await fixture().db.write((tx) => tx.execute('UPDATE messages SET is_from_me = 0 WHERE id = ?', [pending.id]));
           }
         }
-        await handler.debugFinalizeOutgoingFailure(chat, pending, pending.guid!, DioException(
+        final result = await handler.debugFinalizeOutgoingFailure(chat, pending, pending.guid!, DioException(
           requestOptions: RequestOptions(path: '/message/text'),
           type: DioExceptionType.connectionError,
         ));
-        expect(notifications.failed, [chat.guid]);
+        expect(notifications.failed, evidence == 'apple-error' ? [chat.guid] : isEmpty);
+        expect(result.hasSendSuccess, isFalse);
+        if (evidence == 'pending' || evidence == 'unknown') {
+          final persisted = (await fixture().store.messageById(pending.id!))!;
+          expect(persisted.guid, 'real-negative');
+          expect(persisted.isSendUnconfirmed, isTrue);
+        }
         if (evidence == 'apple-error') {
           expect((await fixture().store.messageById(pending.id!))!.error, 1001);
         }

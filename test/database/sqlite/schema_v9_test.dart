@@ -32,7 +32,7 @@ void main() {
 
       var db = Db.file(file);
       try {
-        expect((await db.select('PRAGMA user_version')).single.values.single, 9);
+        expect((await db.select('PRAGMA user_version')).single.values.single, 12);
         expect((await db.select('PRAGMA table_info(messages)')).where((r) => r['name'] == 'is_sent'), hasLength(1));
         final after = await db.select('SELECT * FROM messages ORDER BY id');
         final expected = [

@@ -1,6 +1,7 @@
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/env.dart';
 import 'package:bluebubbles/services/backend/actions/send_message_actions.dart';
+import 'package:bluebubbles/services/backend/notification_reply.dart';
 import 'package:bluebubbles/services/isolates/global_isolate.dart';
 import 'package:get_it/get_it.dart';
 
@@ -34,11 +35,13 @@ class SendMessageInterface {
     int? partIndex,
     bool? ddScan,
     Map<String, dynamic>? chatLookup,
+    NotificationReply? durableReply,
   }) async {
     final data = {
       'chatGuid': chatGuid,
       'tempGuid': tempGuid,
       'message': message,
+      if (durableReply != null) 'durableReply': durableReply.toWire(),
       'method': method,
       'effectId': effectId,
       'subject': subject,

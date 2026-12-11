@@ -31,12 +31,39 @@ object DartWorkManager {
     private const val PAYLOAD_DIR = "bluebubbles_worker_payloads"
     private const val PAYLOAD_TTL_MS = 24 * 60 * 60 * 1000L
 
+    /** Hold the receiver open until WorkManager commits this immutable inline input. */
+    fun enqueueReply(context: Context, envelope: Map<String, Any>, onCommit: (Boolean) -> Unit) {
+        val committed = try {
+            val work = buildRequest(ReplyHandoff.workInput(envelope))
+            WorkManager.getInstance(context).enqueue(work).result
+        } catch (e: Exception) {
+            PersistentLog.e(context, Constants.logTag, "Could not enqueue notification reply", e)
+            onCommit(false)
+            return
+        }
+        committed.addListener({
+            val succeeded = try {
+                committed.get()
+                true
+            } catch (e: Exception) {
+                PersistentLog.e(context, Constants.logTag, "Notification reply enqueue did not commit", e)
+                false
+            }
+            onCommit(succeeded)
+        }, { it.run() })
+    }
+
     /// [callback] receives whether the Dart work actually SUCCEEDED. Callers must not
     /// treat completion as success: WorkManager also reaches a finished state on FAILED
     /// and CANCELLED, which is exactly what happens when a cold engine boot fails while
     /// the app is killed. Reporting those as success makes the UI claim work was done
     /// that never happened (e.g. a notification reply that was never sent).
     fun createWorker(context: Context, method: String, arguments: HashMap<String, Any?>, callback: (Boolean) -> (Unit)) {
+        // FCM, sockets and other generic callers cannot mint notification-reply work.
+        if (method == ReplyHandoff.METHOD) {
+            callback(false)
+            return
+        }
         PersistentLog.d(context, Constants.logTag, "Creating new ${Constants.dartWorkerTag} for method $method")
         val gson = GsonBuilder()
             .setObjectToNumberStrategy(ToNumberPolicy.LONG_OR_DOUBLE)
@@ -52,16 +79,7 @@ object DartWorkManager {
             return
         }
 
-        val work = OneTimeWorkRequest.Builder(DartWorker::class.java)
-            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-            // Retries redeliver dropped events (e.g. notifications). Exponential from the
-            // 10s minimum (~10s/20s/40s/80s/160s) so the retry window spans ~5 minutes —
-            // long enough to outlast a memory-pressure spike that makes cold engine boots
-            // fail repeatedly, while the first retry still lands within seconds.
-            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, WorkRequest.MIN_BACKOFF_MILLIS, TimeUnit.MILLISECONDS)
-            .setInputData(inputData)
-            .addTag(Constants.dartWorkerTag)
-            .build()
+        val work = buildRequest(inputData)
         WorkManager.getInstance(context).enqueue(work)
 
         // Observe when the worker is finished and run the provided callback.
@@ -101,6 +119,18 @@ object DartWorkManager {
             }
         }
     }
+
+    private fun buildRequest(inputData: Data): OneTimeWorkRequest =
+        OneTimeWorkRequest.Builder(DartWorker::class.java)
+            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+            // Retries redeliver dropped events (e.g. notifications). Exponential from the
+            // 10s minimum (~10s/20s/40s/80s/160s) so the retry window spans ~5 minutes —
+            // long enough to outlast a memory-pressure spike that makes cold engine boots
+            // fail repeatedly, while the first retry still lands within seconds.
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, WorkRequest.MIN_BACKOFF_MILLIS, TimeUnit.MILLISECONDS)
+            .setInputData(inputData)
+            .addTag(Constants.dartWorkerTag)
+            .build()
 
     /// Puts [json] straight into the work's input data when it comfortably fits, and spills it
     /// to disk otherwise. The worker reads back whichever key is present.

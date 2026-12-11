@@ -61,6 +61,7 @@ extension ClientMessageErrorExtension on ClientMessageError {
     ClientMessageError.editFailed: 10006,
     ClientMessageError.unsendFailed: 10007,
     ClientMessageError.userCanceled: 10008,
+    ClientMessageError.confirmationUnavailable: 10009,
   };
 
   static const friendlyTitles = {
@@ -72,6 +73,7 @@ extension ClientMessageErrorExtension on ClientMessageError {
     ClientMessageError.editFailed: "Edit Failed",
     ClientMessageError.unsendFailed: "Unsend Failed",
     ClientMessageError.userCanceled: "Manually Canceled",
+    ClientMessageError.confirmationUnavailable: "Send not confirmed",
   };
 
   int get code => codes[this]!;

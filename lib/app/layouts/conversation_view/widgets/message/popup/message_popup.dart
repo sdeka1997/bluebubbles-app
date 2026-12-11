@@ -52,6 +52,7 @@ class MessagePopup extends StatefulWidget {
   final MessagePopupServerDetails serverDetails;
   final Function([String? type, int? part]) sendTapback;
   final BuildContext? Function() widthContext;
+  final FocusNode? priorFocus;
 
   const MessagePopup({
     super.key,
@@ -64,6 +65,7 @@ class MessagePopup extends StatefulWidget {
     required this.serverDetails,
     required this.sendTapback,
     required this.widthContext,
+    required this.priorFocus,
   });
 
   @override
@@ -545,6 +547,7 @@ class _MessagePopupState extends State<MessagePopup> with SingleTickerProviderSt
     return MessagePopupActionContext(
       context: context,
       widthContext: widthContext,
+      priorFocus: widget.priorFocus,
       cvController: cvController,
       messageState: widget.controller,
       message: message,

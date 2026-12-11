@@ -2,11 +2,14 @@ import 'dart:async';
 
 import 'package:audio_waveforms/audio_waveforms.dart';
 import 'package:bluebubbles/app/components/custom_text_editing_controllers.dart';
+import 'package:bluebubbles/app/components/mention_text_projection.dart';
 import 'package:bluebubbles/app/wrappers/stateful_boilerplate.dart';
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/database/store/messaging_store.dart';
 import 'package:bluebubbles/services/backend/interfaces/prefs_interface.dart';
+import 'package:bluebubbles/services/network/api/message_api.dart';
 import 'package:bluebubbles/services/services.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_keyboard_visibility/flutter_keyboard_visibility.dart';
 import 'package:get/get.dart';
@@ -17,10 +20,79 @@ import 'package:bluebubbles/models/models.dart' show MessageReplyContext;
 import 'package:unicode_emojis/unicode_emojis.dart';
 
 class MessageEditEntry {
+  MessageEditEntry({
+    required this.message,
+    required this.part,
+    required List<Mentionable> participants,
+    required this.mentionSession,
+  }) {
+    originalText = part.text ?? '';
+    originalMentions = [
+      for (final m in part.mentions) Mention(range: List.of(m.range), mentionedAddress: m.mentionedAddress),
+    ];
+    if (mentionSession != null) {
+      const marker = MentionTextEditingController.escapingChar;
+      final tokens = <Mentionable>[];
+      try {
+        final encoded = seedMentionText(originalText, originalMentions, marker, (label, address) {
+          tokens.add(Mentionable(handle: Handle(address: address))..customDisplayName = label);
+          return tokens.length - 1;
+        });
+        candidates.addAll(participants.map((p) => Mentionable(handle: p.handle)));
+        tokens.addAll(candidates);
+        controller = MentionTextEditingController(text: encoded, focusNode: focus, mentionables: tokens);
+      } on FormatException {
+        // Cannot safely round-trip this body. Don't flatten its attributes.
+        controller = SpellCheckTextEditingController(text: originalText, focusNode: focus);
+      }
+    } else {
+      controller = SpellCheckTextEditingController(text: originalText, focusNode: focus);
+    }
+    original = project();
+  }
+
   final Message message;
   final MessagePart part;
-  final SpellCheckTextEditingController controller;
-  const MessageEditEntry({required this.message, required this.part, required this.controller});
+  final MentionEditSession? mentionSession;
+  final FocusNode focus = FocusNode();
+  final candidates = <Mentionable>[];
+  final busy = false.obs;
+  final error = RxnString();
+  late final SpellCheckTextEditingController controller;
+  late final AttributedBody original;
+  late final String originalText;
+  late final List<Mention> originalMentions;
+
+  AttributedBody project() {
+    final editor = controller;
+    if (editor is! MentionTextEditingController) return AttributedBody(string: editor.text, runs: []);
+    const marker = MentionTextEditingController.escapingChar;
+    if (editor.text.replaceAll(MentionTextEditingController.escapingRegex, '').contains(marker)) {
+      throw const FormatException('Incomplete mention token');
+    }
+    return projectMentionText(
+      editor.text,
+      marker,
+      editor.mentionables.length,
+      (index) => editor.mentionables[index].displayName,
+      (index) => editor.mentionables[index].address,
+      part.part,
+    );
+  }
+
+  bool matchesSource(MessagePart? current) {
+    if (current == null || current.text != originalText || current.mentions.length != originalMentions.length) return false;
+    for (var i = 0; i < originalMentions.length; i++) {
+      if (current.mentions[i].mentionedAddress != originalMentions[i].mentionedAddress ||
+          !listEquals(current.mentions[i].range, originalMentions[i].range)) return false;
+    }
+    return true;
+  }
+
+  void dispose() {
+    controller.dispose();
+    focus.dispose();
+  }
 }
 
 ConversationViewController cvc(Chat chat, {String? tag}) =>
@@ -53,6 +125,119 @@ class ConversationViewController extends StatefulController with GetSingleTicker
   final RxBool inSelectMode = false.obs;
   final RxList<Message> selected = <Message>[].obs;
   final RxList<MessageEditEntry> editing = <MessageEditEntry>[].obs;
+
+  // Off unless this build explicitly opts in. A current server/helper
+  // capability response is still required for each new rich edit draft.
+  static const _buildEnablesMentionEdit = bool.fromEnvironment('BLUEBUBBLES_ENABLE_MENTION_EDIT');
+  @visibleForTesting
+  bool debugEnableMentionEditProbe = false;
+  int _editIntent = 0;
+  bool _editAdmissionClosed = false;
+
+  Future<MessageEditEntry?> beginMessageEdit(
+    Message message,
+    MessagePart part, {
+    required bool Function() isCurrent,
+    bool requestFocus = false,
+    Future<void>? popupClosed,
+    FocusNode? priorFocus,
+  }) async {
+    if (_editAdmissionClosed || !isCurrent()) return null;
+    final intent = ++_editIntent;
+    final existing = editing.firstWhereOrNull((e) => e.message.guid == message.guid && e.part.part == part.part);
+    final shouldProbe = existing == null &&
+        (_buildEnablesMentionEdit || debugEnableMentionEditProbe) &&
+        chat.isIMessage &&
+        SettingsSvc.settings.enablePrivateAPI.value;
+    MentionEditSession? mentionSession;
+    if (shouldProbe || popupClosed != null) {
+      final edits = editing.toList();
+      final editors = [textController, subjectTextController, ...edits.map((entry) => entry.controller)];
+      final drafts = editors.map((editor) => editor.text).toList();
+      final manager = FocusManager.instance;
+      final initial = manager.primaryFocus;
+      final initialOwnsFocus = popupClosed != null
+          ? initial == priorFocus
+          : initial == focusNode || initial == subjectFocusNode || edits.any((entry) => entry.focus == initial);
+      var owner = initialOwnsFocus ? initial : null;
+      var newerWork = false;
+      void watchText() {
+        for (var i = 0; i < editors.length; i++) {
+          newerWork |= editors[i].text != drafts[i];
+        }
+      }
+
+      void watchFocus() {
+        // The route may temporarily own focus while closing. Only the
+        // nominated editor can be restored without superseding this Edit.
+        final primary = manager.primaryFocus;
+        if (owner != null) {
+          newerWork |= primary != owner;
+        } else if (primary == priorFocus) {
+          owner = primary;
+        } else if (primary != null && primary is! FocusScopeNode) {
+          newerWork = true;
+        }
+      }
+
+      if (requestFocus) {
+        for (final editor in editors) {
+          editor.addListener(watchText);
+        }
+        manager.addListener(watchFocus);
+      }
+      try {
+        if (shouldProbe) mentionSession = await HttpSvc.message.probeMentionEditCapability();
+        // The popup is a live copy of the bubble. Even ordinary Edit must
+        // wait for its removal before mounting or focusing the inline editor.
+        if (popupClosed != null && !newerWork) await popupClosed;
+      } finally {
+        if (requestFocus) {
+          manager.removeListener(watchFocus);
+          for (final editor in editors) {
+            editor.removeListener(watchText);
+          }
+        }
+      }
+      if (newerWork) return null;
+    }
+    if (intent != _editIntent || _editAdmissionClosed || !isCurrent()) return null;
+    if (existing != null) {
+      if (requestFocus) existing.focus.requestFocus();
+      return existing;
+    }
+    final entry = MessageEditEntry(
+      message: message,
+      part: part,
+      participants: mentionSession == null ? const [] : mentionables,
+      mentionSession: mentionSession,
+    );
+    editing.add(entry);
+    if (requestFocus) entry.focus.requestFocus();
+    return entry;
+  }
+
+  void finishMessageEdit(MessageEditEntry entry) {
+    if (!editing.remove(entry)) return;
+    // Finishing an editor supersedes any pending attempt to open another one.
+    ++_editIntent;
+    (editing.lastOrNull?.focus ?? lastFocusedNode).requestFocus();
+    _disposeEditEntriesAfterFrame([entry]);
+  }
+
+  void _disposeEditEntriesAfterFrame(List<MessageEditEntry> entries) {
+    if (entries.isEmpty) return;
+    // Let EditableText detach before disposal; post-frame callbacks alone do
+    // not request a frame when the scheduler is idle.
+    final binding = WidgetsBinding.instance;
+    binding.addPostFrameCallback((_) {
+      for (final entry in entries) {
+        entry.dispose();
+      }
+    });
+    binding.ensureVisualUpdate();
+  }
+
   final GlobalKey focusInfoKey = GlobalKey();
   final GlobalKey typingInfoKey = GlobalKey();
   final RxBool recipientNotifsSilenced = false.obs;
@@ -206,6 +391,7 @@ class ConversationViewController extends StatefulController with GetSingleTicker
 
   @override
   void onClose() {
+    _editAdmissionClosed = true;
     // The keyboard stream is app-wide: left open, it keeps every closed chat's
     // controller (and all it cached while scrolling) alive.
     _keyboardSubscription?.cancel();
@@ -229,6 +415,9 @@ class ConversationViewController extends StatefulController with GetSingleTicker
     subjectFocusNode.dispose();
     textController.dispose();
     subjectTextController.dispose();
+    final entries = editing.toList();
+    editing.clear();
+    _disposeEditEntriesAfterFrame(entries);
     super.onClose();
   }
 

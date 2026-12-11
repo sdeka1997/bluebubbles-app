@@ -167,12 +167,24 @@ class Db implements DbReader {
     }
   }
 
-  Future<T> _writeWithRetry<T>(Future<T> Function(WriteTx tx) fn, {bool rejectPendingRegroup = false}) async {
+  /// Persist a send outcome or notification reply claim without consuming
+  /// existing chat regroup work. Only for writes that cannot change filing.
+  Future<T> writeSendOutcome<T>(Future<T> Function(WriteTx tx) fn) {
+    if (_currentTx != null) throw StateError('Send outcome requires its own transaction');
+    return _writeWithRetry(fn, leaveRegroupPending: true);
+  }
+
+  Future<T> _writeWithRetry<T>(Future<T> Function(WriteTx tx) fn, {
+    bool rejectPendingRegroup = false,
+    bool leaveRegroupPending = false,
+  }) async {
+    Future<T> attempt() => _writeOnce(fn, rejectPendingRegroup: rejectPendingRegroup,
+        leaveRegroupPending: leaveRegroupPending);
     try {
-      return await _writeOnce(fn, rejectPendingRegroup: rejectPendingRegroup);
+      return await attempt();
     } on SqliteException catch (e) {
       if (!isBusy(e)) rethrow;
-      return await _writeOnce(fn, rejectPendingRegroup: rejectPendingRegroup);
+      return await attempt();
     }
   }
 
@@ -184,6 +196,7 @@ class Db implements DbReader {
     Future<T> Function(WriteTx tx) fn, {
     File? recoveryBackup,
     bool rejectPendingRegroup = false,
+    bool leaveRegroupPending = false,
   }) {
     return database.exclusively(() async {
       if (recoveryBackup != null) {
@@ -200,8 +213,15 @@ class Db implements DbReader {
             final result = await fn(tx);
             if (rejectPendingRegroup) {
               await _requireNoPendingRegroup(tx);
-            } else {
-              await ChatRepo(tx).regroupIfPending(tx);
+            } else if (!leaveRegroupPending) {
+              final chats = ChatRepo(tx);
+              await chats.regroupIfPending(tx);
+              // SQLite's update hook includes messages displaced by filing
+              // triggers. Scope this check to changed rows, not all authority.
+              final messageIds = _collector.changedRows('messages');
+              if (recoveryBackup == null && messageIds.isNotEmpty) {
+                await chats.retireDisplacedUnread(tx, messageIds);
+              }
             }
             return result;
           }, zoneValues: {_zoneKey: tx});
@@ -371,6 +391,8 @@ class _ChangeCollector {
     if (update.tableName == 'storage_meta') return;
     _pending?.putIfAbsent(update.tableName, () => {}).add(update.rowId);
   }
+
+  Set<int> changedRows(String table) => _pending?[table] ?? const {};
 
   void begin() => _pending = {};
 

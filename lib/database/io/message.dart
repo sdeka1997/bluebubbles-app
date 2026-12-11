@@ -106,10 +106,13 @@ class Message {
   /// Apple send evidence; null means the server did not supply it.
   bool? isSent;
 
+  bool get isSendUnconfirmed => error == ClientMessageError.confirmationUnavailable.code;
+
   MessageSendStatus get sendStatus {
     if (isFromMe != true) return MessageSendStatus.received;
     if (dateRead != null) return MessageSendStatus.read;
     if (isDelivered) return MessageSendStatus.delivered;
+    if (isSendUnconfirmed) return MessageSendStatus.unknown;
     if (error != 0) return MessageSendStatus.failed;
     if (isSent == true) return MessageSendStatus.sent;
     if (isSent == false || (guid?.startsWith("temp") ?? false)) return MessageSendStatus.pending;
@@ -838,7 +841,10 @@ class Message {
   static void _reconcileSendEvidence(Message stored, Message incoming) {
     final sameAttempt = incoming.guid == null || stored.guid == incoming.guid;
     if (sameAttempt) {
-      final strongerStored = stored.hasNewerSendEvidenceThan(incoming);
+      final tempSentWithoutReceipt = incoming.isSendUnconfirmed &&
+          (stored.guid?.startsWith('temp-') ?? false) && stored.isSent == true &&
+          stored.error == 0 && !stored.isDelivered && stored.dateRead == null;
+      final strongerStored = !tempSentWithoutReceipt && stored.hasNewerSendEvidenceThan(incoming);
       if (strongerStored) {
         incoming.isSent = stored.isSent;
         incoming.error = stored.error;
@@ -1068,9 +1074,12 @@ class Message {
   /// Apple dateCreated is message creation, not a revision of send status.
   /// For one real GUID evidence only advances; a new temporary GUID is the
   /// explicit attempt/reset boundary. Content/edit ordering stays separate.
-  int get _sendEvidenceRank {
+  num get _sendEvidenceRank {
     if (dateRead != null) return 5;
     if (isDelivered || dateDelivered != null) return 4;
+    // A lost response must not outrank authoritative Sent evidence. Keep it
+    // above sparse pending echoes for the same GUID.
+    if (isSendUnconfirmed) return 1.5;
     if (error != 0) return 3;
     if (isSent == true) return 2;
     if (isSent == false) return 1;

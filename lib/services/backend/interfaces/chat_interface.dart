@@ -147,6 +147,8 @@ class ChatInterface {
     required Map<String, dynamic> chatData,
     required Map<String, dynamic> latestMessageData,
     required bool checkForMessageText,
+    String? liveOriginGuid,
+    DateTime? chatReadAt,
   }) async {
     final data = {
       'messageData': messageData,
@@ -154,6 +156,8 @@ class ChatInterface {
       'chatData': chatData,
       'latestMessageData': latestMessageData,
       'checkForMessageText': checkForMessageText,
+      'liveOriginGuid': liveOriginGuid,
+      'chatReadAtUs': chatReadAt?.microsecondsSinceEpoch,
     };
 
     late Map<String, dynamic> result;
@@ -166,6 +170,16 @@ class ChatInterface {
 
     final messageId = result['messageId'] as int?;
     final isNewer = result['isNewer'] as bool? ?? false;
+
+    final liveMessage = result['liveMessage'] as Message?;
+    if (liveMessage != null) {
+      return MessageSaveResult(liveMessage, isNewer,
+          unreadGeneration: result['unreadGeneration'] as String?, liveOwner: result['liveOwner'] as Chat);
+    }
+    if (result['alreadyStored'] == true) {
+      // The update path performs its own lookup; no live insert was committed.
+      return MessageSaveResult(Message.fromMap(messageData), false, alreadyStored: true);
+    }
 
     Message? message;
     if (messageId != null) {
@@ -189,6 +203,9 @@ class ChatInterface {
 
     // Last resort: keep pipeline moving and let downstream save/reload logic
     // reconcile this object without crashing on a null force-unwrap.
+    if (message == null && liveOriginGuid != null) {
+      throw StateError('Live arrival did not resolve to a stored message');
+    }
     message ??= Message.fromMap(messageData);
 
     return MessageSaveResult(message, isNewer);

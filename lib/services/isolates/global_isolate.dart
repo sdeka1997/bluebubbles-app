@@ -684,7 +684,7 @@ class GlobalIsolate {
           IsolateRequestType.sendTextMessage ||
           IsolateRequestType.sendMultipartMessage ||
           IsolateRequestType.sendAttachmentMessage ||
-          IsolateRequestType.sendTapback => SendTransportFailure.isNoResponseTransport(e),
+          IsolateRequestType.sendTapback => e is SendTransportFailure || SendTransportFailure.isNoResponseTransport(e),
           _ => false,
         };
         sendPort.send(IsolateResponse.error(

@@ -81,9 +81,9 @@ void main() {
     final worker = File(
       'android/app/src/main/kotlin/com/bluebubbles/messaging/services/backend_ui_interop/DartWorker.kt',
     ).readAsStringSync();
-    expect(worker, contains('if (method == "ArchiveChat" && result is Result.Success)'));
-    expect(worker, contains('it.notification.extras.getString("messageGuid") == messageGuid'));
-    expect(worker, contains('it.notification.extras.getString("chatGuid") == chatGuid'));
+    expect(worker, contains('if (result is Result.Success && (method == "ArchiveChat" || method == "MarkChatRead"))'));
+    expect(worker, contains('extras.getString("messageGuid") == messageGuid'));
+    expect(worker, contains('extras.getString("chatGuid") == chatGuid'));
   });
 
   test('Android drawer and wearable expose reply, read, archive, not reactions', () {

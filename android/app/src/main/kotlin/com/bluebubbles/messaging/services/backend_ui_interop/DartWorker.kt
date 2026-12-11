@@ -58,6 +58,8 @@ class DartWorker(context: Context, workerParams: WorkerParameters): ListenableWo
         // Single lock guarding all [workerEngine] state transitions (init, use-selection,
         // and destroy) — split locks here previously allowed destroy/init races.
         var engineReady = Mutex()
+        // Main-thread only. A timeout/cancellation is not proof that Dart finished.
+        private val inFlightReplyCallbacks = mutableSetOf<Any>()
 
         // Number of times a worker is re-enqueued after a transient failure before giving up.
         // The FCM payload lives in the work's input data, so each retry re-delivers the event.
@@ -75,8 +77,8 @@ class DartWorker(context: Context, workerParams: WorkerParameters): ListenableWo
     /// Returning failure() drops the event permanently — retry with a cap instead.
     /// Every decision is persisted via PersistentLog so failures survive logcat rollover.
     private fun retryOrFail(method: String, reason: String): Result {
-        return if (runAttemptCount < MAX_RETRY_ATTEMPTS) {
-            PersistentLog.w(applicationContext, Constants.logTag, "Retrying worker with method $method: $reason (attempt ${runAttemptCount + 1} of $MAX_RETRY_ATTEMPTS)")
+        return if (method == ReplyHandoff.METHOD || runAttemptCount < MAX_RETRY_ATTEMPTS) {
+            PersistentLog.w(applicationContext, Constants.logTag, "Retrying worker with method $method: $reason (attempt ${runAttemptCount + 1})")
             Result.retry()
         } else {
             PersistentLog.e(applicationContext, Constants.logTag, "Worker with method $method failed after $MAX_RETRY_ATTEMPTS retries — giving up ($reason)")
@@ -90,6 +92,15 @@ class DartWorker(context: Context, workerParams: WorkerParameters): ListenableWo
             if (method == null) {
                 PersistentLog.e(applicationContext, Constants.logTag, "Worker started without a method — dropping")
                 return@future Result.failure()
+            }
+
+            if (method == ReplyHandoff.METHOD) {
+                val payload = ReplyHandoff.workerPayload(inputData, id)
+                if (payload == null) {
+                    PersistentLog.w(applicationContext, Constants.logTag, "Ignoring unsupported notification reply work")
+                    return@future Result.failure()
+                }
+                return@future runWork(method, payload)
             }
 
             // Payloads too large for WorkManager's 10 KB Data cap are spilled to a file by
@@ -114,25 +125,20 @@ class DartWorker(context: Context, workerParams: WorkerParameters): ListenableWo
                 return@future Result.failure()
             }
 
-            val result = runWork(method, data)
-            if (method == "ArchiveChat" && result is Result.Success) {
+            val payload = try {
+                val gson = GsonBuilder().setObjectToNumberStrategy(ToNumberPolicy.LONG_OR_DOUBLE).create()
+                gson.fromJson<HashMap<String, Any?>>(data,
+                    TypeToken.getParameterized(HashMap::class.java, String::class.java, Any::class.java).type)
+            } catch (e: Exception) {
+                return@future retryOrFail(method, "could not decode worker arguments")
+            }
+            val result = runWork(method, payload)
+            if (result is Result.Success && (method == "ArchiveChat" || method == "MarkChatRead")) {
                 try {
-                    val payload = com.google.gson.JsonParser.parseString(data).asJsonObject
-                    val notificationId = payload.get("notificationId").asInt
-                    val chatGuid = payload.get("chatGuid").asString
-                    val messageGuid = payload.get("messageGuid").asString
-                    val tag = payload.get("tag").takeUnless { it == null || it.isJsonNull }?.asString
-                    val manager = applicationContext.getSystemService(NotificationManager::class.java)
-                    // A newer arrival must not be dismissed by an older archive job.
-                    val matching = manager.activeNotifications.any {
-                        it.id == notificationId && it.tag == tag &&
-                            it.notification.extras.getString("chatGuid") == chatGuid &&
-                            it.notification.extras.getString("messageGuid") == messageGuid
-                    }
-                    if (matching) DeleteNotificationHandler().deleteNotification(applicationContext, notificationId, tag)
+                    dismissAcknowledgedNotification(method, payload)
                 } catch (e: Exception) {
                     PersistentLog.e(applicationContext, Constants.logTag,
-                        "Archived chat but could not dismiss notification; retaining it", e)
+                        "$method succeeded but could not dismiss its notification", e)
                 }
             }
             // A retry re-runs this same worker and re-reads the payload, so the spill file
@@ -142,10 +148,37 @@ class DartWorker(context: Context, workerParams: WorkerParameters): ListenableWo
         }
     }
 
-    private suspend fun runWork(method: String, data: String): Result {
-        val gson = GsonBuilder()
-                .setObjectToNumberStrategy(ToNumberPolicy.LONG_OR_DOUBLE)
-                .create()
+    // startWork runs on Main. Do not suspend between checking the active
+    // presentation and cancelling it: posting and legacy redraw also run on Main.
+    private fun dismissAcknowledgedNotification(method: String, payload: Map<String, Any?>) {
+        val rawId = payload["notificationId"] as? Long ?: return // Gson LONG_OR_DOUBLE
+        val notificationId = rawId.toInt().takeIf { it.toLong() == rawId } ?: return
+        val chatGuid = (payload["chatGuid"] as? String)?.takeIf { it.isNotEmpty() } ?: return
+        val messageGuid = (payload["messageGuid"] as? String)?.takeIf { it.isNotEmpty() } ?: return
+        val tag = payload["tag"] as? String
+        val isRead = method == "MarkChatRead"
+        val generation = payload["unreadGeneration"] as? String
+        val presentation = payload["readPresentation"] as? String
+        if (isRead && (tag.isNullOrBlank() || generation.isNullOrBlank() || presentation.isNullOrBlank())) return
+
+        val manager = applicationContext.getSystemService(NotificationManager::class.java)
+        val matching = manager.activeNotifications.any {
+            val extras = it.notification.extras
+            it.id == notificationId && it.tag == tag && extras.getString("chatGuid") == chatGuid &&
+                extras.getString("messageGuid") == messageGuid && (!isRead ||
+                    (extras.getString("unreadGeneration") == generation &&
+                        extras.getString("readPresentation") == presentation))
+        }
+        if (matching) DeleteNotificationHandler().deleteNotification(applicationContext, notificationId, tag)
+    }
+
+    private suspend fun runWork(method: String, payload: Map<String, Any?>): Result {
+        val isReply = method == ReplyHandoff.METHOD
+        var replyPin: Any? = null
+        fun callbackFinished() {
+            replyPin?.let { inFlightReplyCallbacks.remove(it) }
+            closeEngineIfNeeded()
+        }
 
         // Initialize AND select the engine under the same lock so a concurrent
         // cleanup can't destroy the engine between init and selection.
@@ -174,6 +207,9 @@ class DartWorker(context: Context, workerParams: WorkerParameters): ListenableWo
                         initNewEngine()
                     }
                 }
+                if (isReply && !useMainEngine && workerEngine != null) {
+                    replyPin = Any().also { inFlightReplyCallbacks.add(it) }
+                }
                 if (useMainEngine) mainEngine else workerEngine
             }
         } catch (e: Exception) {
@@ -191,27 +227,30 @@ class DartWorker(context: Context, workerParams: WorkerParameters): ListenableWo
             PersistentLog.d(applicationContext, Constants.logTag, "Invoking method channel...")
             val callResult = withTimeoutOrNull(120_000L) {
                 suspendCancellableCoroutine { cont ->
-                    MethodChannel(engineToUse.dartExecutor.binaryMessenger, Constants.methodChannel).invokeMethod(method, gson.fromJson(data, TypeToken.getParameterized(HashMap::class.java, String::class.java, Any::class.java).type), object : MethodChannel.Result {
+                    MethodChannel(engineToUse.dartExecutor.binaryMessenger, Constants.methodChannel).invokeMethod(method, payload, object : MethodChannel.Result {
                         override fun success(result: Any?) {
                             // A handler that returns false is asking to be retried (see
                             // MethodChannelService._callHandler). That is still a *successful*
                             // method-channel call, so it arrives here rather than in error() —
                             // ignoring the value silently converted every "retry me" into
                             // "done", permanently dropping the event.
-                            if (result == false) {
+                            if (result == false || ((isReply || method == "MarkChatRead") && result != true)) {
                                 PersistentLog.w(applicationContext, Constants.logTag, "Worker with method $method asked to be retried")
                                 if (cont.isActive) cont.resume(retryOrFail(method, "Dart requested a retry"))
                             } else {
                                 PersistentLog.d(applicationContext, Constants.logTag, "Worker with method $method completed successfully")
                                 if (cont.isActive) cont.resume(Result.success())
                             }
-                            closeEngineIfNeeded()
+                            callbackFinished()
                         }
 
                         override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
                             PersistentLog.e(applicationContext, Constants.logTag, "Worker with method $method failed! ($errorCode: $errorMessage)")
-                            if (cont.isActive) cont.resume(retryOrFail(method, "Dart returned error $errorCode: $errorMessage"))
-                            closeEngineIfNeeded()
+                            if (cont.isActive) cont.resume(
+                                if (isReply && errorCode == "reply-not-confirmed") Result.failure()
+                                else retryOrFail(method, "Dart returned error $errorCode: $errorMessage")
+                            )
+                            callbackFinished()
                         }
 
                         override fun notImplemented() {
@@ -219,7 +258,7 @@ class DartWorker(context: Context, workerParams: WorkerParameters): ListenableWo
                             // method-call handler yet (engine still starting up), so treat it as transient.
                             PersistentLog.e(applicationContext, Constants.logTag, "Worker with method $method not implemented on Dart side")
                             if (cont.isActive) cont.resume(retryOrFail(method, "method not implemented on Dart side"))
-                            closeEngineIfNeeded()
+                            callbackFinished()
                         }
                     })
                 }
@@ -227,7 +266,7 @@ class DartWorker(context: Context, workerParams: WorkerParameters): ListenableWo
 
             if (callResult == null) {
                 PersistentLog.e(applicationContext, Constants.logTag, "Method $method invocation timed out after 120s")
-                closeEngineIfNeeded()
+                if (!isReply) closeEngineIfNeeded()
                 return retryOrFail(method, "method invocation timed out after 120s")
             }
 
@@ -297,6 +336,7 @@ class DartWorker(context: Context, workerParams: WorkerParameters): ListenableWo
             // behavior) let it fire after the lock was released, racing a new init and
             // potentially destroying or orphaning a freshly created engine.
             engineReady.withLock {
+                if (inFlightReplyCallbacks.isNotEmpty()) return@withLock
                 if (workerEngine == null) {
                     PersistentLog.d(applicationContext, Constants.logTag, "Engine already destroyed by another worker")
                     return@withLock

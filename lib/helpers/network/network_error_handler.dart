@@ -2,7 +2,7 @@ import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/helpers/helpers.dart';
 import 'package:dio/dio.dart';
 
-/// A send's typed no-response Dio failure, after crossing the isolate boundary.
+/// A send whose transport did not provide a usable confirmation.
 /// The reply carries only the category and a display string, not a Dio object.
 class SendTransportFailure implements Exception {
   const SendTransportFailure(this.message);

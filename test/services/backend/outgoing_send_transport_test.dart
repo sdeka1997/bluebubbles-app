@@ -1,3 +1,5 @@
+import 'package:bluebubbles/services/backend/actions/send_message_actions.dart';
+import 'package:bluebubbles/helpers/network/network_error_handler.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui';
@@ -107,10 +109,10 @@ void main() {
             ..headers.contentType = ContentType.json
             ..write('{"status":500,"error":{"type":"timeout","message":"Failed to receive response from server."}}');
           await request.response.close();
-        } else if (mode == 'malformed') {
+        } else if (['malformed', 'missing-data', 'invalid-json'].contains(mode)) {
           request.response
             ..headers.contentType = ContentType.json
-            ..write('[]');
+            ..write(mode == 'missing-data' ? '{"data":null}' : (mode == 'invalid-json' ? '{' : '[]'));
           await request.response.close();
         }
         // Otherwise leave headers unsent to cause a real receive timeout in Dio.
@@ -136,6 +138,22 @@ void main() {
             .having((e) => e.response, 'HTTP response', isNull),
       );
     });
+
+    for (final body in ['missing-data', 'invalid-json']) {
+      test('an unreadable success response is not a rejection ($body)', () async {
+        final http = await _http(origin);
+        addTearDown(() async {
+          http.dio.close(force: true);
+          await GetIt.I.unregister<HttpService>();
+          await GetIt.I.unregister<SettingsService>();
+        });
+        await expectLater(
+          SendMessageActions.sendTextMessage({'chatGuid': 'chat', 'tempGuid': 'temp-bad-body', 'message': body}),
+          throwsA(isA<SendTransportFailure>()),
+        );
+        expect(requests, ['POST /api/v1/message/text']);
+      });
+    }
 
     for (final scenario in [
       'accepted before timeout',
@@ -177,14 +195,19 @@ void main() {
         expect(requests, ['POST /api/v1/message/text']);
         final result = await OutgoingMessageHandler().debugFinalizeOutgoingFailure(chat, pending, tempGuid, error);
         if (late) {
-          expect(result.error, isNot(0));
-          expect((await fixture().store.messageById(pending.id!))!.error, isNot(0));
-          expect(notifications.failed, [chat.guid]);
+          expect(notifications.failed, isEmpty, reason: 'no response is not a rejection');
+          expect(result.sendStatus, MessageSendStatus.unknown);
+          expect((await fixture().store.messageById(pending.id!))!.sendStatus, MessageSendStatus.unknown);
+          expect(await fixture().store.chatHasFailedMessages(chat.id!), isFalse);
+          // A sparse echo of the same attempt cannot erase uncertainty.
+          await fixture().store.replaceMessage(tempGuid, Message(guid: tempGuid, isFromMe: true, isSent: false));
+          expect((await fixture().store.messageById(pending.id!))!.isSendUnconfirmed, isTrue);
           await fixture().store.replaceMessage(tempGuid, accepted);
-        } else if (rejected || unknown) {
+        } else if (rejected) {
           expect(error, isA<String>());
           expect(notifications.failed, [chat.guid]);
         } else {
+          if (unknown) expect(error, isA<SendTransportFailure>());
           expect(notifications.failed, isEmpty);
           expect(result.guid, realGuid);
           expect(pending.error, 0);
@@ -192,10 +215,11 @@ void main() {
         final stored = (await fixture().store.messageById(pending.id!))!;
         expect(stored.guid, realGuid);
         expect(stored.isSent, isTrue);
-        expect(stored.error, 0);
+        expect(stored.error, rejected ? isNot(0) : 0);
+        expect(stored.sendStatus, rejected ? MessageSendStatus.failed : MessageSendStatus.sent);
         expect(stored.isDelivered, isFalse);
         expect(stored.dateRead, isNull);
-        expect(notifications.failed, late || rejected || unknown ? [chat.guid] : isEmpty);
+        expect(notifications.failed, rejected ? [chat.guid] : isEmpty);
         expect(requests, hasLength(1), reason: 'ambiguous send outcomes must not cause another POST');
       });
     }

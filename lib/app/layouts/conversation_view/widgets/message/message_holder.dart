@@ -133,14 +133,6 @@ class _MessageHolderState extends State<MessageHolder> with ThemeHelpers {
     }
   }
 
-  void completeEdit(String newEdit, int part) async {
-    widget.cvController.editing.removeWhere((e2) => e2.message.guid == message.guid! && e2.part.part == part);
-    if (newEdit.isNotEmpty && newEdit != controller.parts.firstWhere((element) => element.part == part).text) {
-      await service.editMessage(message, part, newEdit);
-    }
-    widget.cvController.lastFocusedNode.requestFocus();
-  }
-
   List<MessagePart> _collapseImageGalleryParts(List<MessagePart> parts) {
     if (!iOS) return parts;
     final collapsed = <MessagePart>[];
@@ -548,13 +540,11 @@ class _MessageHolderState extends State<MessageHolder> with ThemeHelpers {
                                                                                       child: editStuff == null
                                                                                           ? const SizedBox.shrink()
                                                                                           : MessageEditField(
-                                                                                              part: e.part,
-                                                                                              editController:
-                                                                                                  editStuff.controller,
-                                                                                              cvController:
-                                                                                                  widget.cvController,
-                                                                                              onComplete: completeEdit,
-                                                                                            ));
+                                                                                               key: ObjectKey(editStuff),
+                                                                                               entry: editStuff,
+                                                                                               messageState: controller,
+                                                                                               cvController: widget.cvController,
+                                                                                             ));
                                                                                 }),
                                                                             ],
                                                                           );

@@ -1,9 +1,36 @@
+import 'dart:async';
+
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/services/network/api/base_api.dart';
 import 'package:bluebubbles/services/services.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:get/get.dart' hide Response, FormData, MultipartFile;
+
+/// The connection that admitted a rich edit. This does not authorize the
+/// mutation; the server must still check its current helper when writing.
+class MentionEditSession {
+  MentionEditSession._(this._http, this._settings)
+    : _origin = _http.origin,
+      _originRevision = _http.originRevision,
+      _auth = _settings.guidAuthKey.value,
+      _address = _settings.serverAddress.value;
+
+  final HttpService _http;
+  final Settings _settings;
+  final String _origin;
+  final int _originRevision;
+  final String _auth;
+  final String _address;
+
+  bool get isCurrent =>
+      identical(_http, HttpSvc) &&
+      identical(_settings, SettingsSvc.settings) &&
+      _originRevision == _http.originRevision &&
+      _auth == _settings.guidAuthKey.value &&
+      _address == _settings.serverAddress.value &&
+      _origin == _http.origin;
+}
 
 class MessageApi {
   final BaseApi _svc;
@@ -135,8 +162,9 @@ class MessageApi {
     bool? ddScan,
     Map<String, dynamic>? chatLookup,
     CancelToken? cancelToken,
+    Future<void> Function(String origin, String auth, Map<String, String> headers)? beforeSinglePost,
   }) async {
-    return _svc.runApiGuarded(() async {
+    Future<Response> post() async {
       Map<String, dynamic> data = {
         "chatGuid": chatGuid,
         "tempGuid": tempGuid,
@@ -158,15 +186,41 @@ class MessageApi {
         data["ddScan"] = ddScan;
       }
 
-      final response = await _svc.dio.post(
-        "${_svc.apiRoot}/message/text",
-        queryParameters: _svc.buildQueryParams(),
+      final url = "${_svc.apiRoot}/message/text";
+      final query = _svc.buildQueryParams();
+      final dio = _svc.dio;
+      if (beforeSinglePost != null) {
+        // Construct this request before awaiting the claim. Dio's defaults can
+        // still hold removed custom headers, so replace rather than merge them.
+        final origin = _svc.origin;
+        final headers = Map<String, String>.of(_svc.headers);
+        final request = _sendOptions.copyWith(method: 'POST', followRedirects: false).compose(
+          dio.options,
+          url,
+          data: data,
+          cancelToken: cancelToken,
+        );
+        request.headers
+          ..clear()
+          ..addAll(headers);
+        request.queryParameters
+          ..clear()
+          ..addAll(query);
+        await beforeSinglePost(origin, query['guid'] as String, headers);
+        return _svc.returnSuccessOrError(await dio.fetch(request));
+      }
+      return _svc.returnSuccessOrError(await dio.post(
+        url,
+        queryParameters: query,
         data: data,
         options: _sendOptions,
         cancelToken: cancelToken,
-      );
-      return _svc.returnSuccessOrError(response);
-    });
+      ));
+    }
+
+    // The Cloudflare 502 guard may re-run its closure; this tracked send
+    // must issue at most one POST, even when transport reports ambiguity.
+    return beforeSinglePost == null ? _svc.runApiGuarded(post) : post();
   }
 
   /// Send an attachment. [chatGuid] specifies the chat, [tempGuid] specifies a
@@ -315,28 +369,101 @@ class MessageApi {
     });
   }
 
+  // Total editor-admission budget, not the normal write/connection timeout.
+  static const _mentionEditProbeBudget = Duration(milliseconds: 750);
+
+  /// Advisory only; the versioned write must still check its current helper.
+  Future<MentionEditSession?> probeMentionEditCapability() async {
+    final http = _svc;
+    // Browser adapters can follow redirects regardless of the Dio option.
+    if (kIsWeb || http is! HttpService) return null;
+    final cancelToken = CancelToken();
+    try {
+      final settings = SettingsSvc.settings;
+      final session = MentionEditSession._(http, settings);
+      final origin = Uri.parse(session._origin);
+      if (!{'http', 'https'}.contains(origin.scheme) || origin.origin != session._origin || session._auth.isEmpty) {
+        return null;
+      }
+      final query = http.buildQueryParams();
+      var sessionChanged = false;
+      final authChanges = settings.guidAuthKey.listen((_) => sessionChanged = true);
+      final addressChanges = settings.serverAddress.listen((_) => sessionChanged = true);
+      try {
+        final response = await http.dio.get(
+          '${session._origin}/api/v1/message/edit-with-mentions-v1/capability',
+          queryParameters: query,
+          options: Options(followRedirects: false, validateStatus: (status) => status == 200),
+          cancelToken: cancelToken,
+        ).timeout(_mentionEditProbeBudget);
+        if (sessionChanged ||
+            !session.isCurrent ||
+            response.statusCode != 200 ||
+            response.redirects.isNotEmpty ||
+            response.realUri.origin != session._origin) {
+          return null;
+        }
+        final body = response.data;
+        final data = body is Map ? body['data'] : null;
+        final version = data is Map ? data['editMentionsVersion'] : null;
+        return version is int && version == 1 ? session : null;
+      } finally {
+        unawaited(authChanges.cancel());
+        unawaited(addressChanges.cancel());
+      }
+    } catch (_) {
+      cancelToken.cancel();
+      return null;
+    }
+  }
+
   /// Edit a sent message
   Future<Response> edit(
     String selectedMessageGuid,
     String edit,
     String backwardsCompatText, {
     int? partIndex,
+    List<Run> editRuns = const [],
+    MentionEditSession? mentionSession,
     CancelToken? cancelToken,
   }) async {
-    return _svc.runApiGuarded(() async {
+    final mentionRanges = <Map<String, Object>>[
+      for (final run in editRuns.where((run) => run.hasMention))
+        {
+          "location": run.range[0],
+          "length": run.range[1],
+          "mention": run.attributes!.mention!,
+        },
+    ];
+    final hasMentions = mentionRanges.isNotEmpty;
+    final variant = hasMentions ? "edit-with-mentions-v1" : "edit";
+    // Removing all mentions still edits a rich source, even though its plain
+    // output needs the legacy payload and endpoint.
+    final singleAttempt = hasMentions || mentionSession != null;
+    if (mentionSession != null && (!identical(_svc, mentionSession._http) || !mentionSession.isCurrent)) {
+      throw StateError('The server connection changed. Your draft has not been sent.');
+    }
+    Future<Response> submit() async {
+      final apiRoot = mentionSession == null ? _svc.apiRoot : '${mentionSession._origin}/api/v1';
       final response = await _svc.dio.post(
-        "${_svc.apiRoot}/message/$selectedMessageGuid/edit",
-        queryParameters: _svc.buildQueryParams(),
+        "$apiRoot/message/$selectedMessageGuid/$variant",
+        queryParameters: mentionSession == null ? _svc.buildQueryParams() : {'guid': mentionSession._auth},
         data: {
           "editedMessage": edit,
           "backwardsCompatibilityMessage": backwardsCompatText,
           "partIndex": partIndex ?? 0,
+          if (hasMentions) "mentionRanges": mentionRanges,
         },
-        options: _awaitsIMessage,
+        options: singleAttempt ? _awaitsIMessage.copyWith(followRedirects: false) : _awaitsIMessage,
         cancelToken: cancelToken,
       );
       return _svc.returnSuccessOrError(response);
-    });
+    }
+
+    // Never retry a mention mutation through the legacy route, or repeat it on a proxy 502.
+    if (!singleAttempt) return _svc.runApiGuarded(submit);
+    if (_svc.origin.isEmpty) throw StateError("No server URL!");
+    return submit();
   }
 
   /// Notify (ping) a message

@@ -249,7 +249,7 @@ class NotificationsService {
   }
 
   /// A [silent] notification joins the drawer without a sound, vibration or pop-up.
-  Future<void> createNotification(Chat chat, Message message, {bool silent = false}) async {
+  Future<void> createNotification(Chat chat, Message message, {bool silent = false, String? unreadGeneration}) async {
     if (GetIt.I.isRegistered<LifecycleService>()) {
       await GetIt.I.isReady<LifecycleService>();
     }
@@ -323,12 +323,13 @@ class NotificationsService {
           showReactionAction: showReactionAction,
           reactionType: reactionType,
           silent: silent,
+          unreadGeneration: unreadGeneration,
         );
       }
     }
   }
 
-  Future<void> tryCreateNewMessageNotification(Message message, Chat chat) async {
+  Future<void> tryCreateNewMessageNotification(Message message, Chat chat, {String? unreadGeneration}) async {
     if (!message.isTranscriptVisible) return;
     if ((message.isFromMe ?? false) || !message.handleRelation.hasValue) {
       if (!(message.isFromMe ?? false) && !message.handleRelation.hasValue) {
@@ -341,9 +342,8 @@ class NotificationsService {
       return;
     }
     if (message.isKeptAudio) return;
-    final chatReadAt =
-        GetIt.I.isRegistered<SharedPreferencesService>() ? await PrefsSvc.messaging.getChatReadAt(chat.guid) : null;
-    if (skipNotificationForReadMessage(message.dateRead, dateCreated: message.dateCreated, chatReadAt: chatReadAt)) {
+    if (unreadGeneration == null &&
+        (message.dateRead != null || isBeforeChatRead(message.dateCreated, await chatReadCutoff(chat.guid)))) {
       return;
     }
     if (chat.shouldMuteNotification(message)) return;
@@ -358,7 +358,12 @@ class NotificationsService {
       if (notice == NewMessageNotice.none) return;
     }
 
-    await createNotification(chat, message, silent: notice == NewMessageNotice.silent);
+    await createNotification(
+      chat,
+      message,
+      silent: notice == NewMessageNotice.silent,
+      unreadGeneration: unreadGeneration,
+    );
   }
 
   Future<void> createIncomingFaceTimeNotification(

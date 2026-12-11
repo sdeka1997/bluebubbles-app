@@ -1,6 +1,7 @@
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/helpers/types/helpers/service_twin_helpers.dart'
     show assignThreadKeys, canonicalTwinFor, carryOverThreadSettings;
+import 'package:bluebubbles/database/sqlite/app_database.dart' show shownChatIdSql;
 import 'package:bluebubbles/database/sqlite/attachment_repo.dart';
 import 'package:bluebubbles/database/sqlite/db.dart';
 import 'package:bluebubbles/database/sqlite/relation_fill.dart';
@@ -173,13 +174,110 @@ class ChatRepo {
     tx.markChanged('chat_handles', [chatId]);
   }
 
-  Future<void> setUnread(WriteTx tx, Iterable<int> chatIds, bool unread) async {
+  /// An independent read/unread intent supersedes the notification, even when
+  /// the bit is unchanged. The live writer installs fresh authority afterwards.
+  Future<void> setUnread(WriteTx tx, Iterable<int> chatIds, bool unread, {bool supersedesAuthority = true}) async {
     for (final chunk in chatIds.toSet().toList().slices(500)) {
       await tx.execute('UPDATE chats SET has_unread_message = ? WHERE id IN (${sqlPlaceholders(chunk.length)})', [
         unread,
         ...chunk,
       ]);
+      if (supersedesAuthority) await retireUnreadAuthority(tx, chunk);
     }
+  }
+
+  Future<void> retireUnreadAuthority(WriteTx tx, List<int> chatIds) =>
+      tx.execute('DELETE FROM live_unread_arrivals WHERE chat_id IN (${sqlPlaceholders(chatIds.length)})', chatIds);
+
+  /// Permanently retire authority that lost its filing in
+  /// this write, before a later transaction can put the message back.
+  Future<void> retireDisplacedUnread(WriteTx tx, Iterable<int> messageIds) async {
+    for (final chunk in messageIds.slices(500)) {
+      await tx.execute(
+        'DELETE FROM live_unread_arrivals WHERE message_id IN (${sqlPlaceholders(chunk.length)}) '
+        'AND EXISTS (SELECT 1 FROM messages m WHERE m.id = live_unread_arrivals.message_id '
+        'AND m.chat_id IS NOT live_unread_arrivals.chat_id)',
+        chunk,
+      );
+    }
+  }
+
+  /// Current owner according to SQLite's filing rule, not a hydrated UI chat.
+  /// A deleted origin can still have a filing destination, but cannot mint authority.
+  Future<({int ownerId, bool originIsLive})?> liveArrivalFiling(String originGuid) async {
+    final rows = await db.select(
+      'SELECT date_deleted_us, ${shownChatIdSql('origin.id')} AS owner_id FROM chats origin WHERE guid = ?',
+      [originGuid],
+    );
+    if (rows.isEmpty) return null;
+    final row = rows.single;
+    return (ownerId: row['owner_id'] as int, originIsLive: row['date_deleted_us'] == null);
+  }
+
+  Future<DateTime?> appleReadCutoff(int ownerId) async {
+    final rows = await db.select('SELECT read_at_us FROM apple_read_cutoffs WHERE chat_id = ?', [ownerId]);
+    if (rows.isEmpty) return null;
+    return DateTime.fromMicrosecondsSinceEpoch(rows.single['read_at_us'] as int, isUtc: true);
+  }
+
+  Future<bool> recordAppleRead(WriteTx tx, int ownerId, DateTime readAt) async {
+    final cutoff = await appleReadCutoff(ownerId);
+    if (cutoff != null && !readAt.isAfter(cutoff)) return false;
+
+    await tx.execute(
+      'INSERT INTO apple_read_cutoffs (chat_id, read_at_us) VALUES (?, ?) '
+      'ON CONFLICT(chat_id) DO UPDATE SET read_at_us = max(read_at_us, excluded.read_at_us)',
+      [ownerId, readAt.microsecondsSinceEpoch],
+    );
+    final newerArrival = await tx.select(
+      'SELECT 1 FROM live_unread_arrivals a JOIN messages m ON m.id = a.message_id '
+      'AND m.guid = a.message_guid AND m.chat_id = a.chat_id '
+      'WHERE a.chat_id = ? AND m.date_deleted_us IS NULL AND m.date_created_us > ?',
+      [ownerId, readAt.microsecondsSinceEpoch],
+    );
+    if (newerArrival.isNotEmpty) return false;
+    await setUnread(tx, [ownerId], false);
+    return true;
+  }
+
+  /// Records a fresh admission using the exact message and its current filing.
+  /// A deleted origin cannot give a different live copy notification authority.
+  Future<String> recordLiveUnreadArrival(WriteTx tx, Message accepted) async {
+    final ownerId = accepted.chat.targetId;
+    await setUnread(tx, [ownerId], true, supersedesAuthority: false);
+    // Random, rather than a per-row counter that resets when the row is removed.
+    final generated = await tx.select('SELECT lower(hex(randomblob(16))) AS generation');
+    final generation = generated.single['generation'] as String;
+    await tx.execute(
+      'INSERT INTO live_unread_arrivals (chat_id, message_id, message_guid, generation) VALUES (?, ?, ?, ?) '
+      'ON CONFLICT(chat_id) DO UPDATE SET message_id = excluded.message_id, '
+      'message_guid = excluded.message_guid, generation = excluded.generation',
+      [ownerId, accepted.id!, accepted.guid!, generation],
+    );
+    return generation;
+  }
+
+  /// Consumes only the exact live unread admission. The notification normally
+  /// names the shown chat; a payload naming the message's exact Apple copy can
+  /// resolve to that same owner. Neither the preview nor history is consulted.
+  Future<String?> consumeLiveUnreadArrival(WriteTx tx, String chatGuid, String messageGuid, String generation) async {
+    await regroupIfPending(tx);
+    final rows = await tx.select(
+      'SELECT owner.id, owner.guid FROM messages m '
+      'CROSS JOIN live_unread_arrivals a ON a.chat_id = m.chat_id AND a.message_id = m.id AND a.message_guid = m.guid '
+      'JOIN chats owner ON owner.id = a.chat_id '
+      'JOIN chats origin ON origin.guid = m.apple_chat_guid '
+      'WHERE m.guid = ? AND a.generation = ? AND (owner.guid = ? OR origin.guid = ?) '
+      'AND owner.has_unread_message = 1 AND owner.date_deleted_us IS NULL '
+      'AND m.date_deleted_us IS NULL AND origin.date_deleted_us IS NULL '
+      'AND owner.id = ${shownChatIdSql('origin.id')}',
+      [messageGuid, generation, chatGuid, chatGuid],
+    );
+    if (rows.isEmpty) return null;
+    final owner = rows.single;
+    final ownerId = owner['id'] as int;
+    await setUnread(tx, [ownerId], false);
+    return owner['guid'] as String;
   }
 
   Future<void> setLastReadMessageGuid(WriteTx tx, int chatId, String? guid) =>

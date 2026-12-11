@@ -205,7 +205,7 @@ class AppleStateCatchUp {
     }
     StartupTimeline.mark('catch-up: deleted chats');
     for (final entry in plan.readStateChanges.entries) {
-      await ChatsSvc.setChatHasUnreadFromServer(entry.key, entry.value);
+      await ChatsSvc.setChatHasUnreadFromServer(entry.key, entry.value, fromCatchUp: true);
       changed++;
     }
     for (final chat in plan.clearNotificationFor) {

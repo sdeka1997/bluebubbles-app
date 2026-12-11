@@ -49,8 +49,26 @@ class TextFieldMatchHelper {
     }
   }
 
-  /// Process mention matches based on text input
-  /// This is debounced to avoid running regex on every keystroke
+  static final _mentionPattern = RegExp(r"(?<=^|[^a-zA-Z\d])@(?:[^@ \n]+|$)(?=[ \n]|$)", multiLine: true);
+
+  static Iterable<RegExpMatch> mentionQueries(String text) => _mentionPattern.allMatches(text);
+
+  static List<Mentionable> rankMentionables(List<Mentionable> candidates, String query) {
+    final prefix = <Mentionable>[];
+    final contains = <Mentionable>[];
+    for (final candidate in candidates) {
+      final address = candidate.address.toLowerCase();
+      final name = candidate.displayName.toLowerCase();
+      if (address.startsWith(query) || name.startsWith(query)) {
+        prefix.add(candidate);
+      } else if (address.contains(query) || name.contains(query)) {
+        contains.add(candidate);
+      }
+    }
+    return [...prefix, ...contains.where((candidate) => !prefix.contains(candidate))];
+  }
+
+  /// Update the composer’s debounced autocomplete state.
   static void processMentionMatches(
     ConversationViewController controller,
     TextEditingController textController,
@@ -64,8 +82,7 @@ class TextFieldMatchHelper {
       return;
     }
 
-    final regExp = RegExp(r"(?<=^|[^a-zA-Z\d])@(?:[^@ \n]+|$)(?=[ \n]|$)", multiLine: true);
-    final matches = regExp.allMatches(newEmojiText);
+    final matches = mentionQueries(newEmojiText);
     List<Mentionable> allMatches = [];
     String mentionName = "";
 
@@ -77,28 +94,10 @@ class TextFieldMatchHelper {
         allMatches = controller.mentionables;
       } else if (newEmojiText[match.end - 1] == "@") {
         mentionName = newEmojiText.substring(match.start + 1, match.end - 1).toLowerCase();
-        allMatches = controller.mentionables
-            .where((e) =>
-                e.address.toLowerCase().startsWith(mentionName.toLowerCase()) ||
-                e.displayName.toLowerCase().startsWith(mentionName.toLowerCase()))
-            .toList();
-        allMatches.addAll(controller.mentionables
-            .where((e) =>
-                !allMatches.contains(e) &&
-                (e.address.toLowerCase().contains(mentionName) || e.displayName.toLowerCase().contains(mentionName)))
-            .toList());
+        allMatches = rankMentionables(controller.mentionables, mentionName);
       } else if (match.end >= textController.selection.start) {
         mentionName = newEmojiText.substring(match.start + 1, match.end).toLowerCase();
-        allMatches = controller.mentionables
-            .where((e) =>
-                e.address.toLowerCase().startsWith(mentionName.toLowerCase()) ||
-                e.displayName.toLowerCase().startsWith(mentionName.toLowerCase()))
-            .toList();
-        allMatches.addAll(controller.mentionables
-            .where((e) =>
-                !allMatches.contains(e) &&
-                (e.address.toLowerCase().contains(mentionName) || e.displayName.toLowerCase().contains(mentionName)))
-            .toList());
+        allMatches = rankMentionables(controller.mentionables, mentionName);
       }
       Logger.info("${allMatches.length} matches found for: $mentionName");
     }

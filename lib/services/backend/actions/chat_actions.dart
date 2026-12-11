@@ -78,12 +78,15 @@ class ChatActions {
         .whereType<Map>()
         .map((e) => e.cast<String, dynamic>())
         .toList();
+    final chatReadAtUs = data['chatReadAtUs'] as int?;
     return MessagingStore.current.addMessageToChat(
       Message.fromMap(data['messageData'] as Map<String, dynamic>),
       attachmentsData.map(Attachment.fromMap).toList(),
       Chat.fromMap(data['chatData'] as Map<String, dynamic>),
       Message.fromMap(data['latestMessageData'] as Map<String, dynamic>),
       checkForMessageText: data['checkForMessageText'] as bool,
+      liveOriginGuid: data['liveOriginGuid'] as String?,
+      chatReadAt: chatReadAtUs == null ? null : DateTime.fromMicrosecondsSinceEpoch(chatReadAtUs),
     );
   }
 

@@ -60,16 +60,36 @@ class HistoryRecoveryPreview {
       'WITH $liveRoutingSql SELECT count(*) AS n, count(p.chat_id) AS misfiled $_bulkFrom',
     )).single;
     final misfiled = total['misfiled'] as int;
+    // Limit the page before reading bodies. Classify on this reader (the
+    // background isolate for file DBs); return only bounded display fields.
     final page = await r.select(
-      'WITH $liveRoutingSql SELECT $_bulkColumns, p.date_created_us, '
-      "substr(p.text, 1, $excerptLimit) AS text, "
+      'WITH $liveRoutingSql, page AS MATERIALIZED (SELECT $_bulkColumns, p.date_created_us, '
       "substr(coalesce(nullif(trim(c.display_name), ''), nullif(trim(c.latest_group_title), ''), "
       "nullif(trim(c.chat_identifier), ''), c.guid), 1, 200) AS destination_label, "
       "CASE WHEN p.chat_id IS NULL THEN 'ambiguousUnlinked' ELSE 'ambiguousMisfiled' END AS classification "
-      '$_bulkFrom AND p.id > ? ORDER BY p.id LIMIT ?',
+      '$_bulkFrom AND p.id > ? ORDER BY p.id LIMIT ?) '
+      'SELECT page.*, m.text '
+      'FROM page CROSS JOIN messages m ON m.id = page.id ORDER BY page.id',
       [afterId, pageLimit + 1],
     );
-    final rows = List<Map<String, Object?>>.unmodifiable(page.take(pageLimit).map(Map<String, Object?>.unmodifiable));
+    final rows = List<Map<String, Object?>>.unmodifiable(
+      page.take(pageLimit).map((row) {
+        final fields = Map<String, Object?>.of(row);
+        final body = (fields['text'] as String?)?.trim();
+        // Bound the display excerpt after trimming; the detail read still returns the original.
+        fields['text'] = body == null ? null : String.fromCharCodes(body.runes.take(excerptLimit));
+        final link = _standaloneLink(body);
+        if (link != null) {
+          final host = link.host;
+          final path = link.path;
+          fields['link_host'] = host.length > excerptLimit ? host.substring(0, excerptLimit) : host;
+          if (path.isNotEmpty && path != '/') {
+            fields['link_path'] = path.length > excerptLimit ? path.substring(0, excerptLimit) : path;
+          }
+        }
+        return Map<String, Object?>.unmodifiable(fields);
+      }),
+    );
     return HistoryRecoveryInventory(
       rows,
       0,
@@ -77,6 +97,15 @@ class HistoryRecoveryPreview {
       hasMore: page.length > pageLimit,
       nextAfterId: rows.isEmpty ? null : rows.last['id'] as int,
     );
+  }
+
+  static final _linkWhitespace = RegExp(r'\s');
+
+  static Uri? _standaloneLink(String? body) {
+    if (body == null || _linkWhitespace.hasMatch(body)) return null;
+    final uri = Uri.tryParse(body);
+    if (uri == null || !const {'http', 'https'}.contains(uri.scheme) || uri.host.isEmpty) return null;
+    return uri;
   }
 
   Future<List<Map<String, Object?>>> selectedAcrossChats(DbReader r, List<int> ids) => r.select(

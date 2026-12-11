@@ -197,12 +197,18 @@ class ActionHandler extends GetxService {
         }
         return;
       case "chat-read-status-changed":
+        final readAt = chatReadAtFromEvent(data);
+        final originGuid = data['chatGuid'];
+        if (readAt != null && originGuid is String && originGuid.isNotEmpty) {
+          await ChatsSvc.applyTimestampedAppleRead(originGuid, readAt);
+          return;
+        }
         final chat = await chatForEvent(event, data);
         if (chat != null && (data["read"] == true || data["read"] == false)) {
           // Route through ChatsService so the ChatState the conversation list
           // renders from is updated too. Writing only to the DB row leaves the
           // unread dot stale until the state is rebuilt (open chat / restart).
-          await ChatsSvc.setChatHasUnreadFromServer(chat, !data["read"]!, readAt: chatReadAtFromEvent(data));
+          await ChatsSvc.setChatHasUnreadFromServer(chat, !data["read"]!);
         }
         return;
       case "chat-deleted":

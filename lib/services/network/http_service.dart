@@ -35,7 +35,15 @@ HttpService get HttpSvc => GetIt.I<HttpService>();
 class HttpService implements BaseApi {
   @override
   late Dio dio;
-  String? originOverride;
+  String? _originOverride;
+  int _originRevision = 0;
+  int get originRevision => _originRevision;
+  String? get originOverride => _originOverride;
+  set originOverride(String? value) {
+    if (value == _originOverride) return;
+    _originOverride = value;
+    _originRevision++;
+  }
 
   // ── Sub-services ────────────────────────────────────────────────────────────
   late ServerApi server;
@@ -370,30 +378,53 @@ class ApiInterceptor extends Interceptor {
 
   @override
   void onRequest(RequestOptions options, RequestInterceptorHandler handler) {
-    Logger.info("Request: [${options.method}] ${options.path}", tag: "HTTP Service");
+    final attempt = options.extra[FcmApi.registrationAttempt];
+    if (attempt is int) {
+      Logger.info('FCM registration POST attempt $attempt', tag: 'HTTP Service');
+    } else if (options.extra[FcmApi.privateRequest] != true) {
+      Logger.info("Request: [${options.method}] ${options.path}", tag: "HTTP Service");
+    }
     return super.onRequest(options, handler);
   }
 
   @override
   void onResponse(Response response, ResponseInterceptorHandler handler) {
-    Logger.info("Response: [${response.statusCode}] ${response.requestOptions.path}", tag: "HTTP Service");
+    final extra = response.requestOptions.extra;
+    final attempt = extra[FcmApi.registrationAttempt];
+    if (attempt is int) {
+      Logger.info('FCM registration POST attempt $attempt: HTTP ${response.statusCode}', tag: 'HTTP Service');
+    } else if (extra[FcmApi.privateRequest] != true) {
+      Logger.info("Response: [${response.statusCode}] ${response.requestOptions.path}", tag: "HTTP Service");
+    }
     return super.onResponse(response, handler);
   }
 
   @override
   void onError(DioException err, ErrorInterceptorHandler handler) {
-    // Get params without sensitive info
-    final params = err.requestOptions.queryParameters;
-    params.remove("guid");
-    params.remove("password");
+    final extra = err.requestOptions.extra;
+    final attempt = extra[FcmApi.registrationAttempt];
+    if (attempt is int) {
+      final status = err.response?.statusCode;
+      final outcome = status == null ? err.type.name : 'HTTP $status';
+      Logger.warn('FCM registration POST attempt $attempt: $outcome', tag: 'HTTP Service');
+      // Preserve actual response vs no-response timeout for the FCM retry policy.
+      return super.onError(err, handler);
+    }
 
-    // Make a nice log of what failed
-    Logger.error("""Failed Request: [${err.requestOptions.method}] ${err.requestOptions.path}
+    // Get params without sensitive info
+    if (extra[FcmApi.privateRequest] != true) {
+      final params = err.requestOptions.queryParameters;
+      params.remove("guid");
+      params.remove("password");
+
+      // Make a nice log of what failed
+      Logger.error("""Failed Request: [${err.requestOptions.method}] ${err.requestOptions.path}
   -> Error: ${err.error ?? 'No Error'}
   -> Request Params: ${params.toString()}
   -> Request Data: ${err.requestOptions.data ?? 'No Data'}
   -> Response Status: ${err.response?.statusCode ?? 'No Response'}
   -> Response Data: ${err.response?.data ?? 'No Data'}""", tag: "HTTP Service");
+    }
 
     // The rewrites below synthesize the BlueBubbles server's JSON error
     // envelope, which only makes sense for a request that asked for JSON.

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:bluebubbles/helpers/helpers.dart';
 import 'package:bluebubbles/services/isolates/global_isolate.dart';
+import 'package:bluebubbles/services/network/api/fcm_api.dart';
 import 'package:bluebubbles/services/services.dart';
 import 'package:bluebubbles/utils/logger/logger.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
@@ -29,6 +30,9 @@ class NetworkTasks {
   /// Populated via [registerIsolate] — no hardcoded types here.
   static final List<GlobalIsolate> _isolateRegistry = [];
 
+  static Future<void>? _automaticFcmRegistration;
+  static bool _fcmConnectWhileRegistering = false;
+
   static Future<void> onConnect() async {
     if (!SettingsSvc.settings.finishedSetup.value) return;
     Logger.info('[NetworkTasks] Handling onConnect tasks. Finished Setup: ${SettingsSvc.settings.finishedSetup.value}');
@@ -43,15 +47,35 @@ class NetworkTasks {
     // Push registration needs the server, so it runs once the server answers rather
     // than at launch, when Android may still be holding the app's network. It is
     // cheap to repeat: the server keeps one entry per device name.
-    unawaited(FirebaseSvc.registerDevice().catchError((e, s) {
-      Logger.warn("Failed to register FCM device!", error: e, trace: s);
-      showToast("Failed to register FCM device!", isError: true);
-    }));
+    if (_automaticFcmRegistration == null) {
+      _automaticFcmRegistration = _registerFcmOnConnect().whenComplete(() => _automaticFcmRegistration = null);
+      unawaited(_automaticFcmRegistration!);
+    } else {
+      _fcmConnectWhileRegistering = true;
+    }
 
     // When we re-connect, try an incremental sync.
     // The sync function has a guard based on time to ensure that it doesn't
     // get invoked multiple times in quick succession.
     unawaited(SyncSvc.startIncrementalSync());
+  }
+
+  static Future<void> _registerFcmOnConnect() async {
+    do {
+      _fcmConnectWhileRegistering = false;
+      try {
+        await FirebaseSvc.registerDevice();
+        return;
+      } on FcmRegistrationSuperseded {
+        // If a connect landed during obsolete work, service that new connect.
+        // Overlap on the same registration never restarts a failed attempt.
+      } catch (error) {
+        final reason = error is FcmRegistrationFailure ? error.toString() : 'authentication or setup failed';
+        Logger.warn('Failed to register FCM device! ($reason)', tag: 'FCM-Auth');
+        showToast('Failed to register FCM device!', isError: true);
+        return;
+      }
+    } while (_fcmConnectWhileRegistering);
   }
 
   static Future<void> detectLocalhost({bool createSnackbar = false}) {

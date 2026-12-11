@@ -166,6 +166,7 @@ void main() {
                           part: bubble.parts.first,
                           controller: bubble,
                           cvController: controller,
+                          priorFocus: null,
                           serverDetails: const MessagePopupServerDetails(
                             minSierra: false,
                             minBigSur: false,

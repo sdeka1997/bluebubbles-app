@@ -31,6 +31,34 @@ void main() {
     expect(foregroundNotice(chatOpen: false, onChatList: false, notifyOnChatList: false), NewMessageNotice.alert);
   });
 
+  test('Android create notification channel keeps the committed unread generation opaque', () async {
+    final recorder = _Recorder();
+    final actions = MethodChannelActions(recorder);
+    for (final generation in ['001-opaque-+/=', null]) {
+      await actions.createIncomingMessageNotification(
+        channelId: 'c',
+        chatId: 1,
+        chatGuid: 'chat',
+        chatIsGroup: false,
+        chatTitle: 't',
+        chatIcon: Uint8List(0),
+        contactName: 'n',
+        contactAvatar: Uint8List(0),
+        messageGuid: 'message',
+        messageText: 'x',
+        messageDate: 0,
+        messageIsFromMe: false,
+        showReactionAction: false,
+        reactionType: 'like',
+        unreadGeneration: generation,
+      );
+    }
+    expect(recorder.calls.map((call) => call.method), everyElement('create-incoming-message-notification'));
+    final posted = recorder.calls.map((call) => call.arguments as Map).toList();
+    expect(posted.first['unread_generation'], '001-opaque-+/=');
+    expect(posted.last.containsKey('unread_generation'), isFalse);
+  });
+
   test('a silent notification tells Android not to alert', () async {
     final channel = _Recorder();
     Future<void> post({bool? silent}) => silent == null

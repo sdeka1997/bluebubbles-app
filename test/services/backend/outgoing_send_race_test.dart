@@ -3,6 +3,7 @@
 // request timeout. A send it moved on from still finalizes its own message
 // when its result lands.
 import 'dart:async';
+import 'package:bluebubbles/helpers/network/network_error_handler.dart';
 
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/services/backend/outgoing_message_handler.dart';
@@ -92,6 +93,22 @@ void main() {
       handler.calls['next']!.complete({'guid': 'real-next'});
       async.flushMicrotasks();
       expect(handler.results['next'], 'sent as real-next');
+      async.elapse(const Duration(seconds: 1));
+    });
+  });
+
+  test('missing send response does not cancel later sends to the same chat', () {
+    settings.cancelQueuedMessages.value = true;
+    fakeAsync((async) {
+      final queued = item('queued', chat);
+      handler.debugEnqueuePrepared(item('unconfirmed', chat));
+      handler.debugEnqueuePrepared(queued);
+      async.flushMicrotasks();
+      handler.calls['unconfirmed']!.completeError(const SendTransportFailure('no response'));
+      async.flushMicrotasks();
+      expect(handler.calls.keys, ['unconfirmed', 'queued']);
+      expect(queued.message.errorMessage, isNull);
+      handler.calls['queued']!.complete({'guid': 'real-queued'});
       async.elapse(const Duration(seconds: 1));
     });
   });

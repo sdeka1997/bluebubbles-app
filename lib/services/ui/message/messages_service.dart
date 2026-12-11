@@ -7,6 +7,7 @@ import 'package:bluebubbles/helpers/types/extensions/extensions.dart';
 import 'package:bluebubbles/helpers/types/constants.dart';
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/database/store/messaging_store.dart';
+import 'package:bluebubbles/services/network/api/message_api.dart';
 import 'package:bluebubbles/services/services.dart';
 import 'package:bluebubbles/services/backend/interfaces/sync_interface.dart';
 import 'package:bluebubbles/utils/logger/logger.dart';
@@ -1340,21 +1341,31 @@ class MessagesService extends GetxController {
   /// gap because it may have been disposed while the request was in flight.
   ///
   /// Flow:
-  ///   1. If [MessageState] exists: optimistically update [MessagePart.text].
+  ///   1. Preview plain text only, never the timestamp or mention attributes.
   ///   2. Call the edit API.
   ///   3. On success: route the server's authoritative response through
   ///      [IncomingMsgHandler] so [updateMessage] patches the [MessageState]
   ///      with the real [messageSummaryInfo] (edit history, etc.) and persists
   ///      to the DB.
-  ///   4. On failure: if [MessageState] still exists, revert the optimistic
-  ///      text and set [ClientMessageError.editFailed] (10006).
-  Future<void> editMessage(Message message, int partIndex, String newText) async {
+  ///   4. On failure: return a reason and roll back only a still-owned preview.
+  Future<String?> editMessage(
+    Message message,
+    int partIndex,
+    String newText, {
+    List<Run> editRuns = const [],
+    MentionEditSession? mentionSession,
+  }) async {
     final messageGuid = message.guid;
-    if (messageGuid == null) return;
+    if (messageGuid == null) return 'This message has no server ID.';
 
     // --- Optional optimistic update (state may not exist) ---
-    final preState = getMessageStateIfExists(messageGuid);
-    final optimisticPart = preState?.parts.firstWhereOrNull((p) => p.part == partIndex);
+    final state = getMessageStateIfExists(messageGuid);
+    final currentPart = state?.parts.firstWhereOrNull((p) => p.part == partIndex);
+    final hasConfirmedRuns = editRuns.any((run) => run.hasMention);
+    // Rich edits wait for authoritative readback rather than repainting only
+    // the text while leaving the old mention ranges in the bubble.
+    final preState = hasConfirmedRuns || (currentPart?.mentions.isNotEmpty ?? false) ? null : state;
+    final optimisticPart = preState == null ? null : currentPart;
     final originalText = optimisticPart?.text;
     final originalRevision = preState?.message.dateEdited;
     if (preState != null) {
@@ -1376,6 +1387,8 @@ class MessagesService extends GetxController {
         newText,
         "Edited to: '$newText'",
         partIndex: partIndex,
+        editRuns: editRuns,
+        mentionSession: mentionSession,
       );
       // response is always HTTP 200 here — returnSuccessOrError converts
       // non-200 into Future.error, which is caught below.
@@ -1386,31 +1399,42 @@ class MessagesService extends GetxController {
         chat: chat,
         message: updatedMessage,
       ));
+      return null;
     } catch (ex, stack) {
       Logger.error("Failed to edit message $messageGuid", error: ex, trace: stack, tag: "MessagesService");
+
+      final response = ex is DioException ? ex.response : ex is Response ? ex : null;
+      final body = response?.data;
+      final serverError = body is Map ? body['error'] : null;
+      final serverReason = serverError is Map ? serverError['message'] : null;
+      final String reason;
+      if (hasConfirmedRuns) {
+        final code = response?.statusCode;
+        if (code == 404 || code == 405 || code == 501) {
+          reason = 'Editing mentions is unavailable on the connected server.';
+        } else if (serverReason is String && serverReason.isNotEmpty) {
+          reason = serverReason;
+        } else {
+          reason = 'Could not confirm the mention edit. Check the message before trying again.';
+        }
+      } else {
+        reason = serverReason is String ? serverReason : response == null ? ex.toString() : 'Server returned ${response.statusCode}';
+      }
 
       // Only roll back the preview this request still owns. A replacement
       // state, newer revision, or changed part may have arrived in flight.
       final postState = getMessageStateIfExists(messageGuid);
       if (postState != null && identical(postState, preState) && postState.message.dateEdited == originalRevision) {
         if (optimisticPart != null) {
-          if (!postState.parts.any((part) => identical(part, optimisticPart)) || optimisticPart.text != newText) return;
+          if (!postState.parts.any((part) => identical(part, optimisticPart)) || optimisticPart.text != newText) return reason;
           optimisticPart.text = originalText;
           postState.parts.refresh();
-        }
-
-        // Derive a human-readable reason from the caught value.
-        final String reason;
-        if (ex is Response) {
-          final serverMsg = ex.data?['error']?['message'] as String?;
-          reason = serverMsg ?? "Server returned ${ex.statusCode}";
-        } else {
-          reason = ex.toString();
         }
 
         postState.updateErrorInternal(ClientMessageError.editFailed.code); //
         postState.updateErrorMessageInternal("Failed to edit message: $reason");
       }
+      return reason;
     }
   }
 

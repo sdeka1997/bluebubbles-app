@@ -1,6 +1,5 @@
 import 'dart:convert';
 
-import 'package:bluebubbles/app/components/custom_text_editing_controllers.dart';
 import 'package:bluebubbles/app/layouts/conversation_details/dialogs/timeframe_picker.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/popup/message_popup_action_context.dart';
 import 'package:bluebubbles/helpers/helpers.dart';
@@ -89,14 +88,18 @@ Future<void> unsend(MessagePopupActionContext ctx) async {
 }
 
 void edit(MessagePopupActionContext ctx) {
+  final owner = ctx.widthContext;
+  final route = ModalRoute.of(owner);
+  final requestFocus = kIsDesktop || kIsWeb;
+  final popup = requestFocus ? ModalRoute.of(ctx.context) : null;
   ctx.popDetails();
-  final FocusNode? node = kIsDesktop || kIsWeb ? FocusNode() : null;
-  ctx.cvController.editing.add(
-    MessageEditEntry(
-      message: ctx.message,
-      part: ctx.part,
-      controller: SpellCheckTextEditingController(text: ctx.part.text!, focusNode: node),
-    ),
+  ctx.cvController.beginMessageEdit(
+    ctx.message,
+    ctx.part,
+    requestFocus: requestFocus,
+    popupClosed: popup == route ? null : popup?.completed,
+    priorFocus: ctx.priorFocus,
+    isCurrent: () => owner.mounted && route?.isCurrent == true,
   );
 }
 

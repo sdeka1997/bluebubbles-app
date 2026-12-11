@@ -1,4 +1,3 @@
-import 'package:bluebubbles/app/components/custom_text_editing_controllers.dart';
 import 'package:bluebubbles/helpers/helpers.dart';
 import 'package:bluebubbles/services/services.dart';
 import 'package:collection/collection.dart';
@@ -58,13 +57,16 @@ class KeyboardShortcutHandler {
             final parts = messageController.parts;
             final part = parts.where((p) => p.text?.isNotEmpty ?? false).lastOrNull;
             if (part != null) {
-              final FocusNode? node = kIsDesktop || kIsWeb ? FocusNode() : null;
-              controller.editing.add(MessageEditEntry(
-                message: message,
-                part: part,
-                controller: SpellCheckTextEditingController(text: part.text!, focusNode: node),
-              ));
-              node?.requestFocus();
+              final focus = FocusManager.instance.primaryFocus;
+              final context = focus?.context;
+              final route = context == null ? null : ModalRoute.of(context);
+              controller.beginMessageEdit(
+                message,
+                part,
+                requestFocus: true,
+                isCurrent: () =>
+                    focus != null && focus.hasPrimaryFocus && messageTextController.text.isEmpty && route?.isCurrent == true,
+              );
               return KeyEventResult.handled;
             }
           }

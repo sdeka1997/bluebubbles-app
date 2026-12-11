@@ -391,6 +391,8 @@ abstract interface class ChatStore {
     Chat inputChat,
     Message inputLatest, {
     required bool checkForMessageText,
+    String? liveOriginGuid,
+    DateTime? chatReadAt,
   });
 
   /// Address-only lookup used by the legacy one-to-one GUID fallback before
@@ -480,6 +482,19 @@ abstract interface class ChatStore {
   /// Apple names the copy an event happened in; anything about the
   /// conversation as the user sees it (read, typing) applies to this chat.
   Future<Chat?> shownChatByGuid(String guid);
+
+  /// Clears local unread and consumes the matching admission in one write.
+  /// Returns the changed shown chat GUID, or null for a stale action.
+  Future<String?> consumeLiveUnreadArrival(String chatGuid, String messageGuid, String generation);
+
+  /// Current unread bit of an exact live local chat, without hydrating relations.
+  Future<bool?> chatUnread(int id, String guid);
+
+  Future<Chat?> applyTimestampedAppleRead(String originGuid, DateTime readAt);
+
+  Future<DateTime?> appleReadCutoffForGuid(String guid);
+
+  Future<bool> unarchiveAfterLiveArrival(int ownerId, String ownerGuid, String originGuid);
 
   /// The newest message, deleted ones excluded, of the local chat [chatId].
   /// With [listing], only a message that `listsThread`.

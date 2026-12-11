@@ -4,25 +4,20 @@ import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.app.Person
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.os.Build
-import android.os.Bundle
-import androidx.core.app.NotificationCompat
-import androidx.core.app.RemoteInput
+import android.net.Uri
 import com.bluebubbles.messaging.Constants
 import com.bluebubbles.messaging.services.backend_ui_interop.DartWorkManager
+import com.bluebubbles.messaging.services.backend_ui_interop.ReplyHandoff
 import com.bluebubbles.messaging.services.network.HttpService
 import com.bluebubbles.messaging.services.notifications.DeleteNotificationHandler
 import com.bluebubbles.messaging.utils.PersistentLog
-import com.bluebubbles.messaging.utils.Utils
-import java.io.BufferedInputStream
-import java.io.DataInputStream
-import java.io.File
-import java.io.FileInputStream
-import java.io.IOException
+import java.util.UUID
 
 
 class InternalIntentReceiver: BroadcastReceiver() {
@@ -37,295 +32,132 @@ class InternalIntentReceiver: BroadcastReceiver() {
                 val tag: String? = intent.getStringExtra("tag")
                 DeleteNotificationHandler().deleteNotification(context, notificationId, tag)
             }
-            "MarkChatRead" -> {
-                val notificationId: Int = intent.getIntExtra("notificationId", 0)
-                val chatGuid: String? = intent.getStringExtra("chatGuid")
-                val tag: String? = intent.getStringExtra("tag")
-                DeleteNotificationHandler().deleteNotification(context, notificationId, tag)
-                DartWorkManager.createWorker(context, intent.type!!, hashMapOf("chatGuid" to chatGuid)) {}
-            }
-            "ArchiveChat" -> {
+            "MarkChatRead", "ArchiveChat" -> {
+                val method = intent.type!!
                 val chatGuid = intent.getStringExtra("chatGuid")
                 val messageGuid = intent.getStringExtra("messageGuid")
                 if (chatGuid.isNullOrEmpty() || messageGuid.isNullOrEmpty() ||
                     !intent.hasExtra("notificationId")) return
+                val tag = intent.getStringExtra("tag")
+                val unreadGeneration = intent.getStringExtra("unreadGeneration")
+                val readPresentation = intent.getStringExtra("readPresentation")
+                if (method == "MarkChatRead" && (tag.isNullOrBlank() || unreadGeneration.isNullOrBlank() ||
+                        readPresentation.isNullOrBlank())) return // Legacy action has no read authority.
                 // Completion belongs to the durable worker, not this receiver's
                 // in-memory callback (which is lost when the process dies).
-                DartWorkManager.createWorker(context, "ArchiveChat", hashMapOf(
+                DartWorkManager.createWorker(context, method, hashMapOf<String, Any?>(
                     "chatGuid" to chatGuid,
                     "messageGuid" to messageGuid,
                     "notificationId" to intent.getIntExtra("notificationId", 0),
-                    "tag" to intent.getStringExtra("tag")
-                )) { succeeded ->
+                    "tag" to tag
+                ).apply {
+                    if (method == "MarkChatRead") {
+                        put("unreadGeneration", unreadGeneration)
+                        put("readPresentation", readPresentation)
+                    }
+                }) { succeeded ->
                     if (!succeeded) PersistentLog.e(context, Constants.logTag,
-                        "Archive failed; notification retained for retry")
+                        "$method failed; notification was not dismissed by the action")
                 }
             }
-            "ReplyChat" -> {
-                val notificationId: Int = intent.getIntExtra("notificationId", 0)
-                val chatGuid: String? = intent.getStringExtra("chatGuid")
-                val messageGuid: String? = intent.getStringExtra("messageGuid")
-                val replyText = RemoteInput.getResultsFromIntent(intent)?.getString("text_reply") ?: return
-
-                DartWorkManager.createWorker(context, intent.type!!, hashMapOf("chatGuid" to chatGuid, "messageGuid" to messageGuid, "text" to replyText)) { succeeded ->
-                    val notificationManager = context.getSystemService(NotificationManager::class.java)
-                    // this is used to copy the style, since the notification already exists
-                    PersistentLog.d(context, Constants.logTag, "Fetching existing notification values")
-                    val chatNotification = notificationManager.activeNotifications.lastOrNull { it.id == notificationId }
-                    if (chatNotification == null) {
-                        PersistentLog.e(context, Constants.logTag, "Could not find notification with ID $notificationId")
-                        return@createWorker
-                    }
-                    val oldBuilder = Notification.Builder.recoverBuilder(context, chatNotification.notification)
-                    val oldStyle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        oldBuilder.style as? Notification.MessagingStyle
-                    } else {
-                        val temp = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(chatNotification.notification)
-                        if (temp != null) {
-                            Notification.MessagingStyle(Person.Builder()
-                                .setName(temp.user.name)
-                                .setIcon(temp.user.icon?.toIcon(context))
-                                .build()
-                            )
-                        } else null
-                    }
-
-                    PersistentLog.d(context, Constants.logTag, "Creating sender and message object for the user-created reply")
-                    val prefs = context.getSharedPreferences("FlutterSharedPreferences", 0)
-
-                    // If we couldn't extract the old style, create a new one so the user still sees their reply
-                    val messagingStyle = oldStyle ?: run {
-                        PersistentLog.w(context, Constants.logTag, "Could not extract MessagingStyle, creating new one for reply")
-                        Notification.MessagingStyle(Person.Builder()
-                            .setName(prefs.getString("userName", "You"))
-                            .build()
-                        )
-                    }
-                    val sender = Person.Builder()
-                        .setName(prefs.getString("userName", "You"))
-                    val avatarPath = prefs.getString("userAvatarPath", "")
-                    if (avatarPath!!.isNotEmpty()) {
-                        val file = File(avatarPath)
-                        val bytes = ByteArray(file.length().toInt())
-                        try {
-                            val bis = BufferedInputStream(FileInputStream(file))
-                            val dis = DataInputStream(bis)
-                            dis.readFully(bytes)
-                            sender.setIcon(Utils.getAdaptiveIconFromByteArray(bytes).toIcon(context))
-                        } catch (e: IOException) {
-                            e.printStackTrace()
+            ReplyHandoff.METHOD -> {
+                val envelope = ReplyHandoff.capture(intent)
+                if (envelope == null) {
+                    Toast.makeText(context, "Reply unavailable. Open the conversation to reply.", Toast.LENGTH_SHORT).show()
+                    return
+                }
+                val pending = goAsync()
+                val app = context.applicationContext
+                DartWorkManager.enqueueReply(app, envelope) { committed ->
+                    try {
+                        if (!committed) {
+                            Handler(Looper.getMainLooper()).post {
+                                Toast.makeText(app, "Reply could not be queued. Open the conversation to check.", Toast.LENGTH_SHORT).show()
+                            }
                         }
+                    } finally {
+                        pending.finish()
                     }
-                    // Render the reply as undelivered when the Dart work did not succeed.
-                    // Showing it as a normal sent message would tell the user their reply
-                    // went through when it never left the device — silent message loss.
-                    messagingStyle.addMessage(Notification.MessagingStyle.Message(
-                        if (succeeded) replyText else "⚠ Not sent: $replyText",
-                        System.currentTimeMillis(),
-                        sender.build()
-                    ))
-
-                    PersistentLog.d(context, Constants.logTag, "Posting the user-created reply")
-                    oldBuilder.setStyle(messagingStyle)
-                    oldBuilder.setOnlyAlertOnce(true)
-                    oldBuilder.setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
-                    notificationManager.notify(Constants.newMessageNotificationTag, notificationId, oldBuilder.build())
                 }
             }
             "LikeMessage" -> {
-                val notificationId: Int = intent.getIntExtra("notificationId", 0)
-                val chatGuid: String? = intent.getStringExtra("chatGuid")
-                val messageGuid: String? = intent.getStringExtra("messageGuid")
-                val messageText: String? = intent.getStringExtra("messageText")
-                val reactionType: String = intent.getStringExtra("reactionType") ?: "like"
-                val tag: String? = intent.getStringExtra("tag")
-                val channelId: String? = intent.getStringExtra("channelId")
-                val reactionSent: Boolean = intent.getBooleanExtra("reactionSent", false)
-                
+                val chatGuid = intent.getStringExtra("chatGuid")
+                val messageGuid = intent.getStringExtra("messageGuid")
+                val messageText = intent.getStringExtra("messageText")
+                val reactionType = intent.getStringExtra("reactionType") ?: "like"
+                val reactionSent = intent.getBooleanExtra("reactionSent", false)
                 if (chatGuid.isNullOrEmpty() || messageGuid.isNullOrEmpty() || messageText.isNullOrEmpty()) {
                     PersistentLog.e(context, Constants.logTag, "Missing required parameters for LikeMessage")
                     return
                 }
-                
-                // Show "Sending..." while processing
-                updateReactionButton(
-                    context, 
-                    notificationId, 
-                    chatGuid, 
-                    messageGuid, 
-                    messageText, 
-                    reactionType, 
-                    reactionSent,
-                    channelId,
-                    tag,
-                    buttonText = "Sending..."
-                )
-                
-                // Use the new HttpService to send the tapback without Flutter engine
-                // If reaction was already sent, prefix with "-" to remove it
+
+                // Look up (never create) the PendingIntent that delivered this legacy action.
+                val app = context.applicationContext
+                val notificationId = intent.getIntExtra("notificationId", 0)
+                val original = if (intent.hasExtra("notificationId")) PendingIntent.getBroadcast(
+                    app, notificationId + 1, intent,
+                    PendingIntent.FLAG_NO_CREATE or
+                        (if (intent.data == null) PendingIntent.FLAG_MUTABLE else PendingIntent.FLAG_IMMUTABLE)
+                ) else null
+                val sending = original?.let { redrawReaction(app, intent, it, reactionSent, "Sending...") }
+
                 val reactionToSend = if (reactionSent) "-$reactionType" else reactionType
-                val httpService = HttpService(context)
-                httpService.sendTapback(
+                val main = Handler(Looper.getMainLooper())
+                HttpService(app).sendTapback(
                     chatGuid = chatGuid,
                     selectedMessageText = messageText,
                     selectedMessageGuid = messageGuid,
                     reaction = reactionToSend,
-                    onSuccess = { response ->
-                        val actionName = if (reactionSent) "removed" else "sent"
-                        PersistentLog.i(context, Constants.logTag, "Reaction ($reactionToSend) $actionName successfully")
-                        
-                        // Update the notification to toggle the button label
-                        updateReactionButton(
-                            context, 
-                            notificationId, 
-                            chatGuid, 
-                            messageGuid, 
-                            messageText, 
-                            reactionType, 
-                            !reactionSent,
-                            channelId,
-                            tag
-                        )
+                    onSuccess = {
+                        if (sending != null) main.post {
+                            redrawReaction(app, intent, sending, !reactionSent)
+                        }
                     },
                     onError = { error ->
-                        PersistentLog.e(context, Constants.logTag, "Failed to send reaction: $error")
-                        
-                        // Show error state, then revert after a delay
-                        updateReactionButton(
-                            context, 
-                            notificationId, 
-                            chatGuid, 
-                            messageGuid, 
-                            messageText, 
-                            reactionType, 
-                            reactionSent,
-                            channelId,
-                            tag,
-                            buttonText = "Error - Retry"
-                        )
+                        PersistentLog.e(app, Constants.logTag, "Failed to send reaction: $error")
+                        if (sending != null) main.post {
+                            redrawReaction(app, intent, sending, reactionSent, "Error - Retry")
+                        }
                     }
                 )
             }
         }
     }
 
-    private fun updateReactionButton(
+    // Receiver and callbacks run on Main, as does notification posting. The exact
+    // action installed for Sending... pins completion to that redraw, not the slot.
+    private fun redrawReaction(
         context: Context,
-        notificationId: Int,
-        chatGuid: String,
-        messageGuid: String,
-        messageText: String,
-        reactionType: String,
+        intent: Intent,
+        expectedAction: PendingIntent,
         reactionSent: Boolean,
-        channelId: String?,
-        tag: String?,
         buttonText: String? = null
-    ) {
-        val notificationManager = context.getSystemService(NotificationManager::class.java)
-        
-        // Get the existing notification
-        val existingNotification = notificationManager.activeNotifications.firstOrNull { 
-            it.id == notificationId && it.tag == tag 
-        } ?: return
-        
-        // Rebuild the notification with updated action
-        val oldBuilder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            Notification.Builder.recoverBuilder(context, existingNotification.notification)
-        } else {
-            return // Can't update on older versions
+    ): PendingIntent? {
+        val id = intent.getIntExtra("notificationId", 0)
+        val tag = intent.getStringExtra("tag")
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val notification = manager.activeNotifications.firstOrNull {
+            it.id == id && it.tag == tag &&
+                it.notification.extras.getString("chatGuid") == intent.getStringExtra("chatGuid") &&
+                it.notification.extras.getString("messageGuid") == intent.getStringExtra("messageGuid")
+        }?.notification ?: return null
+        val actions = notification.actions ?: return null
+        val index = actions.indexOfFirst { it.actionIntent == expectedAction }
+        if (index < 0) return null
+
+        val nextAction = PendingIntent.getBroadcast(context, id + 1,
+            Intent(intent).putExtra("reactionSent", reactionSent)
+                .setDataAndType(Uri.parse("bubblebeam-reaction:${UUID.randomUUID()}"), "LikeMessage"),
+            PendingIntent.FLAG_IMMUTABLE)
+        val title = buttonText ?: when (intent.getStringExtra("reactionType")) {
+            "love" -> if (reactionSent) "Un-Love" else "Love"
+            else -> if (reactionSent) "Un-Like" else "Like"
         }
-        
-        // Create new extras with updated reaction state
-        val extras = Bundle()
-        extras.putString("chatGuid", chatGuid)
-        extras.putString("messageGuid", messageGuid)
-        extras.putString("channelId", channelId)
-        extras.putString("tag", tag)
-        extras.putBoolean("reactionSent", reactionSent)
-        
-        // Create the updated reaction intent
-        val likeIntent = PendingIntent.getBroadcast(
-            context,
-            notificationId + 1,
-            Intent(context, InternalIntentReceiver::class.java)
-                .putExtras(extras)
-                .putExtra("notificationId", notificationId)
-                .putExtra("messageText", messageText)
-                .putExtra("reactionType", reactionType)
-                .putExtra("reactionSent", reactionSent)
-                .setType("LikeMessage"),
-            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        
-        // Update button label based on state
-        val actionTitle = buttonText ?: when {
-            reactionType == "love" && reactionSent -> "Un-Love"
-            reactionType == "love" && !reactionSent -> "Love"
-            reactionType == "like" && reactionSent -> "Un-Like"
-            else -> "Like"
-        }
-        
-        val likeAction = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            Notification.Action.Builder(
-                null,
-                actionTitle,
-                likeIntent
-            ).build()
-        } else {
-            return
-        }
-        
-        // Clear existing actions and rebuild
-        oldBuilder.setActions()
-        
-        // Re-add mark as read action (get from original notification if possible)
-        val markAsReadIntent = PendingIntent.getBroadcast(
-            context,
-            notificationId + Constants.pendingIntentMarkReadOffset,
-            Intent(context, InternalIntentReceiver::class.java)
-                .putExtras(extras)
-                .putExtra("notificationId", notificationId)
-                .setType("MarkChatRead"),
-            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        
-        val markAsReadAction = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            Notification.Action.Builder(null, "Mark As Read", markAsReadIntent).build()
-        } else {
-            return
-        }
-        
-        // Re-add reply action
-        val replyIntent = PendingIntent.getBroadcast(
-            context,
-            notificationId,
-            Intent(context, InternalIntentReceiver::class.java)
-                .putExtras(extras)
-                .putExtra("notificationId", notificationId)
-                .setType("ReplyChat"),
-            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        
-        val remoteInput = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            android.app.RemoteInput.Builder("text_reply").setLabel("Reply").build()
-        } else {
-            return
-        }
-        
-        val replyAction = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            Notification.Action.Builder(null, "Reply", replyIntent)
-                .addRemoteInput(remoteInput)
-                .build()
-        } else {
-            return
-        }
-        
-        oldBuilder.addAction(markAsReadAction)
-        oldBuilder.addAction(replyAction)
-        oldBuilder.addAction(likeAction)
-        
-        // Post the updated notification
-        oldBuilder.setOnlyAlertOnce(true)
-        notificationManager.notify(tag, notificationId, oldBuilder.build())
+        val replacement = Notification.Action.Builder(actions[index].getIcon(), title, nextAction).build()
+        val builder = Notification.Builder.recoverBuilder(context, notification)
+        builder.setActions(*actions.copyOf().apply { set(index, replacement) })
+        builder.setOnlyAlertOnce(true)
+        manager.notify(tag, id, builder.build())
+        return nextAction
     }
 }

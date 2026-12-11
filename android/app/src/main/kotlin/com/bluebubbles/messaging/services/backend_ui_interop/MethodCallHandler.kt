@@ -109,6 +109,7 @@ class MethodCallHandler {
                 MainActivity.setDartReady(true, context)
                 result.success(null)
             }
+            ReplyHandoff.EPOCH_METHOD -> result.success(ReplyHandoff.processEpoch)
             "composer-editor-snapshot" -> {
                 val root = (context as? android.app.Activity)?.window?.decorView
                 result.success(com.bluebubbles.messaging.ComposerEditorSnapshot.capture(root))

@@ -40,11 +40,11 @@ Future<List<String>> columnNames(AppDatabase database, String table) async {
 }
 
 void main() {
-  test('in-memory database opens at schema v2 with foreign keys and required tables', () async {
+  test('in-memory database opens at schema v12 with foreign keys and required tables', () async {
     final database = AppDatabase.inMemory();
     addTearDown(database.close);
 
-    expect(database.schemaVersion, 9);
+    expect(database.schemaVersion, 12);
     expect(await pragmaInt(database, 'foreign_keys'), 1);
     expect(await tableNames(database), containsAll(requiredStageOneTables));
   });

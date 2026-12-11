@@ -104,13 +104,33 @@ class HistoryRecoveryRestore {
     return RecoveryPlan._(null, await HistoryRecoveryPreview(r).scanAll(r, afterId: args.$1), stamp, schema);
   }
 
+  /// Read one displayed bulk row without granting fresh restore authority.
+  Future<String?> readMessageDetail(RecoveryPlan plan, int id) async {
+    if (plan.guid != null) return null;
+    final displayed = plan.inventory.rows.where((row) => row['id'] == id);
+    if (displayed.isEmpty) return null;
+    final guid = displayed.single['guid'];
+    return db.snapshot((r) async {
+      await _checkReview(r, plan.stamp, plan.schema);
+      final rows = await r.select('SELECT text FROM messages WHERE id = ? AND guid = ? AND date_deleted_us IS NULL', [
+        id,
+        guid,
+      ]);
+      return rows.isEmpty ? null : rows.single['text'] as String?;
+    });
+  }
+
+  static Future<void> _checkReview(DbReader r, String expectedStamp, String expectedSchema) async {
+    await _stable(r);
+    if (await _stamp(r) != expectedStamp || await _schema(r) != expectedSchema) throw StateError('Review is stale');
+  }
+
   /// Another bounded page from the SAME immutable review generation. A live
   /// mutation invalidates it, never silently supplies fresh restore authority.
   Future<RecoveryPlan> page(RecoveryPlan plan, int afterId) => plan.guid == null
       ? db.readOffIsolate((afterId, plan.stamp, plan.schema), _readBulk)
       : db.snapshot((r) async {
-          await _stable(r);
-          if (await _stamp(r) != plan.stamp || await _schema(r) != plan.schema) throw StateError('Review is stale');
+          await _checkReview(r, plan.stamp, plan.schema);
           return RecoveryPlan._(
             plan.guid,
             await HistoryRecoveryPreview(r).scan(plan.guid!, afterId: afterId, candidatesOnly: true),

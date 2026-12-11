@@ -30,6 +30,12 @@ bool? unreadAfterIncomingMessage(
   return dateRead == null && !isBeforeChatRead(dateCreated, chatReadAt) ? true : null;
 }
 
+/// Current Apple cutoff for legacy (non-admission) callers. New timestamps
+/// are only written to SQLite; prefs are a fallback for existing installs.
+Future<DateTime?> chatReadCutoff(String guid) async =>
+    (kIsWeb ? null : await MessagingStore.current.appleReadCutoffForGuid(guid)) ??
+    (GetIt.I.isRegistered<SharedPreferencesService>() ? await PrefsSvc.messaging.getChatReadAt(guid) : null);
+
 /// Whether a message from me must clear the chat's notifications itself.
 /// Normally they are cleared as a side effect of the chat flipping to read,
 /// but Apple's read sync can mark the chat read first, and then a reply sent
@@ -484,25 +490,36 @@ class Chat {
       {bool changeUnreadStatus = true,
       bool checkForMessageText = true,
       bool clearNotificationsIfFromMe = true,
-      List<Attachment> attachments = const []}) async {
+      List<Attachment> attachments = const [],
+      String? liveOriginGuid}) async {
+    // A soft-deleted chat still uses the existing non-authorizing revival path.
+    if (dateDeleted != null || !changeUnreadStatus) liveOriginGuid = null;
     // Save the message using the interface
     Message? latest = dbLatestMessage.target;
     Message? newMessage;
     bool isNewer = false;
 
     try {
+      final chatReadAt = liveOriginGuid != null && GetIt.I.isRegistered<SharedPreferencesService>()
+          ? await PrefsSvc.messaging.getChatReadAt(guid)
+          : null;
       final result = await ChatInterface.addMessageToChat(
         messageData: message.toMap(),
         attachmentsData: attachments.map((e) => e.toMap()).toList(),
         chatData: toMap(),
         latestMessageData: (latest ?? Message(dateCreated: DateTime.fromMillisecondsSinceEpoch(0), guid: guid)).toMap(),
         checkForMessageText: checkForMessageText,
+        liveOriginGuid: liveOriginGuid,
+        chatReadAt: chatReadAt,
       );
 
-      // Extract from MessageSaveResult
+      // Live persistence is complete. Its owner and latest pointer come from
+      // SQLite. The caller owns post-commit UI/notification work.
+      if (liveOriginGuid != null || result.alreadyStored) return result;
       newMessage = result.message;
       isNewer = result.isNewer;
     } catch (ex, stacktrace) {
+      if (liveOriginGuid != null) rethrow;
       newMessage = message.guid == null ? null : await MessagingStore.current.messageByGuid(message.guid!);
       if (newMessage == null) {
         Logger.error("Failed to add message (GUID: ${message.guid}) to chat (GUID: $guid)",
@@ -536,8 +553,7 @@ class Chat {
         isFromMe: message.isFromMe!,
         dateRead: message.dateRead,
         dateCreated: message.dateCreated,
-        chatReadAt:
-            GetIt.I.isRegistered<SharedPreferencesService>() ? await PrefsSvc.messaging.getChatReadAt(guid) : null,
+        chatReadAt: message.isFromMe! ? null : await chatReadCutoff(guid),
       );
       if (unread == false) {
         final wasUnread = hasUnreadMessage ?? false;

@@ -39,6 +39,12 @@ enum MessageEventType {
   updatedMessage,
 }
 
+// Only errors at the live persistence boundary ask the push worker to retry.
+class _LiveArrivalFailure implements Exception {
+  const _LiveArrivalFailure(this.cause);
+  final Object cause;
+}
+
 // ─── Payload ─────────────────────────────────────────────────────────────────
 
 /// A fully-parsed incoming message event, regardless of transport.
@@ -285,9 +291,12 @@ class IncomingMessageHandler {
     final previous = guid != null ? (_inflightByGuid[guid] ?? Future.value()) : Future.value();
 
     final next = previous.then((_) => _dispatchPayload(payload)).catchError((e, st) {
+      if (e is _LiveArrivalFailure && payload.source == MessageSource.methodChannel) {
+        entry.completer.completeError(e.cause, st);
+      }
       Logger.error(
         'Unhandled error processing ${payload.type.name} for ${payload.message.guid}',
-        error: e,
+        error: e is _LiveArrivalFailure ? e.cause : e,
         trace: st,
         tag: _tag,
       );
@@ -300,14 +309,13 @@ class IncomingMessageHandler {
       });
     }
 
-    // Forward completion/error to the caller's future, then free the slot.
-    next.then((_) => entry.completer.complete(), onError: (e, s) => entry.completer.completeError(e, s)).whenComplete(
-      () {
-        _activeSlots--;
-        activeConcurrency.value = _activeSlots;
-        _drain();
-      },
-    );
+    // A retriable failure completes this caller, not the per-GUID tail.
+    next.then((_) {
+      if (!entry.completer.isCompleted) entry.completer.complete();
+      _activeSlots--;
+      activeConcurrency.value = _activeSlots;
+      _drain();
+    });
   }
 
   Future<void> _dispatchPayload(IncomingPayload payload) async {
@@ -389,12 +397,27 @@ class IncomingMessageHandler {
     //    Only suppress the "from me" notification clear for reactions so that a
     //    notification-triggered reaction doesn't lose its source notification.
     final clearNotificationFromMe = (m.isFromMe ?? false) && m.associatedMessageGuid == null;
-    final result = await c.addMessage(
-      m,
-      clearNotificationsIfFromMe: clearNotificationFromMe,
-      attachments: incomingAttachments,
-    );
+    final liveOriginGuid = !(m.isFromMe ?? false) && payload.source != MessageSource.apiResponse && c.dateDeleted == null
+        ? payload.chat.guid
+        : null;
+    final result = await c
+        .addMessage(
+          m,
+          clearNotificationsIfFromMe: clearNotificationFromMe,
+          attachments: incomingAttachments,
+          liveOriginGuid: liveOriginGuid,
+        )
+        .catchError((Object error, StackTrace stack) {
+          if (liveOriginGuid == null) Error.throwWithStackTrace(error, stack);
+          Error.throwWithStackTrace(_LiveArrivalFailure(error), stack);
+        });
+    if (result.alreadyStored) {
+      await _processUpdatedMessage(payload.copyWith(type: MessageEventType.updatedMessage));
+      return;
+    }
     final saved = result.message;
+    final liveOwner = result.liveOwner;
+    if (liveOwner != null) c = liveOwner;
 
     // 5. Mark as processed before any async I/O so a duplicate delivery that
     //    races in while we're playing a sound or sending a notification skips.
@@ -407,6 +430,21 @@ class IncomingMessageHandler {
       if (saved.guid != null) _flushPendingUpdate(saved.guid!, c);
       return;
     }
+
+    if (liveOwner != null && liveOwner.dateDeleted == null && result.isNewer && liveOwner.isArchived == true &&
+        SettingsSvc.settings.unarchiveOnNewMessage.value) {
+      try {
+        if (await MessagingStore.current.unarchiveAfterLiveArrival(liveOwner.id!, liveOwner.guid, liveOriginGuid!)) {
+          liveOwner.isArchived = false;
+          liveOwner.isPinned = false;
+        }
+      } catch (e, s) {
+        // This is a separate, optional write. It must not turn a committed
+        // live arrival into retryable ingress or suppress its notification.
+        Logger.warn('Failed to unarchive after committed live arrival', error: e, trace: s, tag: _tag);
+      }
+    }
+    if (liveOwner != null && saved.isParticipantEvent) unawaited(liveOwner.serverSyncParticipantsAsync());
 
     // 6. Complete any pending outgoing send-progress tracker.
     if (tempGuid != null && GetIt.I.isRegistered<OutgoingMessageHandler>()) {
@@ -429,7 +467,8 @@ class IncomingMessageHandler {
       // when this chat is the one currently open.  Clear it on the in-memory
       // object before propagating to the UI so the badge never increments for
       // the active chat, then persist the read state asynchronously.
-      if (ChatsSvc.isChatActive(c.guid)) {
+      final active = ChatsSvc.isChatActive(c.guid);
+      if (active) {
         c.hasUnreadMessage = false;
         unawaited(ChatsSvc.setChatHasUnread(c, false, force: true));
       }
@@ -446,7 +485,10 @@ class IncomingMessageHandler {
       } else {
         await ChatsSvc.addChat(c, immediate: true);
       }
-      ChatsSvc.updateChatLatestMessage(c.guid, saved);
+      if (!active && liveOwner != null) unawaited(ChatsSvc.refreshMountedUnread(c.guid));
+      // The live owner's projection already includes the actual SQLite
+      // preview. Do not follow it with the legacy fire-and-forget chat save.
+      if (liveOwner == null) ChatsSvc.updateChatLatestMessage(c.guid, saved);
 
       // Fire after the ChatState exists (addChat above) so a contact link
       // resolved during hydration isn't dropped by ChatsService.updateChat's
@@ -460,11 +502,19 @@ class IncomingMessageHandler {
     // Must be awaited: the notification pipeline posts a MethodChannel call back
     // to Android. Without await, the DartWorker engine can be destroyed before
     // that call fires, silently dropping the notification.
-    if (GetIt.I.isRegistered<NotificationsService>()) {
-      await GetIt.I.isReady<NotificationsService>();
-      await NotificationsSvc.tryCreateNewMessageNotification(saved, c);
-    } else {
-      Logger.warn('NotificationsService not registered yet; skipping notification for ${saved.guid}', tag: _tag);
+    // A live inbound notice needs the same committed admission as unread.
+    // Presentation may still suppress it, e.g. for mute or active-chat state.
+    if (liveOriginGuid == null || result.unreadGeneration != null) {
+      if (GetIt.I.isRegistered<NotificationsService>()) {
+        await GetIt.I.isReady<NotificationsService>();
+        await NotificationsSvc.tryCreateNewMessageNotification(
+          saved,
+          c,
+          unreadGeneration: result.unreadGeneration,
+        );
+      } else {
+        Logger.warn('NotificationsService not registered yet; skipping notification for ${saved.guid}', tag: _tag);
+      }
     }
 
     // 10.5. Group photo changes — fetch/clear icon from server now that the

@@ -175,6 +175,7 @@ class ChatState {
   }
 
   void updateHasUnreadInternal(bool value) {
+    chat.hasUnreadMessage = value;
     if (hasUnreadMessage.value != value) {
       hasUnreadMessage.value = value;
     }
@@ -443,11 +444,11 @@ class ChatState {
   }
 
   /// Update the state from a chat object (useful when chat is updated from DB)
-  void updateFromChat(Chat updatedChat) {
+  void updateFromChat(Chat updatedChat, {bool updateUnread = true}) {
     // Update observables using internal methods
     updateIsPinnedInternal(updatedChat.isPinned ?? false);
     updatePinIndexInternal(updatedChat.pinIndex);
-    updateHasUnreadInternal(updatedChat.hasUnreadMessage ?? false);
+    if (updateUnread) updateHasUnreadInternal(updatedChat.hasUnreadMessage ?? false);
     updateMutedInternal(updatedChat.muteType, updatedChat.muteArgs);
     updateArchivedInternal(updatedChat.isArchived ?? false);
     updateDisplayNameInternal(updatedChat.currentName);
@@ -505,7 +506,6 @@ class ChatState {
     // Merge the updated chat properties into the underlying chat object
     chat.isPinned = updatedChat.isPinned;
     chat.pinIndex = updatedChat.pinIndex;
-    chat.hasUnreadMessage = updatedChat.hasUnreadMessage;
     chat.muteType = updatedChat.muteType;
     chat.muteArgs = updatedChat.muteArgs;
     chat.isArchived = updatedChat.isArchived;

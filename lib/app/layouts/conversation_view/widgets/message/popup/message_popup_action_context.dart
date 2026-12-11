@@ -23,6 +23,7 @@ class MessagePopupServerDetails {
 class MessagePopupActionContext {
   final BuildContext context;
   final BuildContext widthContext;
+  final FocusNode? priorFocus;
   final ConversationViewController cvController;
   final MessageState messageState;
   final Message message;
@@ -39,6 +40,7 @@ class MessagePopupActionContext {
   const MessagePopupActionContext({
     required this.context,
     required this.widthContext,
+    this.priorFocus,
     required this.cvController,
     required this.messageState,
     required this.message,

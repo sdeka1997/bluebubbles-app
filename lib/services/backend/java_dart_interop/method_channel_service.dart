@@ -68,7 +68,7 @@ class MethodChannelService implements MethodChannelServiceDelegate {
 
     channel = MethodChannel('com.bluebubbles.messaging', const StandardMethodCodec(), binaryMessenger);
     actions = MethodChannelActions(this);
-    _handlers = MethodChannelHandlers(this);
+    _handlers = MethodChannelHandlers(this, loadReplyProcessEpoch: _loadReplyProcessEpoch);
 
     // Only set a method call handler on direct-engine connections. Isolates
     // using BackgroundIsolateBinaryMessenger should not own a channel handler.
@@ -96,6 +96,14 @@ class MethodChannelService implements MethodChannelServiceDelegate {
     if (binaryMessenger == null && !headless) unawaited(createAllNotificationChannels());
 
     Logger.debug("MethodChannelService initialized");
+  }
+
+  Future<String?> _loadReplyProcessEpoch() async {
+    try {
+      return await channel.invokeMethod<String>('notification-reply-process-epoch').timeout(const Duration(seconds: 5));
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<bool> _callHandler(MethodCall call) async {

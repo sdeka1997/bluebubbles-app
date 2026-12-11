@@ -130,6 +130,7 @@ class MethodChannelActions {
     required bool showReactionAction,
     required String reactionType,
     bool silent = false,
+    String? unreadGeneration,
   }) async {
     await service.invokeMethod('create-incoming-message-notification', {
       'channel_id': channelId,
@@ -147,6 +148,7 @@ class MethodChannelActions {
       'show_reaction_action': showReactionAction,
       'reaction_type': reactionType,
       'silent': silent,
+      'unread_generation': ?unreadGeneration,
     });
   }
 

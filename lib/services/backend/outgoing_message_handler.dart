@@ -1,5 +1,6 @@
 import 'package:bluebubbles/models/models.dart' show AttachmentUploadProgress;
 import 'package:bluebubbles/services/backend/accepted_message.dart';
+import 'package:bluebubbles/services/backend/notification_reply.dart';
 import 'dart:async';
 import 'dart:collection';
 import 'package:bluebubbles/database/models.dart';
@@ -33,10 +34,19 @@ OutgoingMessageHandler get OutgoingMsgHandler => GetIt.I<OutgoingMessageHandler>
 
 // ─── Internal queue entry ─────────────────────────────────────────────────────
 
+enum ReplySendOutcome { confirmed, rejected, unconfirmed, inProgress, retryable }
+
 class _OutgoingEntry {
   final OutgoingQueueItem item;
+  final Completer<ReplySendOutcome>? replyOutcome;
 
-  _OutgoingEntry(this.item);
+  final NotificationReply? durableReply;
+
+  _OutgoingEntry(this.item, [this.replyOutcome, this.durableReply]);
+
+  void settleReply(ReplySendOutcome outcome) {
+    if (replyOutcome case final result? when !result.isCompleted) result.complete(outcome);
+  }
 }
 
 // ─── Handler ─────────────────────────────────────────────────────────────────
@@ -196,22 +206,48 @@ class OutgoingMessageHandler {
     // Prep the item (writes temp messages / copies attachment files to disk),
     // retrying a transient failure and surfacing a terminal one as a failed
     // message so it is never silently dropped. See [_prepItemWithRetry].
-    final prep = await _prepItemWithRetry(item);
-    if (!prep.ok) return;
-    final returned = prep.result;
+    final prepared = await _prepItemWithRetry(item);
+    if (prepared == null) return;
+    _enqueuePrepared(item.chat, prepared.map((message) => _OutgoingEntry(_copyWithMessage(item, message))));
+  }
 
-    if (returned is List<Message>) {
-      // _persistOutgoingMessages already saved each message to the DB; create a queue
-      // entry for each one with the message that was actually saved.
-      for (final m in returned) {
-        _queue.add(_OutgoingEntry(_copyWithMessage(item, m)));
-      }
-    } else {
-      // Attachment: prepAttachment already saved it; keep the original item.
-      _queue.add(_OutgoingEntry(item));
-    }
+  /// A native reply waits for finalization, not for the queue's move-on race.
+  /// If legacy send prep splits the reply, every part must be confirmed.
+  Future<ReplySendOutcome> queueNotificationReply(Chat chat, Message message) async {
+    final item = OutgoingMessage(chat: chat, message: message, clearNotificationsIfFromMe: false);
+    _ensureTempGuid(item);
+    final prepared = await _prepItemWithRetry(item);
+    if (prepared == null || prepared.isEmpty) return ReplySendOutcome.unconfirmed;
+    final entries = [
+      for (final saved in prepared) _OutgoingEntry(_copyWithMessage(item, saved), Completer<ReplySendOutcome>()),
+    ];
+    _enqueuePrepared(chat, entries);
+    final outcomes = await Future.wait(entries.map((entry) => entry.replyOutcome!.future));
+    if (outcomes.contains(ReplySendOutcome.rejected)) return ReplySendOutcome.rejected;
+    if (outcomes.contains(ReplySendOutcome.unconfirmed)) return ReplySendOutcome.unconfirmed;
+    return ReplySendOutcome.confirmed;
+  }
 
-    pendingChatGuids.add(item.chat.guid);
+  Future<({String phase, Chat? chat, Message? message})> prepareDurableReply(NotificationReply reply, String text) =>
+      reply.prepare((chat) {
+        final message = Message(text: text, dateCreated: DateTime.now(), hasAttachments: false, isFromMe: true,
+            handleId: 0, appleChatGuid: chat.guid)..generateTempGuid();
+        final built = _buildOutgoingMessages(chat, message, null, isRetry: false);
+        return built.length == 1 ? built.single : null;
+      });
+
+  Future<ReplySendOutcome> queueDurableReply(NotificationReply reply, Chat chat, Message message) {
+    final result = Completer<ReplySendOutcome>();
+    _enqueuePrepared(chat, [
+      _OutgoingEntry(OutgoingMessage(chat: chat, message: message, clearNotificationsIfFromMe: false), result, reply),
+    ]);
+    return result.future;
+  }
+
+  void _enqueuePrepared(Chat chat, Iterable<_OutgoingEntry> entries) {
+    // Every dispatch carries the saved row, including uploads.
+    _queue.addAll(entries);
+    pendingChatGuids.add(chat.guid);
     unawaited(_processNext());
   }
 
@@ -242,17 +278,14 @@ class OutgoingMessageHandler {
   /// regenerated the GUID on every attempt, which desynced it from the GUID
   /// this loop was checking, so retries could silently duplicate a message).
   ///
-  /// Returns `(ok: true, result: <prep output>)` on success — result is a
-  /// `List<Message>` for messages and `null` for attachments — or
-  /// `(ok: false, ...)` once a terminal failure has been finalized (the caller
-  /// should stop).
-  Future<({bool ok, dynamic result})> _prepItemWithRetry(OutgoingQueueItem item) async {
+  /// Returns the saved messages on success, or null after a terminal prep failure.
+  Future<List<Message>?> _prepItemWithRetry(OutgoingQueueItem item) async {
     final isAttachment = item is OutgoingAttachment;
 
     List<Message>? built;
     if (!isAttachment) {
       built = _buildOutgoingMessages(item.chat, item.message, item.reaction, isRetry: item.isRetry);
-      if (built.isEmpty) return (ok: true, result: <Message>[]);
+      if (built.isEmpty) return const <Message>[];
     }
 
     Object? lastError;
@@ -262,19 +295,14 @@ class OutgoingMessageHandler {
       attempts = attempt;
       try {
         if (isAttachment) {
-          await prepAttachment(item.chat, item.message, item.attachment);
-          return (ok: true, result: null);
-        } else {
-          return (
-            ok: true,
-            result: await _persistOutgoingMessages(
-              item.chat,
-              built!,
-              item.reaction,
-              clearNotificationsIfFromMe: item.clearNotificationsIfFromMe,
-            ),
-          );
+          return [await prepAttachment(item.chat, item.message, item.attachment)];
         }
+        return await _persistOutgoingMessages(
+          item.chat,
+          built!,
+          item.reaction,
+          clearNotificationsIfFromMe: item.clearNotificationsIfFromMe,
+        );
       } catch (ex, st) {
         lastError = ex;
         lastStack = st;
@@ -317,7 +345,7 @@ class OutgoingMessageHandler {
       );
     }
     item.completer?.completeError(lastError ?? StateError('Outgoing prep failed'));
-    return (ok: false, result: null);
+    return null;
   }
 
   OutgoingQueueItem _copyWithMessage(OutgoingQueueItem item, Message message) {
@@ -372,22 +400,18 @@ class OutgoingMessageHandler {
       final item = entry.item;
 
       try {
-        await _handleSend(() => _dispatchItem(item), item.chat).catchError((err) async {
-          if (SettingsSvc.settings.cancelQueuedMessages.value) {
+        await _handleSend(() => _dispatchItem(entry), item.chat).catchError((err) async {
+          if (entry.durableReply == null && !isUnansweredSend(err) && SettingsSvc.settings.cancelQueuedMessages.value) {
             // Cancel all subsequent messages for the same chat.
-            final toCancel = _queue.where((e) => e.item.chat.guid == item.chat.guid).map((e) => e.item).toList();
+            final toCancel = _queue.where((e) => e.item.chat.guid == item.chat.guid).toList();
             for (final pending in toCancel) {
-              _queue.removeWhere((e) => e.item == pending);
-              final m = pending.message;
-              final tempGuid = m.guid!;
-              m.error = MessageError.BAD_REQUEST.code;
-              m.errorMessage = 'Canceled due to previous failure';
-              await _finalizeOutgoingFailure(pending.chat, m, tempGuid);
+              await _cancelEntry(pending, MessageError.BAD_REQUEST.code, 'Canceled due to previous failure');
             }
           }
         });
         item.completer?.complete();
       } catch (ex, st) {
+        entry.settleReply(ReplySendOutcome.unconfirmed);
         Logger.error('Failed to handle outgoing queue item', error: ex, trace: st, tag: _tag);
         item.completer?.completeError(ex);
       }
@@ -418,16 +442,25 @@ class OutgoingMessageHandler {
   /// Callers must snapshot the relevant entries *before* passing them in,
   /// since the iterable is evaluated lazily against the live queue.
   Future<void> _cancelEntries(Iterable<_OutgoingEntry> entries) async {
-    final toCancel = entries.map((e) => e.item).toList();
+    final toCancel = entries.toList();
     for (final pending in toCancel) {
-      _queue.removeWhere((e) => e.item == pending);
-      final m = pending.message;
-      m.error = ClientMessageError.userCanceled.code;
-      m.errorMessage = 'Canceled by user';
-      await _finalizeOutgoingFailure(pending.chat, m, m.guid!);
+      await _cancelEntry(pending, ClientMessageError.userCanceled.code, 'Canceled by user');
     }
     if (toCancel.isNotEmpty) {
       pendingChatGuids.assignAll(_queue.map((e) => e.item.chat.guid).toSet());
+    }
+  }
+
+  Future<void> _cancelEntry(_OutgoingEntry entry, int error, String reason) async {
+    if (!_queue.remove(entry)) return;
+    final item = entry.item;
+    final message = item.message;
+    message.error = error;
+    message.errorMessage = reason;
+    try {
+      await _finalizeOutgoingFailure(item.chat, message, message.guid!);
+    } finally {
+      entry.settleReply(ReplySendOutcome.unconfirmed);
     }
   }
 
@@ -493,6 +526,7 @@ class OutgoingMessageHandler {
     required Future<Map<String, dynamic>> Function() httpCall,
     required Future<void> Function(Map<String, dynamic> data) onSuccess,
     required Future<void> Function(Object error, StackTrace stack) onError,
+    void Function()? onFinalizationError,
   }) {
     final race = Completer<void>();
     registerSendProgressTracker(tempGuid, chat, race);
@@ -512,6 +546,7 @@ class OutgoingMessageHandler {
       try {
         await onSuccess(data);
       } catch (ex, st) {
+        onFinalizationError?.call();
         Logger.warn('Send success handler threw for $tempGuid', error: ex, trace: st, tag: _tag);
       }
       if (!race.isCompleted) race.complete();
@@ -526,6 +561,7 @@ class OutgoingMessageHandler {
       try {
         await onError(error, stack);
       } catch (ex, st) {
+        onFinalizationError?.call();
         Logger.warn('Send error handler threw for $tempGuid', error: ex, trace: st, tag: _tag);
       }
       if (!race.isCompleted) race.completeError(error, stack);
@@ -544,11 +580,15 @@ class OutgoingMessageHandler {
     required Future<void> Function(Object error, StackTrace stack) onError,
   }) => _sendWithRace(tempGuid: tempGuid, chat: chat, httpCall: httpCall, onSuccess: onSuccess, onError: onError);
 
-  Future<void> _dispatchItem(OutgoingQueueItem item) {
+  Future<void> _dispatchItem(_OutgoingEntry entry) {
+    final item = entry.item;
     switch (item.type) {
       case QueueType.sendMessage:
         final typed = item as OutgoingMessage;
-        return sendMessage(typed.chat, typed.message, null, null);
+        return entry.replyOutcome == null
+            ? sendMessage(typed.chat, typed.message, null, null)
+            : _sendMessage(typed.chat, typed.message, null, null,
+                replyOutcome: entry.settleReply, durableReply: entry.durableReply);
       case QueueType.sendReaction:
         final typed = item as OutgoingReaction;
         return sendMessage(typed.chat, typed.message, typed.selectedMessage, typed.reaction);
@@ -671,7 +711,7 @@ class OutgoingMessageHandler {
   /// Attachment metadata carries the original source path so the file can be
   /// copied without loading it into memory (except GIFs, which need
   /// optimisation).
-  Future<void> prepAttachment(Chat c, Message m, Attachment? attachment) async {
+  Future<Message> prepAttachment(Chat c, Message m, Attachment? attachment) async {
     if (attachment == null) {
       throw StateError('Missing attachment for sendAttachment prep on message ${m.guid}');
     }
@@ -756,6 +796,7 @@ class OutgoingMessageHandler {
     // Update ChatState immediately so the tile reflects the outgoing attachment
     // before the queue dispatches the HTTP call.
     ChatsSvc.updateChatLatestMessage(c.guid, savedMessage);
+    return savedMessage;
   }
 
   // ── Send methods ─────────────────────────────────────────────────────────
@@ -781,7 +822,16 @@ class OutgoingMessageHandler {
   }
 
   /// Sends a text message (or a reaction/tapback) to [c].
-  Future<void> sendMessage(Chat c, Message m, Message? selected, String? r) {
+  Future<void> sendMessage(Chat c, Message m, Message? selected, String? r) => _sendMessage(c, m, selected, r);
+
+  Future<void> _sendMessage(
+    Chat c,
+    Message m,
+    Message? selected,
+    String? r, {
+    void Function(ReplySendOutcome)? replyOutcome,
+    NotificationReply? durableReply,
+  }) {
     ChatsSvc.updateChat(c);
 
     // Only update latest message if the failed message is the current latest message.
@@ -796,71 +846,131 @@ class OutgoingMessageHandler {
       tempGuid: tempGuid,
       chat: c,
       httpCall: () async {
-        final t =
-            await SendTargetResolver.resolve(c, anchorGuid: r != null ? selected?.guid : m.threadOriginatorGuid);
+        final t = await SendTargetResolver.resolve(c, anchorGuid: r != null ? selected?.guid : m.threadOriginatorGuid);
         return r == null
-          ? SendMessageInterface.sendTextMessage(
-              chatGuid: t.guid,
-              tempGuid: tempGuid,
-              message: m.text!,
-              method: _resolveMethod(m),
-              selectedMessageGuid: m.threadOriginatorGuid,
-              effectId: m.expressiveSendStyleId,
-              subject: m.subject,
-              partIndex: int.tryParse(m.threadOriginatorPart?.split(':').firstOrNull ?? ''),
-              // Messages builds the link card before sending, as for links typed on the Mac.
-              ddScan: m.text!.hasUrl,
-              chatLookup: SendMessageInterface.chatLookup(t),
-            )
-          : SendMessageInterface.sendTapback(
-              chatGuid: t.guid,
-              selectedMessageText: selected!.text ?? '',
-              selectedMessageGuid: selected.guid!,
-              reaction: r,
-              partIndex: m.associatedMessagePart,
-              chatLookup: SendMessageInterface.chatLookup(t),
-            );
+            ? SendMessageInterface.sendTextMessage(
+                chatGuid: t.guid,
+                tempGuid: tempGuid,
+                message: m.text!,
+                method: _resolveMethod(m),
+                selectedMessageGuid: m.threadOriginatorGuid,
+                effectId: m.expressiveSendStyleId,
+                subject: m.subject,
+                partIndex: int.tryParse(m.threadOriginatorPart?.split(':').firstOrNull ?? ''),
+                // Messages builds the link card before sending, as for links typed on the Mac.
+                ddScan: m.text!.hasUrl,
+                chatLookup: SendMessageInterface.chatLookup(t),
+                durableReply: durableReply,
+              )
+            : SendMessageInterface.sendTapback(
+                chatGuid: t.guid,
+                selectedMessageText: selected!.text ?? '',
+                selectedMessageGuid: selected.guid!,
+                reaction: r,
+                partIndex: m.associatedMessagePart,
+                chatLookup: SendMessageInterface.chatLookup(t),
+              );
       },
-      onSuccess: (data) => _finalizeOutgoingSuccess(
-        c, tempGuid, data,
-        // Reactions live in the parent's associatedMessages list, not as
-        // top-level MessagesService entries.  Once the GUID is confirmed,
-        // explicitly update the parent so the badge reflects the real reaction.
-        onExtra: r != null
-            ? (confirmed) async {
-                if (confirmed.associatedMessageGuid != null) {
-                  final parentState =
-                      maybeFindMessagesSvc(c.guid)?.getMessageStateIfExists(confirmed.associatedMessageGuid!);
-                  if (parentState != null) {
-                    parentState.updateAssociatedMessageInternal(confirmed, tempGuid: tempGuid);
-                  } else {
-                    Logger.warn(
-                      'Parent MessageState not found for ${confirmed.associatedMessageGuid} when updating reaction',
-                      tag: _tag,
-                    );
+      onFinalizationError: () => replyOutcome?.call(ReplySendOutcome.unconfirmed),
+      onSuccess: (data) async {
+        if (durableReply != null) {
+          if (data['data'] == null && data['notificationReplyDisposition'] != null) {
+            replyOutcome?.call(await _projectDurableReplyDisposition(c, tempGuid, data));
+            return;
+          }
+          final Message accepted;
+          try {
+            accepted = await durableReply.accept(c, tempGuid, Message.fromMap(data['data']));
+          } catch (error) {
+            final settlement = await durableReply.settleFailure(error);
+            replyOutcome?.call(await _projectDurableReplyDisposition(c, tempGuid, settlement));
+            return;
+          }
+          replyOutcome?.call(ReplySendOutcome.confirmed);
+          _projectAcceptedMessage(c, tempGuid, accepted);
+          return;
+        }
+        final accepted = await _finalizeOutgoingSuccess(
+          c,
+          tempGuid,
+          data,
+          // Reactions live in the parent's associatedMessages list, not as
+          // top-level MessagesService entries.  Once the GUID is confirmed,
+          // explicitly update the parent so the badge reflects the real reaction.
+          onExtra: r != null
+              ? (confirmed) async {
+                  if (confirmed.associatedMessageGuid != null) {
+                    final parentState = maybeFindMessagesSvc(
+                      c.guid,
+                    )?.getMessageStateIfExists(confirmed.associatedMessageGuid!);
+                    if (parentState != null) {
+                      parentState.updateAssociatedMessageInternal(confirmed, tempGuid: tempGuid);
+                    } else {
+                      Logger.warn(
+                        'Parent MessageState not found for ${confirmed.associatedMessageGuid} when updating reaction',
+                        tag: _tag,
+                      );
+                    }
                   }
                 }
-              }
-            : null,
-      ),
-      onError: (error, stack) => _finalizeOutgoingFailure(
-        c, m, tempGuid,
-        logMessage: r == null ? 'Failed to send message' : 'Failed to send reaction',
-        error: error,
-        stack: stack,
-        // Reactions live in the parent's associatedMessages list, not as
-        // top-level MessagesService entries, so the standard updateMessage call
-        // inside _finalizeOutgoingFailure is a no-op for them.  Explicitly
-        // update the parent so the error badge propagates to the UI.
-        onExtra: r != null && m.associatedMessageGuid != null
-            ? (errorMsg) async {
-                maybeFindMessagesSvc(c.guid)
-                    ?.getMessageStateIfExists(m.associatedMessageGuid!)
-                    ?.updateAssociatedMessageInternal(errorMsg, tempGuid: tempGuid);
-              }
-            : null,
-      ),
+              : null,
+        );
+        replyOutcome?.call(_replyOutcome(accepted));
+      },
+      onError: (error, stack) async {
+        if (durableReply != null) {
+          replyOutcome?.call(ReplySendOutcome.unconfirmed);
+          return;
+        }
+        final accepted = await _finalizeOutgoingFailure(
+          c,
+          m,
+          tempGuid,
+          logMessage: r == null ? 'Failed to send message' : 'Failed to send reaction',
+          error: error,
+          stack: stack,
+          // Reactions live in the parent's associatedMessages list, not as
+          // top-level MessagesService entries, so the standard updateMessage call
+          // inside _finalizeOutgoingFailure is a no-op for them.  Explicitly
+          // update the parent so the error badge propagates to the UI.
+          onExtra: r != null && m.associatedMessageGuid != null
+              ? (errorMsg) async {
+                  maybeFindMessagesSvc(c.guid)
+                      ?.getMessageStateIfExists(m.associatedMessageGuid!)
+                      ?.updateAssociatedMessageInternal(errorMsg, tempGuid: tempGuid);
+                }
+              : null,
+        );
+        replyOutcome?.call(_replyOutcome(accepted));
+      },
     );
+  }
+
+  Future<ReplySendOutcome> _projectDurableReplyDisposition(Chat chat, String tempGuid, Map<String, dynamic> data) async {
+    if (data['settledGuid'] case final String guid) {
+      final row = await MessagingStore.current.messageByGuid(guid);
+      if (row != null && row.id == data['settledId'] && row.isFromMe == true && row.appleChatGuid == chat.guid &&
+          row.dateDeleted == null && row.chat.target != null && row.chat.target!.dateDeleted == null) {
+        final destination = row.chat.target!;
+        final failed = data['settledFailure'] == true && row.error != 0 && !row.isSendUnconfirmed;
+        _projectFailedSend(chat, destination, tempGuid, row, failed: failed);
+        if (failed) await _notifyFailedSend(destination);
+      }
+    }
+    return switch (data['notificationReplyDisposition']) {
+      'accepted' => ReplySendOutcome.confirmed,
+      'inProgress' => ReplySendOutcome.inProgress,
+      'retryable' => ReplySendOutcome.retryable,
+      _ => ReplySendOutcome.unconfirmed,
+    };
+  }
+
+  ReplySendOutcome _replyOutcome(Message accepted) {
+    if (accepted.isSendUnconfirmed) return ReplySendOutcome.unconfirmed;
+    if (accepted.error != 0) return ReplySendOutcome.rejected;
+    // A validated HTTP acknowledgement, or existing evidence selected by the
+    // failure finalizer, has an accepted permanent identity. It is not a receipt.
+    return accepted.guid?.startsWith('temp-') == false ? ReplySendOutcome.confirmed : ReplySendOutcome.unconfirmed;
   }
 
   /// Sends a multipart (mention / mixed-content) message.
@@ -875,11 +985,13 @@ class OutgoingMessageHandler {
 
     final tempGuid = m.guid!;
     final parts = m.attributedBody.first.runs
-        .map((e) => {
-              'text': m.attributedBody.first.string.substring(e.range.first, e.range.first + e.range.last),
-              'mention': e.attributes!.mention,
-              'partIndex': e.attributes!.messagePart,
-            })
+        .map(
+          (e) => {
+            'text': m.attributedBody.first.string.substring(e.range.first, e.range.first + e.range.last),
+            'mention': e.attributes!.mention,
+            'partIndex': e.attributes!.messagePart,
+          },
+        )
         .toList();
 
     return _sendWithRace(
@@ -899,7 +1011,9 @@ class OutgoingMessageHandler {
           chatLookup: SendMessageInterface.chatLookup(t),
         );
       },
-      onSuccess: (data) => _finalizeOutgoingSuccess(c, tempGuid, data),
+      onSuccess: (data) async {
+        await _finalizeOutgoingSuccess(c, tempGuid, data);
+      },
       onError: (error, stack) => _finalizeOutgoingFailure(
         c,
         m,
@@ -1031,7 +1145,7 @@ class OutgoingMessageHandler {
   /// Note: attachment success is finalized separately because
   /// attachment GUID swaps must complete *before* the message GUID swap — an
   /// ordering constraint that doesn't fit the [onExtra] model.
-  Future<void> _finalizeOutgoingSuccess(
+  Future<Message> _finalizeOutgoingSuccess(
     Chat c,
     String tempGuid,
     Map<String, dynamic> data, {
@@ -1040,6 +1154,7 @@ class OutgoingMessageHandler {
     final serverMessage = Message.fromMap(data['data']);
     final accepted = await _matchMessageWithExisting(c, tempGuid, serverMessage);
     await onExtra?.call(accepted);
+    return accepted;
   }
 
   /// Centralises the post-failure steps shared by every outgoing send path:
@@ -1065,36 +1180,9 @@ class OutgoingMessageHandler {
     Future<void> Function(Message message)? onExtra,
     Future<void> Function(Message errorMsg)? onFailure,
   }) async {
-    // A socket update can replace this exact local row before HTTP fails.
-    // Apple isSent is sufficient only for typed transport failures without a
-    // server response; unknown errors and explicit rejections keep their handling.
-    // Do not call handleSendError to classify here: it mutates the message.
-    final isTransportFailure = error is SendTransportFailure || SendTransportFailure.isNoResponseTransport(error);
-    if (error != null && m.id != null) {
-      Message? confirmed;
-      try {
-        confirmed = await MessagingStore.current.messageById(m.id!);
-      } catch (ex, st) {
-        Logger.warn('Unable to check send confirmation', error: ex, trace: st, tag: _tag);
-      }
-      if (confirmed != null &&
-          confirmed.guid != tempGuid &&
-          !(confirmed.guid?.startsWith('temp-') ?? true) &&
-          confirmed.isFromMe == true &&
-          confirmed.error == 0 &&
-          (confirmed.isDelivered || confirmed.dateRead != null || (isTransportFailure && confirmed.isSent == true))) {
-        await onExtra?.call(confirmed);
-        return confirmed;
-      }
-    }
-    if (logMessage != null) {
-      Logger.error(logMessage, error: error, trace: stack, tag: _tag);
-    }
     if (error != null) {
-      m = handleSendError(error, m);
-      if (!LifecycleSvc.isAlive || !(ChatsSvc.getChatController(c.guid)?.isAlive.value ?? false)) {
-        await NotificationsSvc.createFailedToSend(c);
-      }
+      return _finalizeSendOutcome(c, m, tempGuid, error,
+          logMessage: logMessage, stack: stack, onExtra: onExtra, onFailure: onFailure);
     }
 
     try {
@@ -1115,6 +1203,79 @@ class OutgoingMessageHandler {
     } catch (ex, st) {
       Logger.warn(ex.toString(), error: ex, trace: st, tag: _tag);
       return m;
+    }
+  }
+
+  Future<Message> _finalizeSendOutcome(
+    Chat chat,
+    Message original,
+    String tempGuid,
+    Object error, {
+    String? logMessage,
+    StackTrace? stack,
+    Future<void> Function(Message)? onExtra,
+    Future<void> Function(Message)? onFailure,
+  }) async {
+    final unanswered = isUnansweredSend(error);
+    final outcome = describeSendFailure(error, unanswered: unanswered);
+    final store = MessagingStore.current;
+    Message? accepted;
+    var failed = false;
+    var updated = false;
+    if (original.id case final int id) {
+      try {
+        final result = await store.db.writeSendOutcome((tx) async {
+          final current = await readSendAttempt(tx, store, id, tempGuid, original);
+          if (current == null || current.dateDeleted != null || current.isFromMe != true || current.guid == null ||
+              (current.guid!.startsWith('temp-') && current.guid != tempGuid)) {
+            return (message: null as Message?, failed: !unanswered, updated: false);
+          }
+          return settleSendFailure(tx, current, outcome, unanswered: unanswered);
+        });
+        accepted = result.message;
+        failed = result.failed;
+        updated = result.updated;
+      } catch (error, stack) {
+        Logger.warn('Unable to persist send outcome', error: error, trace: stack, tag: _tag);
+      }
+    } else {
+      failed = !unanswered;
+    }
+    final message = accepted ?? original;
+    if (accepted == null) {
+      message.error = outcome.error;
+      if (unanswered) message.isSent = null;
+      message.errorMessage = outcome.errorMessage;
+    }
+    final destination = accepted?.chat.target ?? chat;
+    if (updated) _projectFailedSend(chat, destination, tempGuid, message, failed: failed);
+    if (failed) {
+      if (logMessage != null) Logger.error(logMessage, error: error, trace: stack, tag: _tag);
+      await _notifyFailedSend(destination);
+    }
+    await onExtra?.call(message);
+    if (failed) await onFailure?.call(message);
+    return message;
+  }
+
+  void _projectFailedSend(Chat chat, Chat destination, String tempGuid, Message message, {required bool failed}) {
+    for (final guid in {chat.guid, destination.guid}) {
+      if (Get.isRegistered<MessagesService>(tag: guid)) {
+        MessagesSvc(guid).updateMessage(message, oldGuid: tempGuid);
+      }
+      final chatState = ChatsSvc.getChatState(guid);
+      final latest = chatState?.latestMessage.value;
+      if (latest != null && (latest.guid == tempGuid || latest.guid == message.guid) &&
+          (latest.error == 0 || latest.isSendUnconfirmed) &&
+          !latest.isDelivered && latest.dateRead == null && (failed || !latest.hasSendSuccess)) {
+        chatState!.updateLatestMessageInternal(message);
+      }
+    }
+  }
+
+  Future<void> _notifyFailedSend(Chat destination) async {
+    if (!LifecycleSvc.isAlive || !(ChatsSvc.getChatController(destination.guid)?.isAlive.value ?? false)) {
+      await NotificationsSvc.createFailedToSend(destination);
     }
   }
 
@@ -1150,15 +1311,7 @@ class OutgoingMessageHandler {
     Message replacement,
   ) async {
     final _confirmedMessage = await reconcileAcceptedMessage(chat, existingGuid, replacement);
-    if (Get.isRegistered<MessagesService>(tag: chat.guid)) {
-      MessagesSvc(chat.guid).updateMessage(_confirmedMessage, oldGuid: existingGuid);
-    }
-
-    // Only update latest message if the failed message is the current latest message.
-    final latestGuid = ChatsSvc.getChatState(chat.guid)?.latestMessage.value?.guid;
-    if (latestGuid == existingGuid || latestGuid == _confirmedMessage.guid) {
-      ChatsSvc.updateChatLatestMessage(chat.guid, _confirmedMessage);
-    }
+    _projectAcceptedMessage(chat, existingGuid, _confirmedMessage);
 
     // Move the interactive media directory (for handwriten / digital-touch
     // messages) from the temp-GUID path to the real-GUID path so that
@@ -1180,6 +1333,16 @@ class OutgoingMessageHandler {
       }
     }
     return _confirmedMessage;
+  }
+
+  void _projectAcceptedMessage(Chat chat, String existingGuid, Message accepted) {
+    if (Get.isRegistered<MessagesService>(tag: chat.guid)) {
+      MessagesSvc(chat.guid).updateMessage(accepted, oldGuid: existingGuid);
+    }
+    final latestGuid = ChatsSvc.getChatState(chat.guid)?.latestMessage.value?.guid;
+    if (latestGuid == existingGuid || latestGuid == accepted.guid) {
+      ChatsSvc.updateChatLatestMessage(chat.guid, accepted);
+    }
   }
 
   /// Swaps a temp attachment GUID for the real one after the server confirms

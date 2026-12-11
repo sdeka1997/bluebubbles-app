@@ -8,6 +8,8 @@ import 'package:bluebubbles/database/sqlite/sqlite_row_mappers.dart';
 import 'package:bluebubbles/database/store/messaging_store.dart';
 import 'package:bluebubbles/database/store/sqlite/sqlite_messaging_store.dart';
 import 'package:bluebubbles/utils/logger/logger.dart';
+import 'package:bluebubbles/helpers/types/constants.dart';
+import 'package:bluebubbles/helpers/types/extensions/extensions.dart';
 
 /// MessageActions on SQLite.
 mixin SqliteMessageStore implements MessageStore, SqliteStorePart {
@@ -32,8 +34,8 @@ mixin SqliteMessageStore implements MessageStore, SqliteStorePart {
 
   @override
   Future<bool> chatHasFailedMessages(int chatId) async => (await db.select(
-        'SELECT 1 FROM messages WHERE chat_id = ? AND error != 0 AND date_deleted_us IS NULL LIMIT 1',
-        [chatId],
+        'SELECT 1 FROM messages WHERE chat_id = ? AND error NOT IN (0, ?) AND date_deleted_us IS NULL LIMIT 1',
+        [chatId, ClientMessageError.confirmationUnavailable.code],
       ))
           .isNotEmpty;
 
