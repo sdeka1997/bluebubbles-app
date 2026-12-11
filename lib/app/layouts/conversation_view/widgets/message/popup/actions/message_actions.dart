@@ -7,7 +7,6 @@ import 'package:bluebubbles/services/backend/refresh_send_status.dart';
 import 'package:bluebubbles/services/services.dart';
 import 'package:bluebubbles/services/ui/message/send_status_projection.dart';
 import 'package:bluebubbles/utils/logger/logger.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:intl/intl.dart';
@@ -90,13 +89,12 @@ Future<void> unsend(MessagePopupActionContext ctx) async {
 void edit(MessagePopupActionContext ctx) {
   final owner = ctx.widthContext;
   final route = ModalRoute.of(owner);
-  final requestFocus = kIsDesktop || kIsWeb;
-  final popup = requestFocus ? ModalRoute.of(ctx.context) : null;
+  final popup = ModalRoute.of(ctx.context);
   ctx.popDetails();
   ctx.cvController.beginMessageEdit(
     ctx.message,
     ctx.part,
-    requestFocus: requestFocus,
+    requestFocus: true,
     popupClosed: popup == route ? null : popup?.completed,
     priorFocus: ctx.priorFocus,
     isCurrent: () => owner.mounted && route?.isCurrent == true,

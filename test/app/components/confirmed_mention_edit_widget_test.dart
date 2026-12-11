@@ -579,6 +579,31 @@ void main() {
       });
     }
 
+    testWidgets('touch popup Edit waits for dismissal before opening the editor', (tester) async {
+      final nav = _CloseObserver();
+      final h = await _mountRealPopup(tester, fixture(), nav);
+      h.conversation.debugEnableMentionEditProbe = true;
+      SettingsSvc.settings.doubleTapForDetails.value = false;
+      await tester.tap(_composer);
+      await tester.pump();
+      final target = find.byWidgetPredicate((w) => w is MessagePopupHolder && identical(w.part, h.lastPart));
+      await tester.longPress(target);
+      await tester.pumpAndSettle();
+      final popup = find.byType(MessagePopup, skipOffstage: false);
+      expect(popup, findsOneWidget);
+      await tester.tap(find.descendant(of: popup, matching: find.text('Edit')));
+      await _flush(tester);
+      h.requests.single.capability(1);
+      await _flush(tester);
+      expect(popup, findsOneWidget);
+      expect(h.conversation.editing, isEmpty);
+      await _completeRealPopup(tester, nav);
+      await _flush(tester);
+      expect(_editor, findsOneWidget);
+      expect(h.conversation.editing.single.focus.hasPrimaryFocus, isTrue);
+      await h.unmount(tester);
+    }, variant: const TargetPlatformVariant({TargetPlatform.android}));
+
     testWidgets('popup Edit focuses the editor after dismissal and a held capability reply', (tester) async {
       final nav = _CloseObserver();
       final h = await _mountRealPopup(tester, fixture(), nav);

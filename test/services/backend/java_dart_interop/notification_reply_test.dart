@@ -187,6 +187,7 @@ void main() {
       ('sent-only resolves missing confirmation', true, false, true, ''),
       ('sent-only does not resolve explicit rejection', false, false, true, ''),
       ('link update ABORT rolls back promotion and can be retried', false, false, false, 'abort'),
+      ('merged copies preserve the notification destination even with newer activity elsewhere', false, false, false, 'merged-pinned'),
       ('HTTP success joins the exact already-promoted row', false, false, false, 'success'),
       ('Mark Read while Reply response is held', false, false, false, 'held-mark-read'),
       ('Mark Read before Reply starts', false, false, false, 'mark-read-first'),
@@ -196,7 +197,7 @@ void main() {
       ('same content without explicit alias is not a permanent owner', false, false, false, 'no-alias'),
     ]) {
       final combinesMarkRead = edge == 'held-mark-read' || edge == 'mark-read-first';
-      final httpSuccess = edge == 'success' || combinesMarkRead;
+      final httpSuccess = edge == 'success' || edge == 'merged-pinned' || combinesMarkRead;
       final testName = combinesMarkRead
           ? '#3/#15: $label preserves unread authority and sends once per Reply gesture'
           : 'redelivery polls one reply and the queue advances before its late outcome ($label)';
@@ -252,6 +253,7 @@ void main() {
           final text = body['message'] as String;
           sent.add(text);
           request.response.headers.contentType = ContentType.json;
+          if (text == 'first reply' && edge == 'merged-pinned') expect(body['chatGuid'], chat.guid);
           if (text == 'first reply' && !firstPost.isCompleted) {
             firstPost.complete(body['tempGuid'] as String);
             await release.future;
@@ -339,6 +341,15 @@ void main() {
           await readCurrent(tap!);
           expect(await f.db.select('SELECT * FROM notification_replies'), isEmpty);
           expect(sent, isEmpty);
+        }
+
+        if (edge == 'merged-pinned') {
+          final newerCopy = await f.chat('SMS;-;reply@example.com', handles: [handle]);
+          await f.db.write((tx) async {
+            await tx.execute('UPDATE chats SET thread_key = ? WHERE id IN (?, ?)', ['reply-thread', chat.id, newerCopy.id]);
+          });
+          await f.message('incoming', chat, t0, from: handle, appleChatGuid: chat.guid);
+          await f.message('newer-other-copy', chat, t0 + 1, appleChatGuid: newerCopy.guid, edit: (m) => m.isSent = true);
         }
 
         var firstSettled = false;

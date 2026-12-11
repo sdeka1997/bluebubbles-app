@@ -108,6 +108,14 @@ class HistoryRecoveryPreview {
     return uri;
   }
 
+  Future<List<int>> eligibleIdsForDestination(DbReader r, int destinationId) async {
+    final rows = await r.select(
+      'WITH $liveRoutingSql SELECT p.id $_bulkFrom AND r.destination_id = ? ORDER BY p.id LIMIT ?',
+      [destinationId, pageLimit + 1],
+    );
+    return [for (final row in rows) row['id'] as int];
+  }
+
   Future<List<Map<String, Object?>>> selectedAcrossChats(DbReader r, List<int> ids) => r.select(
     'WITH $liveRoutingSql SELECT $_bulkColumns $_bulkFrom '
     'AND p.id IN (${List.filled(ids.length, '?').join(',')}) ORDER BY p.id',

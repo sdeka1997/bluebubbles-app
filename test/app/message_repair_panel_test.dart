@@ -45,6 +45,93 @@ class _RecordingApi extends MessageApi {
 }
 
 void main() {
+  testWidgets('dark Cupertino scan uses a matched surface and foreground', (tester) async {
+    GetIt.I.registerSingleton(SettingsService()..settings = (Settings()..skin.value = Skins.iOS));
+    final directory = Directory.systemTemp.createTempSync('repair-contrast-widget');
+    final db = Db.file(File('${directory.path}/live.sqlite'));
+    addTearDown(() async {
+      await db.close();
+      directory.deleteSync(recursive: true);
+      await GetIt.I.reset();
+    });
+    final theme = ThemeData.dark();
+    await tester.pumpWidget(MaterialApp(
+      theme: theme,
+      home: MessageRepairPanel(store: MessagingStore(db)),
+    ));
+    final button = tester.widget<CupertinoButton>(find.ancestor(
+      of: find.text('Scan this device'), matching: find.byType(CupertinoButton),
+    ));
+    expect(button.color, theme.colorScheme.primary);
+    expect(button.foregroundColor, theme.colorScheme.onPrimary);
+  });
+
+  testWidgets('repair results use a readable fallback for an unnamed chat', (tester) async {
+    GetIt.I.registerSingleton(SettingsService()..settings = (Settings()..skin.value = Skins.iOS));
+    final directory = Directory.systemTemp.createTempSync('repair-unnamed-widget');
+    final db = Db.file(File('${directory.path}/live.sqlite'));
+    addTearDown(() async {
+      await db.close();
+      directory.deleteSync(recursive: true);
+      await GetIt.I.reset();
+    });
+    await tester.runAsync(() async {
+      await db.database.customStatement(
+        "INSERT INTO chats (id, guid, chat_identifier) VALUES (10, 'fixture-group-guid', 'chat123456789')",
+      );
+      await db.database.customStatement("DELETE FROM storage_meta WHERE key = 'regroup_pending'");
+      await seedMessage(db, 1, {'apple_chat_guid': 'fixture-group-guid', 'text': 'Synthetic repair candidate'});
+    });
+    await tester.pumpWidget(MaterialApp(
+      theme: ThemeData.dark(),
+      builder: (context, child) => CupertinoTheme(
+        data: const CupertinoThemeData(brightness: Brightness.dark),
+        child: child!,
+      ),
+      home: MessageRepairPanel(store: MessagingStore(db)),
+    ));
+    await tester.tap(find.text('Scan this device'));
+    await pumpRecoveryUntil(tester, () => find.text('Review across chats').evaluate().isNotEmpty);
+    expect(find.text('1 possible restore'), findsOneWidget);
+    expect(find.text('chat123456789'), findsNothing);
+    expect(find.text('Unnamed conversation'), findsOneWidget);
+  });
+
+  testWidgets('repair results use the linked contact name for a direct chat', (tester) async {
+    GetIt.I.registerSingleton(SettingsService()..settings = (Settings()..skin.value = Skins.iOS));
+    final directory = Directory.systemTemp.createTempSync('repair-contact-widget');
+    final db = Db.file(File('${directory.path}/live.sqlite'));
+    addTearDown(() async {
+      await db.close();
+      directory.deleteSync(recursive: true);
+      await GetIt.I.reset();
+    });
+    await tester.runAsync(() async {
+      await db.database.customStatement(
+        "INSERT INTO chats (id, guid, chat_identifier) VALUES (10, 'fixture-dm-guid', '+15555550199')",
+      );
+      await db.database.customStatement("INSERT INTO handles (id, address, unique_address_and_service, service) VALUES (10, '+15555550199', 'fixture-handle', 'iMessage')");
+      await db.database.customStatement("INSERT INTO contacts (id, display_name, native_contact_id, addresses_json, is_native) VALUES (10, 'Synthetic Contact', 'fixture-contact', '[]', 1)");
+      await db.database.customStatement('INSERT INTO chat_handles VALUES (10, 10)');
+      await db.database.customStatement('INSERT INTO contact_handles VALUES (10, 10)');
+      await db.database.customStatement("DELETE FROM storage_meta WHERE key = 'regroup_pending'");
+      await seedMessage(db, 1, {'apple_chat_guid': 'fixture-dm-guid', 'text': 'Synthetic repair candidate'});
+    });
+    await tester.pumpWidget(MaterialApp(
+      theme: ThemeData.dark(),
+      builder: (context, child) => CupertinoTheme(
+        data: const CupertinoThemeData(brightness: Brightness.dark),
+        child: child!,
+      ),
+      home: MessageRepairPanel(store: MessagingStore(db)),
+    ));
+    await tester.tap(find.text('Scan this device'));
+    await pumpRecoveryUntil(tester, () => find.text('Review across chats').evaluate().isNotEmpty);
+    expect(find.text('1 possible restore'), findsOneWidget);
+    expect(find.text('+15555550199'), findsNothing);
+    expect(find.text('Synthetic Contact'), findsOneWidget);
+  });
+
   testWidgets('bulk review from the hub requires confirmation, then restores across chats', (tester) async {
     tester.view.physicalSize = const Size(393, 750);
     tester.view.devicePixelRatio = 1;
@@ -98,6 +185,11 @@ void main() {
     await pumpRecoveryUntil(tester, () => find.text(link).evaluate().isNotEmpty);
     await tester.tap(find.text('Done'));
     await tester.pumpAndSettle();
+    expect(find.text('0 selected'), findsOneWidget);
+    await tester.tap(find.byTooltip('Select all eligible messages in First'));
+    await pumpRecoveryUntil(tester, () => find.text('2 selected').evaluate().isNotEmpty);
+    await tester.tap(find.byTooltip('Deselect messages in First'));
+    await tester.pump();
     expect(find.text('0 selected'), findsOneWidget);
     final restore = find.text('Restore selected');
     final reviewList = find.byType(ListView);

@@ -172,12 +172,13 @@ class MessageApi {
         "method": method,
       };
 
-      data.addAllIf(SettingsSvc.settings.enablePrivateAPI.value && SettingsSvc.settings.privateAPISend.value, {
-        "effectId": effectId,
-        "subject": subject,
+      final privateSends = SettingsSvc.settings.enablePrivateAPI.value && SettingsSvc.settings.privateAPISend.value;
+      data.addAllIf(privateSends, {"effectId": effectId, "subject": subject, ...?chatLookup});
+      // A reply already forces the Private API method. The default send preference
+      // must not strip its original and turn it into a fresh message.
+      data.addAllIf(privateSends || (method == 'private-api' && selectedMessageGuid != null), {
         "selectedMessageGuid": selectedMessageGuid,
         "partIndex": partIndex,
-        ...?chatLookup,
       });
 
       if (SettingsSvc.settings.enablePrivateAPI.value &&
@@ -252,7 +253,13 @@ class MessageApi {
         "method": method,
       });
 
-      if (SettingsSvc.settings.enablePrivateAPI.value && SettingsSvc.settings.privateAPIAttachmentSend.value) {
+      final privateSends =
+          SettingsSvc.settings.enablePrivateAPI.value && SettingsSvc.settings.privateAPIAttachmentSend.value;
+      if (!privateSends && method == 'private-api' && selectedMessageGuid != null) {
+        formData.fields.add(MapEntry("selectedMessageGuid", selectedMessageGuid));
+        if (partIndex != null) formData.fields.add(MapEntry("partIndex", partIndex.toString()));
+      }
+      if (privateSends) {
         Map<String, dynamic> papiData = {
           "effectId": effectId,
           "subject": subject,

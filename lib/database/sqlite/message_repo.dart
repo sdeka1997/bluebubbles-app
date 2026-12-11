@@ -231,14 +231,22 @@ class MessageRepo {
 
   /// The most recent raw rows for one chat, including associated and deleted
   /// messages, matching SendTargetResolver's former ObjectBox query.
-  Future<List<Message>> recentForChat(int chatId, {int limit = 50}) async {
+  /// The latest real message filed under one of the known Apple chats for
+  /// this thread. Filter before taking the latest row, without hydrating
+  /// unrelated messages or losing the result under a burst of group events.
+  Future<String?> latestSendFilingGuid(List<int> chatIds, List<String> appleGuids) async {
+    if (chatIds.isEmpty || appleGuids.isEmpty) return null;
     final rows = await db.select(
-      'SELECT * FROM messages WHERE chat_id = ? ORDER BY date_created_us DESC, id DESC LIMIT ?',
-      [chatId, limit],
+      'SELECT apple_chat_guid FROM messages WHERE chat_id IN (${sqlPlaceholders(chatIds.length)}) '
+      'AND apple_chat_guid IN (${sqlPlaceholders(appleGuids.length)}) '
+      'AND date_deleted_us IS NULL AND date_created_us IS NOT NULL AND coalesce(item_type, 0) = 0 '
+      'AND group_title IS NULL AND coalesce(group_action_type, 0) <= 0 '
+      "AND nullif(associated_message_guid, '') IS NULL AND guid <> '' AND guid NOT GLOB 'temp*' "
+      'AND coalesce(error, 0) = 0 AND (is_from_me IS NOT 1 OR is_sent IS NOT 0) '
+      'ORDER BY date_created_us DESC, id DESC LIMIT 1',
+      [...chatIds, ...appleGuids],
     );
-    final messages = rows.map(messageFromRow).toList();
-    await RelationFill(db).messages(messages);
-    return messages;
+    return rows.singleOrNull?['apple_chat_guid'] as String?;
   }
 
   Future<Message?> byGuid(String guid) async {

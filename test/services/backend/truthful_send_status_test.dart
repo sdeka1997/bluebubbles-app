@@ -374,12 +374,10 @@ void main() {
             .widgetList<Container>(find.byType(Container))
             .singleWhere((c) => c.constraints?.maxWidth == ReactionWidgetState.iosSize);
         final context = tester.element(find.byType(ReactionWidget));
-        expect(
-          badge.color,
-          incoming
-              ? Theme.of(context).colorScheme.surfaceContainerHighest
-              : Theme.of(context).colorScheme.primary.darkenAmount(0.2),
-        );
+        // No service was recorded for this reaction, so its base is neutral.
+        // A real GUID alone must not remove pending dimming from outgoing badges.
+        final neutral = Theme.of(context).colorScheme.surfaceContainerHighest;
+        expect(badge.color, incoming ? neutral : neutral.darkenAmount(0.2));
         await tester.pumpWidget(const SizedBox());
       }
     });

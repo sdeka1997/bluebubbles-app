@@ -4,6 +4,7 @@ import 'dart:math';
 import 'package:audio_waveforms/audio_waveforms.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/mixins/messages_service_mixin.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/message_holder.dart';
+import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/timestamp/transport_separator.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/messages_view_components.dart';
 import 'package:bluebubbles/app/wrappers/scrollbar_wrapper.dart';
 import 'package:bluebubbles/app/wrappers/theme_switcher.dart';
@@ -735,6 +736,9 @@ class MessagesViewState extends State<MessagesView> with MessagesServiceMixin, T
                                     }
 
                                     final message = _messages[index];
+                                    final previousForTransport = message.isGroupEvent
+                                        ? null
+                                        : TransportSeparator.olderTimelineMessage(_messages, index);
                                     final messageId = message.guid ?? 'unknown-$index';
                                     final messageWidget = RepaintBoundary(
                                       key: _messageKeys.putIfAbsent(messageId, () => GlobalKey()),
@@ -750,6 +754,9 @@ class MessagesViewState extends State<MessagesView> with MessagesServiceMixin, T
                                             message: message,
                                             oldMessage: olderMessage,
                                             newMessage: newerMessage,
+                                            showTimelineTransport: true,
+                                            olderTransportMessage: previousForTransport,
+                                            startsHistory: noMoreMessages && previousForTransport == null,
                                           ),
                                         ),
                                       ),

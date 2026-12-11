@@ -104,6 +104,19 @@ class HistoryRecoveryRestore {
     return RecoveryPlan._(null, await HistoryRecoveryPreview(r).scanAll(r, afterId: args.$1), stamp, schema);
   }
 
+  /// Selects from the same review generation, including eligible rows on other pages.
+  Future<List<int>> eligibleIdsForDestination(RecoveryPlan plan, int destinationId) {
+    if (plan.guid != null || !plan.inventory.rows.any((row) => row['destination_id'] == destinationId)) {
+      throw ArgumentError('Destination is not in this review page');
+    }
+    return db.readOffIsolate((destinationId, plan.stamp, plan.schema), _readDestinationIds);
+  }
+
+  static Future<List<int>> _readDestinationIds(DbReader reader, (int, String, String) args) async {
+    await _checkReview(reader, args.$2, args.$3);
+    return HistoryRecoveryPreview(reader).eligibleIdsForDestination(reader, args.$1);
+  }
+
   /// Read one displayed bulk row without granting fresh restore authority.
   Future<String?> readMessageDetail(RecoveryPlan plan, int id) async {
     if (plan.guid != null) return null;

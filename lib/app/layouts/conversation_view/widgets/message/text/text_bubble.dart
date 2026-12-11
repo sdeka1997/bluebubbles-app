@@ -84,6 +84,27 @@ class _TextBubbleState extends State<TextBubble> with ThemeHelpers {
     super.dispose();
   }
 
+  ({Color fill, Color ink}) _outgoingPalette(BuildContext context) {
+    final theme = context.theme;
+    final scheme = theme.colorScheme;
+    // In a merged transcript the filing chat can differ from this message's transport.
+    final isIMessage = iOS
+        ? switch (controller.service?.toUpperCase()) {
+            'IMESSAGE' => true,
+            'SMS' || 'RCS' => false,
+            _ => null,
+          }
+        : message.chat.target?.isIMessage ?? true;
+    if (isIMessage != null) {
+      return (fill: scheme.bubble(context, isIMessage), ink: scheme.onBubble(context, isIMessage));
+    }
+    final colors = theme.extension<BubbleColors>();
+    return (
+      fill: colors?.receivedBubbleColor ?? scheme.surfaceContainerHighest,
+      ink: colors?.onReceivedBubbleColor ?? scheme.onSurfaceVariant,
+    );
+  }
+
   List<Color> getBubbleColors(bool selected) {
     if (selected && !iOS) {
       return [context.theme.colorScheme.tertiaryContainer, context.theme.colorScheme.tertiaryContainer];
@@ -115,6 +136,14 @@ class _TextBubbleState extends State<TextBubble> with ThemeHelpers {
       // Use MessageState observables for proper reactivity
       final isTempMessage = controller.isSending.value;
       final isFromMe = controller.isFromMe.value;
+      final outgoing = isFromMe ? _outgoingPalette(context) : null;
+      final ink = selected
+          ? context.theme.colorScheme.onTertiaryContainer
+          : iOS && outgoing != null
+              ? outgoing.ink
+              : SettingsSvc.settings.colorfulBubbles.value && !isFromMe
+                  ? getBubbleColors(selected).first.oppositeLightenOrDarken(90)
+                  : null;
 
       return Container(
         constraints: BoxConstraints(
@@ -125,12 +154,10 @@ class _TextBubbleState extends State<TextBubble> with ThemeHelpers {
         ),
         padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 15).add(EdgeInsets.only(
             left: isFromMe || message.isBigEmoji ? 0 : 10, right: isFromMe && !message.isBigEmoji ? 10 : 0)),
-        color: isFromMe && !message.isBigEmoji
+        color: outgoing != null && !message.isBigEmoji
             ? (selected
                 ? context.theme.colorScheme.tertiaryContainer
-                : context.theme.colorScheme
-                    .bubble(context, message.chat.target?.isIMessage ?? true)
-                    .darkenAmount(isTempMessage ? 0.2 : 0))
+                : outgoing.fill.darkenAmount(isTempMessage ? 0.2 : 0))
             : null,
         decoration: isFromMe || message.isBigEmoji
             ? null
@@ -147,22 +174,14 @@ class _TextBubbleState extends State<TextBubble> with ThemeHelpers {
               context,
               part,
               message,
-              colorOverride: selected
-                  ? context.theme.colorScheme.onTertiaryContainer
-                  : SettingsSvc.settings.colorfulBubbles.value && !isFromMe
-                      ? getBubbleColors(selected).first.oppositeLightenOrDarken(90)
-                      : null,
+              colorOverride: ink,
               hideBodyText: widget.subjectOnly,
             ),
             initialData: buildMessageSpans(
               context,
               part,
               message,
-              colorOverride: selected
-                  ? context.theme.colorScheme.onTertiaryContainer
-                  : SettingsSvc.settings.colorfulBubbles.value && !isFromMe
-                      ? getBubbleColors(selected).first.oppositeLightenOrDarken(90)
-                      : null,
+              colorOverride: ink,
               hideBodyText: widget.subjectOnly,
             ),
             builder: (context, snapshot) {

@@ -99,6 +99,27 @@ class ReactionWidgetState extends State<ReactionWidget> with ThemeHelpers {
 
   static const double iosSize = 35;
 
+  ({Color fill, Color ink}) _iosBadgePalette(BuildContext context, Message reaction) {
+    final theme = context.theme;
+    final scheme = theme.colorScheme;
+    final colors = theme.extension<BubbleColors>();
+    final neutralFill = colors?.receivedBubbleColor ?? scheme.surfaceContainerHighest;
+    if (reaction.isFromMe != true) {
+      return (fill: neutralFill, ink: scheme.onSurfaceVariant);
+    }
+
+    // The Tapback can travel on a different transport from its target message.
+    switch (reaction.service?.toUpperCase()) {
+      case 'IMESSAGE':
+        return (fill: scheme.bubble(context, true), ink: scheme.onBubble(context, true));
+      case 'SMS':
+      case 'RCS':
+        return (fill: scheme.bubble(context, false), ink: scheme.onBubble(context, false));
+      default:
+        return (fill: neutralFill, ink: colors?.onReceivedBubbleColor ?? scheme.onSurfaceVariant);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     // When there is no parent message (e.g. pinned-tile context), there is no
@@ -225,15 +246,14 @@ class ReactionWidgetState extends State<ReactionWidget> with ThemeHelpers {
               child: Obx(() {
                 // Reactions usually live only in their parent's list. Use the same
                 // evidence rule as MessageState, including real-GUID pending sends.
+                final current = reaction;
                 final isSending = reactionController?.isSending.value ??
-                    (reaction.sendStatus == MessageSendStatus.pending);
+                    (current.sendStatus == MessageSendStatus.pending);
+                final palette = _iosBadgePalette(context, current);
                 return Container(
                     width: iosSize,
                     height: iosSize,
-                    color: reactionIsFromMe
-                        ? context.theme.colorScheme.primary.darkenAmount(isSending ? 0.2 : 0)
-                        : ((context.theme.extensions[BubbleColors] as BubbleColors?)?.receivedBubbleColor ??
-                            context.theme.colorScheme.surfaceContainerHighest),
+                    color: current.isFromMe == true && isSending ? palette.fill.darkenAmount(0.2) : palette.fill,
                     alignment: messageIsFromMe ? Alignment.topRight : Alignment.topLeft,
                     child: SizedBox(
                       width: iosSize * 0.8,
@@ -241,11 +261,7 @@ class ReactionWidgetState extends State<ReactionWidget> with ThemeHelpers {
                       child: Center(
                         child: ReactionGlyph(
                           type: reactionType,
-                          color: reactionType == "love"
-                              ? Colors.pink
-                              : (reactionIsFromMe
-                                  ? context.theme.colorScheme.onPrimary
-                                  : context.theme.colorScheme.onSurfaceVariant),
+                          color: reactionType == "love" ? Colors.pink : palette.ink,
                         ),
                       ),
                     ));

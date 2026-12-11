@@ -92,6 +92,7 @@ class _PreviewPageState extends State<HistoryRecoveryReviewPage> {
 
   Future<HistoryRecoveryInventory> _review() async {
     final epoch = ++_reviewEpoch;
+    _completeSelections.clear();
     _pageStarts
       ..clear()
       ..add(0);
@@ -100,6 +101,37 @@ class _PreviewPageState extends State<HistoryRecoveryReviewPage> {
     final plan = chat == null ? await _restore.reviewAll() : await _restore.review(chat);
     if (mounted && epoch == _reviewEpoch) _plan = plan;
     return plan.inventory;
+  }
+
+  final _completeSelections = <int, List<int>>{};
+
+  Future<void> _selectConversation(int destinationId) async {
+    final plan = _plan;
+    if (_busy || plan == null) return;
+    final known = _completeSelections[destinationId];
+    if (known != null && known.every(_selected.contains)) {
+      setState(() => _selected.removeAll(known));
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      final ids = await _restore.eligibleIdsForDestination(plan, destinationId);
+      if (!mounted || !identical(plan, _plan)) return;
+      setState(() {
+        final added = ids.where((id) => !_selected.contains(id)).length;
+        if (_selected.length + added > HistoryRecoveryPreview.pageLimit) {
+          _result = 'This conversation won’t fit within the 100-message limit. Select individual messages instead.';
+          return;
+        }
+        _result = null;
+        _completeSelections[destinationId] = ids;
+        _selected.addAll(ids);
+      });
+    } catch (_) {
+      if (mounted) setState(() => _result = 'Could not select this conversation. Rescan to review again.');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   Future<void> _confirm() async {
@@ -344,21 +376,31 @@ class _PreviewPageState extends State<HistoryRecoveryReviewPage> {
               itemBuilder: (context, index) {
                 if (index == 0) return header;
                 final row = groupedRows[index - 1];
-                final groupStart = index == 1 || groupedRows[index - 2]['destination_id'] != row['destination_id'];
+                final destinationId = row['destination_id'] as int;
+                final title = row['destination_label'] as String? ?? 'Conversation';
+                final allSelected = _completeSelections[destinationId]?.every(_selected.contains) ?? false;
+                final groupStart = index == 1 || groupedRows[index - 2]['destination_id'] != destinationId;
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     if (groupStart)
                       Padding(
                         padding: const EdgeInsets.only(top: 12, bottom: 6),
-                        child: Semantics(
-                          header: true,
-                          child: Text(
-                            row['destination_label'] as String? ?? 'Conversation',
-                            style: theme.textTheme.titleSmall?.copyWith(color: colors.onSurfaceVariant),
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                          ),
+                        child: Row(
+                          children: [
+                            Expanded(child: Semantics(
+                              header: true,
+                              child: Text(title,
+                                style: theme.textTheme.titleSmall?.copyWith(color: colors.onSurfaceVariant),
+                                maxLines: 2, overflow: TextOverflow.ellipsis,
+                              ),
+                            )),
+                            IconButton(
+                              tooltip: allSelected ? 'Deselect messages in $title' : 'Select all eligible messages in $title',
+                              onPressed: canAct ? () => _selectConversation(destinationId) : null,
+                              icon: Icon(allSelected ? Icons.deselect : Icons.select_all),
+                            ),
+                          ],
                         ),
                       )
                     else

@@ -846,7 +846,13 @@ class OutgoingMessageHandler {
       tempGuid: tempGuid,
       chat: c,
       httpCall: () async {
-        final t = await SendTargetResolver.resolve(c, anchorGuid: r != null ? selected?.guid : m.threadOriginatorGuid);
+        // A Tapback with no selected GUID is still anchored, not a fresh send.
+        final anchorGuid = r == null ? m.threadOriginatorGuid : (selected?.guid ?? '');
+        // A notification reply has already pinned its destination. The claim
+        // still checks this exact chat against the durable envelope.
+        final t = durableReply != null && anchorGuid == null
+            ? c
+            : await SendTargetResolver.resolve(c, anchorGuid: anchorGuid);
         return r == null
             ? SendMessageInterface.sendTextMessage(
                 chatGuid: t.guid,

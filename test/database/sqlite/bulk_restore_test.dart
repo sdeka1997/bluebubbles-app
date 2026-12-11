@@ -7,6 +7,29 @@ import 'package:flutter_test/flutter_test.dart';
 import 'history_recovery_preview_test.dart' show seedMessage;
 
 void main() {
+  test('conversation selection spans pages, stays bounded, and rejects stale review', () async {
+    final directory = Directory.systemTemp.createTempSync('bulk-select-');
+    final db = Db.file(File('${directory.path}/live.sqlite'));
+    addTearDown(() async {
+      await db.close();
+      directory.deleteSync(recursive: true);
+    });
+    await db.database.customStatement("INSERT INTO chats (id, guid) VALUES (10, 'first'), (20, 'second')");
+    await db.database.customStatement("DELETE FROM storage_meta WHERE key = 'regroup_pending'");
+    await seedMessage(db, 1, {'apple_chat_guid': 'first', 'text': 'first'});
+    for (var id = 2; id <= 103; id++) {
+      await seedMessage(db, id, {'apple_chat_guid': 'second', 'text': 'other'});
+    }
+    await seedMessage(db, 104, {'apple_chat_guid': 'first', 'text': 'past the first page'});
+    final restore = HistoryRecoveryRestore(db, Directory('${directory.path}/backups'));
+    final plan = await restore.reviewAll();
+    expect(plan.inventory.hasMore, isTrue);
+    expect(await restore.eligibleIdsForDestination(plan, 10), [1, 104]);
+    expect(await restore.eligibleIdsForDestination(plan, 20), hasLength(101));
+    await seedMessage(db, 105, {'apple_chat_guid': 'first', 'text': 'changed after review'});
+    await expectLater(restore.eligibleIdsForDestination(plan, 10), throwsStateError);
+  });
+
   test('bulk review across conversations restores only selected eligible rows in one commit', () async {
     final directory = Directory.systemTemp.createTempSync('bulk-restore-');
     final db = Db.file(File('${directory.path}/live.sqlite'));

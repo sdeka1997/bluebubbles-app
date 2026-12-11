@@ -157,6 +157,81 @@ void main() {
 
         expect(resolved.guid, latestCopy.guid);
       });
+      test('fresh send keeps the latest filing chat instead of preferring a service', () async {
+        final ana = await fixture().handle('ana@example.com', service: 'RCS');
+        final bo = await fixture().handle('bo@example.com', service: 'RCS');
+        final thread = await fixture().chat('iMessage;+;old-copy', handles: [ana, bo], threadKey: 'group-thread');
+        final latestCopy = await fixture().chat('RCS;+;new-copy', handles: [ana, bo], threadKey: 'group-thread');
+        await fixture().message(
+          'latest',
+          thread,
+          t0 + 1000,
+          appleChatGuid: latestCopy.guid,
+          service: 'RCS',
+        );
+
+        final resolved = await SendTargetResolver.resolve(thread);
+
+        expect(resolved.guid, latestCopy.guid);
+      });
+      test('fresh send considers incoming rows with no outgoing send evidence', () async {
+        final ana = await fixture().handle('ana@example.com', service: 'RCS');
+        final bo = await fixture().handle('bo@example.com', service: 'RCS');
+        final thread = await fixture().chat('iMessage;+;old-copy', handles: [ana, bo], threadKey: 'group-thread');
+        final latestCopy = await fixture().chat('RCS;+;new-copy', handles: [ana, bo], threadKey: 'group-thread');
+        await fixture().message('older', thread, t0, appleChatGuid: thread.guid);
+        await fixture().message(
+          'latest',
+          thread,
+          t0 + 1000,
+          appleChatGuid: latestCopy.guid,
+          service: 'RCS',
+          from: ana,
+          edit: (m) => m.isSent = false,
+        );
+
+        final resolved = await SendTargetResolver.resolve(thread);
+
+        expect(resolved.guid, latestCopy.guid);
+      });
+      test('fresh send considers rows stored under other live copies', () async {
+        final ana = await fixture().handle('ana@example.com', service: 'RCS');
+        final bo = await fixture().handle('bo@example.com', service: 'RCS');
+        final thread = await fixture().chat('iMessage;+;old-copy', handles: [ana, bo], threadKey: 'group-thread');
+        final latestCopy = await fixture().chat('RCS;+;new-copy', handles: [ana, bo], threadKey: 'group-thread');
+        await fixture().message(
+          'latest',
+          latestCopy,
+          t0 + 1000,
+          appleChatGuid: latestCopy.guid,
+          service: 'RCS',
+        );
+
+        final resolved = await SendTargetResolver.resolve(thread);
+
+        expect(resolved.guid, latestCopy.guid);
+      });
+      test('fresh send skips more than one page of recent non-message rows', () async {
+        final ana = await fixture().handle('ana@example.com', service: 'RCS');
+        final bo = await fixture().handle('bo@example.com', service: 'RCS');
+        final thread = await fixture().chat('iMessage;+;old-copy', handles: [ana, bo], threadKey: 'group-thread');
+        final latestCopy = await fixture().chat('RCS;+;new-copy', handles: [ana, bo], threadKey: 'group-thread');
+        await fixture().message(
+          'latest',
+          thread,
+          t0 + 1000,
+          appleChatGuid: latestCopy.guid,
+          service: 'RCS',
+        );
+
+        for (var i = 0; i < 51; i++) {
+          await fixture().message('event-$i', thread, t0 + 2000 + i,
+              appleChatGuid: thread.guid, itemType: 2);
+        }
+        final resolved = await SendTargetResolver.resolve(thread);
+
+        expect(resolved.guid, latestCopy.guid);
+      });
     });
   });
 }

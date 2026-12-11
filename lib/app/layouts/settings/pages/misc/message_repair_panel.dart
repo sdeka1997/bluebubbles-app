@@ -4,6 +4,8 @@ import 'package:bluebubbles/app/layouts/conversation_details/widgets/history_rec
 import 'package:bluebubbles/app/layouts/settings/widgets/settings_widgets.dart';
 import 'package:bluebubbles/app/layouts/settings/widgets/content/next_button.dart';
 import 'package:bluebubbles/app/wrappers/bb_app_bar.dart';
+import 'package:bluebubbles/database/sqlite/chat_repo.dart';
+import 'package:bluebubbles/database/sqlite/db.dart';
 import 'package:bluebubbles/database/sqlite/message_repair_inventory.dart';
 import 'package:bluebubbles/database/store/messaging_store.dart';
 import 'package:bluebubbles/helpers/helpers.dart';
@@ -14,6 +16,30 @@ import 'package:bluebubbles/services/ui/message/send_status_projection.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+
+Future<Map<String, String>> _readRepairTitles(DbReader db, List<RepairConversation> rows) async {
+  try {
+    final chats = await ChatRepo(db).byIds(rows.map((row) => row.chatId));
+    final titles = <String, String>{};
+    for (final row in rows) {
+      final chat = chats[row.chatId];
+      if (chat == null || chat.guid != row.chatGuid) continue;
+      final hasName = chat.currentName?.trim().isNotEmpty ?? false;
+      final identifier = chat.chatIdentifier;
+      if (!hasName && chat.people.isEmpty &&
+          (identifier == null || identifier.isEmpty || RegExp(r'^chat[0-9]+$').hasMatch(identifier))) {
+        titles[row.chatGuid] = 'Unnamed conversation';
+      } else {
+        titles[row.chatGuid] = chat.getTitle();
+      }
+    }
+    return titles;
+  } catch (_) {
+    // Titles are presentation-only. A failed lookup must not hide repair candidates.
+    return const {};
+  }
+}
+
 
 class MessageRepairPanel extends StatefulWidget {
   const MessageRepairPanel({super.key, this.store, this.api, this.backupDirectory});
@@ -29,6 +55,7 @@ class _MessageRepairPanelState extends State<MessageRepairPanel> {
   late final _store = widget.store ?? MessagingStore.current;
   final _pageStarts = [0];
   RepairPage<RepairConversation>? _history;
+  Map<String, String> _historyTitles = const {};
   int _statusCeiling = 0;
   int _pending = 0;
   int _excluded = 0;
@@ -38,6 +65,9 @@ class _MessageRepairPanelState extends State<MessageRepairPanel> {
   String? _checkError;
   CancelToken? _check;
   SendStatusCheckCounts? _counts;
+
+  Future<Map<String, String>> _titlesFor(RepairPage<RepairConversation> page) =>
+      _store.db.readOffIsolate(page.items, _readRepairTitles);
 
   Future<void> _scan() async {
     if (_loading || _check != null) return;
@@ -50,9 +80,11 @@ class _MessageRepairPanelState extends State<MessageRepairPanel> {
     });
     try {
       final scan = await scanMessageRepair(_store.db);
+      final titles = await _titlesFor(scan.history);
       if (!mounted) return;
       setState(() {
         _history = scan.history;
+        _historyTitles = titles;
         _statusCeiling = scan.ceiling;
         _pending = scan.pending;
         _excluded = scan.excluded;
@@ -73,9 +105,11 @@ class _MessageRepairPanelState extends State<MessageRepairPanel> {
     });
     try {
       final page = await pageRepairHistory(_store.db, afterId);
+      final titles = await _titlesFor(page);
       if (!mounted) return;
       setState(() {
         _history = page;
+        _historyTitles = titles;
         if (forward) {
           _pageStarts.add(afterId);
         } else {
@@ -136,9 +170,17 @@ class _MessageRepairPanelState extends State<MessageRepairPanel> {
     super.dispose();
   }
 
-  Widget _button(String label, VoidCallback? action) => context.iOS
-      ? CupertinoButton(onPressed: action, child: Text(label))
-      : TextButton(onPressed: action, child: Text(label));
+  Widget _button(String label, VoidCallback? action) {
+    if (!context.iOS) return TextButton(onPressed: action, child: Text(label));
+    final colors = Theme.of(context).colorScheme;
+    return CupertinoButton.filled(
+      color: colors.primary,
+      foregroundColor: action != null ? colors.onPrimary : colors.onSurfaceVariant,
+      disabledColor: colors.surfaceContainerHighest,
+      onPressed: action,
+      child: Text(label),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -212,7 +254,7 @@ class _MessageRepairPanelState extends State<MessageRepairPanel> {
                     for (final conversation in history.items) ...[
                       const SettingsDivider(),
                       SettingsTile(
-                        title: conversation.label,
+                        title: _historyTitles[conversation.chatGuid] ?? conversation.label,
                         subtitle: '${conversation.count} possible ${conversation.count == 1 ? 'restore' : 'restores'}',
                         trailing: const NextButton(),
                         onTap: busy ? null : () => _review(conversation),

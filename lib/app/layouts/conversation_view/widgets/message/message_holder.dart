@@ -21,6 +21,7 @@ import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/reply/
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/text/text_bubble.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/timestamp/message_timestamp.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/timestamp/timestamp_separator.dart';
+import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/timestamp/transport_separator.dart';
 import 'package:bluebubbles/app/components/avatars/contact_avatar_widget.dart';
 import 'package:bluebubbles/helpers/helpers.dart';
 import 'package:bluebubbles/database/models.dart';
@@ -37,6 +38,9 @@ class MessageHolder extends StatefulWidget {
     this.newMessage,
     required this.message,
     this.isReplyThread = false,
+    this.showTimelineTransport = false,
+    this.olderTransportMessage,
+    this.startsHistory = false,
     this.replyPart,
   }) : ms = MessagesSvc(cvController.chat.guid).getOrCreateState(message);
 
@@ -46,6 +50,9 @@ class MessageHolder extends StatefulWidget {
   final Message? newMessage;
   final ConversationViewController cvController;
   final bool isReplyThread;
+  final bool showTimelineTransport;
+  final Message? olderTransportMessage;
+  final bool startsHistory;
   final int? replyPart;
 
   @override
@@ -69,6 +76,10 @@ class _MessageHolderState extends State<MessageHolder> with ThemeHelpers {
                   .getPreviousReply(message.threadOriginatorGuid!, message.normalizedThreadPart, message.guid!) ??
               service.struct.getThreadOriginator(message.threadOriginatorGuid!))
           : service.struct.getThreadOriginator(message.threadOriginatorGuid!);
+
+  String? _transportOf(Message? older) =>
+      older == null || older.isGroupEvent || older.isSending || older.reactsToGuid != null || older.error != 0
+      ? null : older.service;
 
   Chat get chat => widget.cvController.chat;
 
@@ -245,6 +256,13 @@ class _MessageHolderState extends State<MessageHolder> with ThemeHelpers {
             children: [
               // large timestamp between messages
               TimestampSeparator(olderMessage: olderMessage),
+              if (widget.showTimelineTransport && !message.isGroupEvent && !message.isSending &&
+                  message.reactsToGuid == null && !controller.hasError.value)
+                TransportSeparator(
+                  service: controller.service,
+                  olderService: _transportOf(widget.olderTransportMessage),
+                  startsHistory: widget.startsHistory,
+                ),
               // use stack so avatar can be placed at bottom
               Row(
                 children: [

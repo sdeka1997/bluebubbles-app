@@ -46,6 +46,10 @@ class MessageState extends StatefulController {
   final RxnString guid;
   final RxnString text;
   final RxnString subject;
+  final RxnString _service;
+
+  /// Recorded per-message transport for presentation, never the chat's route.
+  String? get service => _service.value;
   final RxBool isFromMe;
   final Rxn<DateTime> dateCreated;
   final Rxn<DateTime> dateDelivered;
@@ -167,6 +171,7 @@ class MessageState extends StatefulController {
       : guid = RxnString(message.guid),
         text = RxnString(message.text),
         subject = RxnString(message.subject),
+        _service = RxnString(message.service),
         isFromMe = (message.isFromMe ?? true).obs,
         dateCreated = Rxn<DateTime>(message.dateCreated),
         dateDelivered = Rxn<DateTime>(message.dateDelivered),
@@ -575,6 +580,8 @@ class MessageState extends StatefulController {
   /// Used when message is refreshed from DB or merged with updates
   void updateFromMessage(Message updatedMessage) {
     Message.reconcileFields(message, updatedMessage);
+    message.service ??= updatedMessage.service;
+    _service.value = message.service;
     // Update all observable fields
     updateGuidInternal(updatedMessage.guid);
     updateTextInternal(updatedMessage.text);
@@ -875,6 +882,7 @@ class MessageState extends StatefulController {
   /// [MessagesService.updateMessage].
   void notifyGuidSwap(Message updated) {
     message = Message.merge(message, updated);
+    _service.value = message.service;
     _partsCached = false;
     buildMessageParts(force: true);
   }

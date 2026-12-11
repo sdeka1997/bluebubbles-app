@@ -62,16 +62,16 @@ abstract interface class StorageStore {
 }
 
 class SendTargetContext {
-  const SendTargetContext({required this.copies, required this.recent, this.anchorChatGuid});
+  const SendTargetContext({required this.copies, this.latestChatGuid, this.anchorChatGuid});
 
   final List<Chat> copies;
-  final List<Message> recent;
+  final String? latestChatGuid;
   final String? anchorChatGuid;
 }
 
 /// Store reads needed to resolve the Apple chat used for an outgoing send.
 abstract interface class SendTargetStore {
-  Future<SendTargetContext> sendTargetContext(Chat thread, {String? anchorGuid, int recentLimit = 50});
+  Future<SendTargetContext> sendTargetContext(Chat thread, {String? anchorGuid});
 }
 
 /// Handles (HandleActions, HandleInterface).
