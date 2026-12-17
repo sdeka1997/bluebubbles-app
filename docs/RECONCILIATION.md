@@ -1,6 +1,8 @@
-# BlueBubbles reconciliation record
+# BlueBubbles reconciliation record — historical
 
-Last verified: 2026-10-26 (UTC). Regenerate with `docs/reconcile.sh` (below).
+> **HISTORICAL — DO NOT RUN.** This daily.53/Ventura topology was retired. `docs/reconcile.sh` is now an inert fail-fast marker. Current pins, repositories, approvals, and recovery instructions live in `~/GitHub/BubbleBeam/ops`; begin with that repository's `AGENTS.md`.
+
+Last verified for the retired topology: 2026-10-26 (UTC).
 
 ## The invariant
 
@@ -80,13 +82,6 @@ cherry-pick onto the previous deployed line.
 - **Never trust `origin/<branch>` without checking the fetch refspec.** The
   reconcile script reads tips from the GitHub API.
 
-## How to re-verify
+## Historical verification behavior
 
-```
-# on the Air
-~/BlueBubbles-Alpha-Build/scripts/reconcile.sh
-```
-It prints, for app and server: deployed commit vs fork `deployed/*` branch,
-each PR's GitHub head vs fork tip, and the merged-tree diff of the deployed
-build against upstream + all open PRs. Anything not listed under *Known
-private-only differences* is a finding.
+The retired script compared the daily.53 app and Ventura server lines with their then-current upstream and PR heads. It has no current operational equivalent and must not be used for BubbleBeam state or release decisions. Read `~/GitHub/BubbleBeam/ops/AGENTS.md`, then follow that repository's component manifest and operations documentation.
