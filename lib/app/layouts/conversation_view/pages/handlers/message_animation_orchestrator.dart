@@ -7,7 +7,7 @@ import 'package:flutter/material.dart';
 /// Responsibilities:
 /// - Track which messages are currently animating
 /// - Apply appropriate animation based on message type (sent vs received)
-/// - Build animated widgets with slide/size/fade transitions
+/// - Build animated widgets with slide/size transitions
 /// - Clear animation flags when animations complete
 class MessageAnimationOrchestrator {
   /// Track GUIDs of messages currently being animated
@@ -33,7 +33,7 @@ class MessageAnimationOrchestrator {
   }
 
   /// Build the animated widget for a sent (outgoing) message.
-  /// Includes slide + size + fade transitions.
+  /// Includes one slide + size transition on the persistent row.
   Widget buildSentMessageAnimation({
     required Widget child,
     required Animation<double> animation,
@@ -55,16 +55,7 @@ class MessageAnimationOrchestrator {
           ),
         ),
         axisAlignment: MessageListAnimationConfig.sizeTransitionAxisAlignment,
-        child: FadeTransition(
-          opacity: animation.drive(
-            Tween<double>(begin: 0.0, end: 1.0).chain(
-              CurveTween(
-                curve: MessageListAnimationConfig.fadeInterval,
-              ),
-            ),
-          ),
-          child: child,
-        ),
+        child: child,
       ),
     );
   }

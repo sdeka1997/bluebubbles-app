@@ -1,21 +1,13 @@
-import 'dart:async';
-import 'dart:math';
-import 'dart:ui';
-
 import 'package:async_task/async_task_extension.dart';
 import 'package:audio_waveforms/audio_waveforms.dart';
 import 'package:bluebubbles/app/components/custom_text_editing_controllers.dart';
-import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/misc/tail_clipper.dart';
 import 'package:bluebubbles/app/wrappers/stateful_boilerplate.dart';
 import 'package:bluebubbles/helpers/helpers.dart';
 import 'package:bluebubbles/database/models.dart';
-import 'package:bluebubbles/app/state/message_state.dart';
 import 'package:bluebubbles/services/services.dart';
 import 'package:bluebubbles/services/ui/chat/send_data.dart';
 import 'package:flutter/material.dart';
-import 'package:get/get.dart';
 import 'package:mime_type/mime_type.dart';
-import 'package:simple_animations/simple_animations.dart';
 
 class SendAnimation extends CustomStateful<ConversationViewController> {
   const SendAnimation({super.key, required super.parentController});
@@ -25,102 +17,16 @@ class SendAnimation extends CustomStateful<ConversationViewController> {
 }
 
 class _SendAnimationState extends CustomState<SendAnimation, SendData, ConversationViewController> {
-  Message? message;
-  Tween<double> tween = Tween<double>(begin: 1, end: 0);
-  Control control = Control.stop;
-
   late final ConversationViewController _sendController = controller;
   late final Future<void> Function(SendData) _sendCallback = send;
 
   bool get _ownsSendCallback =>
       mounted && identical(controller, _sendController) && identical(_sendController.sendFunc, _sendCallback);
 
-  // The padding applied to the ConversationTextField in its closed state
-  // (bottom: 10 + top: 10) plus
-  // the visual gap between the text field top edge and the bottom of the message list.
-  static const double _textFieldVerticalPadding = 17.5;
-
-  // Fallback typing-indicator height when the row hasn't been laid out yet.
-  static const double _typingIndicatorFallbackHeight = 50.0;
-
-  // Height of the text field component at its resting (empty, single-line) size,
-  // measured from the RenderBox once after the first frame. We avoid using a
-  // live getter because during a multi-line send the AnimatedSize is still
-  // shrinking the text field, which causes AnimatedPositioned to chase a moving
-  // target and overshoot. Using the frozen resting height keeps the target
-  // constant so the animated bubble always lands where the permanent message is.
-  double _textFieldSize = 0;
-
-  // Height of the focus-info widget (NotificationsSilencedBanner) above the text field.
-  double get focusInfoSize =>
-      (controller.focusInfoKey.currentContext?.findRenderObject() as RenderBox?)?.size.height ?? 0;
-
-  // Extra vertical offset that differs between the iOS skin and Material/Samsung skins.
-  double get _platformVerticalOffset => iOS ? -4.0 : 14.5;
-
-  // Offset for typing indicator when it is settled visible.
-  //
-  // Resolved from the observable rather than the RenderBox when the indicator is
-  // hidden, because the row does not collapse the instant the flag flips: on
-  // hide, TypingIndicator runs a 280ms ScaleTransition (paint-only, so the row
-  // keeps its full layout height throughout) before removing the bubble from the
-  // tree, and only then does its AnimatedSize collapse the height over 200ms.
-  // Measuring during that ~480ms tail returns the *old* height and would freeze
-  // the target ~55px too high. The flag is already the settled end state, so
-  // trust it and skip the measurement entirely.
-  double get _typingIndicatorOffset {
-    if (!controller.showTypingIndicator.value) return 0;
-    final measured = (controller.typingInfoKey.currentContext?.findRenderObject() as RenderBox?)?.size.height;
-    if (measured != null && measured > 0) {
-      return measured;
-    }
-    return _typingIndicatorFallbackHeight;
-  }
-
-  // Offset for smart reply row when it is visible.
-  double get _smartReplyOffset => controller.showSmartReplyRow.value ? controller.smartReplyRowHeight.value : 0;
-
-  // Snapshot of _liveBottomOffset taken when a send animation starts, and cleared
-  // when the bubble is torn down. Null whenever no send is in flight.
-  //
-  // _textFieldSize already freezes the largest moving part of the offset, but the
-  // typing indicator and the focus-info banner are still measured live and both
-  // animate their height (AnimatedSize). The message list gate keeps *new* events
-  // from starting such a transition mid-flight, but it can't rewind one that was
-  // already running when the user hit send. Freezing the whole sum closes that
-  // window: once the flight begins the target is a constant, so AnimatedPositioned
-  // can never chase it regardless of what moves underneath.
-  double? _frozenBottomOffset;
-  Object? _flight;
-
-  // Total bottom offset for the AnimatedPositioned — how far above the bottom
-  // of the Stack the animation bubble should land at the end of its travel.
-  double get _animationBottomOffset => _frozenBottomOffset ?? _liveBottomOffset;
-
-  // Uses the stored resting text field height (_textFieldSize) so the target
-  // never changes during the animation, even while the field shrinks.
-  double get _liveBottomOffset =>
-      _textFieldSize +
-      focusInfoSize +
-      _textFieldVerticalPadding +
-      _typingIndicatorOffset +
-      _smartReplyOffset +
-      _platformVerticalOffset;
-
   @override
   void initState() {
     super.initState();
     _sendController.sendFunc = _sendCallback;
-    // Capture the resting (empty, single-line) text field height from the
-    // RenderBox after the first layout pass. Must be deferred because the widget hasn't been laid
-    // out yet during initState.
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      final box = controller.textFieldKey.currentContext?.findRenderObject() as RenderBox?;
-      final h = box?.size.height;
-      if (h != null && h > 0) _textFieldSize = h;
-    });
-
     // If ChatCreator pre-queued a send before navigating here, fire it now.
     //
     // We wait on messagesViewReady instead of a bare addPostFrameCallback so
@@ -153,10 +59,6 @@ class _SendAnimationState extends CustomState<SendAnimation, SendData, Conversat
     if (identical(_sendController.sendFunc, _sendCallback)) {
       _sendController.sendFunc = null;
     }
-    // If this widget is torn down mid-flight, onEnd may never run. Release its
-    // hold without opening the gate for a successor's flight.
-    final flight = _flight;
-    if (flight != null) _sendController.messageListGate.release(flight);
     super.dispose();
   }
 
@@ -167,17 +69,9 @@ class _SendAnimationState extends CustomState<SendAnimation, SendData, Conversat
     final attachments = List<PlatformFile>.from(data.attachments);
     // text is mutable — reassigned during mention processing below
     String text = data.text;
-    // Hide the smart reply row immediately, before the send animation's target
-    // is computed below. Otherwise the row disappears mid-flight (once the
-    // outgoing message is inserted and messages_view.dart clears the smart
-    // reply suggestions), shrinking _animationBottomOffset while
-    // AnimatedPositioned is still animating toward the old, taller target —
-    // which is what caused the bubble to land too high and snap back down.
-    //
-    // Only the ML suggestions are cleared on send, though. If the row also
-    // holds one of the app's own pills ("Attach recent photo", "Jump to oldest
-    // unread"), it stays at the same height after the send, so its height has
-    // to stay in the target or the bubble lands one row too low and hops up.
+    // Hide ML-only smart replies before inserting the outgoing row so the
+    // persistent row's single transition starts against its settled layout.
+    // App-owned pills persist across sends and keep their row unchanged.
     if (controller.showSmartReplyRow.value && !controller.smartReplyRowPersistsOnSend) {
       controller.updateSmartReplyLayout(visible: false, height: 0);
     }
@@ -303,18 +197,8 @@ class _SendAnimationState extends CustomState<SendAnimation, SendData, Conversat
             ),
         ],
       );
-      // Close the message list gate before the outgoing message is queued, so
-      // that a message arriving during the flight can't insert into the list or
-      // toggle the rows below it and move the landing target computed by
-      // _animationBottomOffset. Nothing waits on this — deferred work replays
-      // as soon as the bubble is torn down below (or on dispose, or via the
-      // gate's watchdog if this frame's onEnd never fires).
-      //
-      // The outgoing message this animation lands on is queued *after* the hold
-      // but bypasses the gate in MessagesView.handleNewMessage, so the send is
-      // never delayed by its own hold.
-      final flight = _ownsSendCallback ? Object() : null;
-      if (flight != null) controller.messageListGate.hold(flight);
+      // The persisted outgoing row owns the only visual transition. Queue it
+      // directly; there is no separate overlay or landing target to protect.
       OutgoingMsgHandler.queue(
         (_message.attributedBody.isNotEmpty)
             ? OutgoingMultipartMessage(
@@ -326,112 +210,11 @@ class _SendAnimationState extends CustomState<SendAnimation, SendData, Conversat
                 message: _message,
               ),
       );
-      if (flight == null) return;
-      setState(() {
-        _flight = flight;
-        // Freeze the landing target for the whole flight. Computed here rather
-        // than in build() so it reflects the layout at the moment of the send —
-        // notably after updateSmartReplyLayout() above has already zeroed the
-        // smart reply row (when it won't survive the send).
-        _frozenBottomOffset = _liveBottomOffset;
-        tween = Tween<double>(
-          begin: 0.9,
-          end: 0,
-        );
-        control = Control.play;
-        message = _message;
-      });
     }
     if (_ownsSendCallback) super.updateWidget(data);
   }
 
   @override
-  Widget build(BuildContext context) {
-    final typicalWidth = message?.isBigEmoji ?? false
-        ? NavigationSvc.width(context)
-        : NavigationSvc.width(context) * MessageState.maxBubbleSizeFactor - 40;
-    const duration = 450;
-    const curve = Curves.easeInOut;
-    const buttonSize = 88;
-    final messageBoxSize = NavigationSvc.width(context) - buttonSize;
-    final flight = _flight;
-    return AnimatedPositioned(
-      duration: Duration(milliseconds: message != null ? duration : 0),
-      bottom: message != null ? _animationBottomOffset : 0,
-      right: samsung ? -38 : -5.0,
-      curve: curve,
-      onEnd: () async {
-        if (flight != null && identical(_flight, flight)) {
-          await Future.delayed(const Duration(milliseconds: 200));
-          // If we were disposed during the delay, dispose() has already opened
-          // its hold. A newer flight on this state also supersedes this callback.
-          if (!mounted || !identical(_flight, flight)) return;
-          setState(() {
-            _flight = null;
-            _frozenBottomOffset = null;
-            tween = Tween<double>(begin: 1, end: 0);
-            control = Control.stop;
-            message = null;
-          });
-          // Released only once the animated bubble is gone, not when it lands,
-          // so nothing shifts underneath it while it is still overlaid.
-          _sendController.messageListGate.release(flight);
-        }
-      },
-      child: Visibility(
-        visible: message != null,
-        child: CustomAnimationBuilder<double>(
-          control: control,
-          tween: tween,
-          duration: Duration(milliseconds: message != null ? duration : 0),
-          builder: (context, linear, child) {
-            var value = curve.transform(linear);
-            var exp = Curves.easeIn.transform(linear);
-            return Transform.scale(
-              scale: (1 - value) < .5 ? lerpDouble(1.1, .9, (1 - value) / .5) : lerpDouble(.9, 1, (.5 - value) / .5),
-              alignment: Alignment.centerRight,
-              child: ClipPath(
-                clipper: TailClipper(
-                  isFromMe: true,
-                  showTail: true,
-                  connectLower: false,
-                  connectUpper: false,
-                ),
-                child: BackdropFilter(
-                  filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
-                  child: Container(
-                      constraints: BoxConstraints(
-                        maxWidth: max(messageBoxSize * exp, typicalWidth),
-                        minWidth: messageBoxSize * exp,
-                        minHeight: 36,
-                      ),
-                      color: !message!.isBigEmoji ? context.theme.colorScheme.primary.darkenAmount(0.2) : null,
-                      padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 15).add(EdgeInsets.only(
-                          left: message!.isFromMe! || message!.isBigEmoji ? 0 : 10,
-                          right: message!.isFromMe! && !message!.isBigEmoji ? 10 : 0)),
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        widthFactor: 1,
-                        child: Padding(
-                          padding: message!.fullText.length == 1
-                              ? const EdgeInsets.only(left: 3, right: 3)
-                              : EdgeInsets.zero,
-                          child: RichText(
-                            text: TextSpan(
-                              children: buildMessageSpans(context,
-                                  MessagePart(part: 0, text: message!.text, subject: message!.subject), message!,
-                                  colorOverride: Color.lerp(context.theme.colorScheme.onSurfaceVariant,
-                                      context.theme.colorScheme.onPrimary, 1 - value)),
-                            ),
-                          ),
-                        ),
-                      )),
-                ),
-              ),
-            );
-          },
-        ),
-      ),
-    );
-  }
+  Widget build(BuildContext context) => const SizedBox.shrink();
+
 }

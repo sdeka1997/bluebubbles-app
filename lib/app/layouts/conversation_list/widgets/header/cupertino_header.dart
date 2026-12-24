@@ -1,5 +1,3 @@
-import 'dart:ui';
-
 import 'package:bluebubbles/helpers/helpers.dart';
 import 'package:bluebubbles/app/layouts/conversation_list/pages/conversation_list.dart';
 import 'package:bluebubbles/app/layouts/conversation_list/widgets/header/header_widgets.dart';
@@ -154,28 +152,26 @@ class CupertinoMiniHeader extends StatelessWidget {
         scrollController: controller.iosScrollController,
         fullOpacityOffset: topMargin + 15,
         child: ClipRect(
-          child: BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: 15, sigmaY: 15),
-              child: Obx(() {
-                NavigationSvc.listener.value;
-                return Container(
-                  width: NavigationSvc.width(context),
-                  height: (topMargin - 20).clamp(kIsDesktop ? 65 : 40, double.infinity),
-                  color: context.theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
-                  alignment: Alignment.bottomCenter,
-                  child: Padding(
-                    padding: EdgeInsets.only(bottom: kIsDesktop ? 10 : 5),
-                    child: Text(
-                      controller.showArchivedChats
-                          ? "Archive"
-                          : controller.showUnknownSenders
-                              ? "Unknown Senders"
-                              : "Messages",
-                      style: context.textTheme.titleMedium!.copyWith(color: context.theme.colorScheme.onSurfaceVariant),
-                    ),
-                  ),
-                );
-              })),
+          child: Obx(() {
+            NavigationSvc.listener.value;
+            return Container(
+              width: NavigationSvc.width(context),
+              height: (topMargin - 20).clamp(kIsDesktop ? 65 : 40, double.infinity),
+              color: context.theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.5),
+              alignment: Alignment.bottomCenter,
+              child: Padding(
+                padding: EdgeInsets.only(bottom: kIsDesktop ? 10 : 5),
+                child: Text(
+                  controller.showArchivedChats
+                      ? "Archive"
+                      : controller.showUnknownSenders
+                          ? "Unknown Senders"
+                          : "Messages",
+                  style: context.textTheme.titleMedium!.copyWith(color: context.theme.colorScheme.onSurfaceVariant),
+                ),
+              ),
+            );
+          }),
         ),
       ),
     );

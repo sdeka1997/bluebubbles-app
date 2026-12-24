@@ -12,7 +12,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:get_it/get_it.dart';
 
-// Real ActionHandler + real controller state and gate. Only lookup timing,
+// Real ActionHandler + real controller state. Only lookup timing,
 // listed-chat lookup and unrelated controller plugin lifecycle are substituted.
 class ControlledStore implements MessagingStore {
   final pending = <Completer<Chat?>>[];
@@ -67,7 +67,6 @@ void main() {
     MessageHandlerSvc = handler;
   });
   tearDown(() async {
-    controller.messageListGate.dispose();
     controller.focusNode.dispose();
     controller.subjectFocusNode.dispose();
     controller.scrollController.dispose();
@@ -109,20 +108,6 @@ void main() {
     SocketService().closeSocket();
     store.pending[0].complete(chat);
     await start;
-    expect(controller.showTypingIndicator.value, isFalse);
-  });
-  test('teardown invalidates typing updates waiting behind send animation', () async {
-    final changes = <bool>[];
-    final watcher = ever(controller.showTypingIndicator, changes.add);
-    final hold = Object();
-    controller.messageListGate.hold(hold);
-    final start = event(true);
-    store.pending[0].complete(chat);
-    await start;
-    SocketService().closeSocket();
-    controller.messageListGate.release(hold);
-    watcher.dispose();
-    expect(changes, isNot(contains(true)));
     expect(controller.showTypingIndicator.value, isFalse);
   });
   test('background disconnect clears typing even with no socket instance', () async {
@@ -188,22 +173,6 @@ void main() {
     await stop;
     expect(controller.showTypingIndicator.value, isFalse);
   });
-  test('newer gated stop suppresses stale gated start without a flash', () async {
-    final changes = <bool>[];
-    final watcher = ever(controller.showTypingIndicator, changes.add);
-    final hold = Object();
-    controller.messageListGate.hold(hold);
-    final start = event(true);
-    store.pending[0].complete(chat);
-    await start;
-    final stop = event(false);
-    store.pending[1].complete(chat);
-    await stop;
-    controller.messageListGate.release(hold);
-    watcher.dispose();
-    expect(changes, isNot(contains(true)));
-    expect(controller.showTypingIndicator.value, isFalse);
-  });
   test('an unmapped event cannot suppress another conversation', () async {
     final start = event(true);
     final unrelated = handler.handleEvent('typing-indicator', {'guid': 'unknown', 'display': false}, 'audit');
@@ -231,7 +200,6 @@ void main() {
       expect(controller.showTypingIndicator.value, isFalse);
       expect(otherController.showTypingIndicator.value, isFalse);
     } finally {
-      otherController.messageListGate.dispose();
       otherController.focusNode.dispose();
       otherController.subjectFocusNode.dispose();
       otherController.scrollController.dispose();

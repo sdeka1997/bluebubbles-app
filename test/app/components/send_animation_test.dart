@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:bluebubbles/app/components/custom_text_editing_controllers.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/send_animation.dart';
@@ -45,7 +46,6 @@ void main() {
   ConversationViewController makeController() {
     final c = ConversationViewController(Chat(guid: 'iMessage;+;test-send-animation'));
     addTearDown(() {
-      c.messageListGate.dispose();
       c.textController.dispose();
       c.subjectTextController.dispose();
       c.focusNode.dispose();
@@ -139,7 +139,6 @@ void main() {
     await sending;
     expect(outgoing.queued, hasLength(2));
     expect(outgoing.queued.last.message.text, 'outgoing text');
-    expect(c.messageListGate.isHeld, isFalse);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -158,58 +157,21 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  const firstAnimation = ValueKey('first');
-  const nextAnimation = ValueKey('next');
-  const flight = SendData(attachments: [], text: 'outgoing text', subject: '');
-
-  testWidgets('disposing the predecessor leaves the successor flight holding the gate', (tester) async {
+  testWidgets('a text send uses only the persistent message-row transition', (tester) async {
     final c = makeController();
-    final gate = c.messageListGate;
-    await tester.pumpWidget(app(c, animationKey: firstAnimation));
-    await c.send(flight);
-    expect(gate.isHeld, isTrue);
-    await tester.pumpWidget(app(c, predecessorKey: firstAnimation, animationKey: nextAnimation));
-    await c.send(flight);
-    var replayed = 0;
-    gate.run(() => replayed++);
-    expect(gate.isHeld, isTrue);
-    expect(replayed, 0);
+    await tester.pumpWidget(app(c));
 
-    await tester.pumpWidget(app(c, animationKey: nextAnimation));
-    expect(gate.isHeld, isTrue, reason: 'the successor still owns the gate');
-    expect(replayed, 0);
-
-    await tester.pumpWidget(app(c, showAnimation: false));
-    expect(gate.isHeld, isFalse, reason: 'disposing the sole holder releases the gate');
-    expect(replayed, 1);
-    await tester.pumpWidget(const SizedBox.shrink());
-  });
-
-  testWidgets('a delayed animation ending does not release a newer flight', (tester) async {
-    final c = makeController();
-    final gate = c.messageListGate;
-    await tester.pumpWidget(app(c, animationKey: firstAnimation));
+    const flight = SendData(attachments: [], text: "outgoing text", subject: "");
     await c.send(flight);
     await tester.pump();
 
-    void finishFlight(Key key) => tester
-        .widget<AnimatedPositioned>(find.descendant(of: find.byKey(key), matching: find.byType(AnimatedPositioned)))
-        .onEnd!();
+    expect(find.byType(BackdropFilter), findsNothing);
+    expect(find.byType(AnimatedPositioned), findsNothing);
+    final source = File(
+      'lib/app/layouts/conversation_view/widgets/message/send_animation.dart',
+    ).readAsStringSync();
+    expect(source, isNot(contains('messageListGate')));
 
-    // Enter the real onEnd callback and its 200 ms delay before starting the successor.
-    finishFlight(firstAnimation);
-    await tester.pumpWidget(app(c, predecessorKey: firstAnimation, animationKey: nextAnimation));
-    await c.send(flight);
-    var replayed = 0;
-    gate.run(() => replayed++);
-    await tester.pump(const Duration(milliseconds: 200));
-    expect(gate.isHeld, isTrue, reason: 'the old onEnd cannot release the new hold');
-    expect(replayed, 0);
-
-    finishFlight(nextAnimation);
-    await tester.pump(const Duration(milliseconds: 200));
-    expect(gate.isHeld, isFalse);
-    expect(replayed, 1);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 }

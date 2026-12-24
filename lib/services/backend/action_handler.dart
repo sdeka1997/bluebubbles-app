@@ -43,7 +43,7 @@ class ActionHandler extends GetxService {
     for (final guid in _typingByConversation.keys) {
       if (Get.isRegistered<ConversationViewController>(tag: guid)) {
         final controller = Get.find<ConversationViewController>(tag: guid);
-        controller.messageListGate.run(() => controller.showTypingIndicator.value = false);
+        controller.showTypingIndicator.value = false;
       }
     }
     _typingByConversation.clear();
@@ -250,14 +250,8 @@ class ActionHandler extends GetxService {
           if (sequence < (_typingByConversation[chat.guid] ?? 0)) return;
           _typingByConversation[chat.guid] = sequence;
           final controller = cvc(chat);
-          // Gated: the typing indicator row sits between the message list and
-          // the text field, so toggling it mid-send moves the target
-          // SendAnimation is flying toward. Runs inline when no send is in
-          // flight, which is the overwhelmingly common case.
-          controller.messageListGate.run(() {
-            if (epoch != _typingEpoch || _typingByConversation[chat.guid] != sequence) return;
-            controller.showTypingIndicator.value = data["display"];
-          });
+          if (epoch != _typingEpoch || _typingByConversation[chat.guid] != sequence) return;
+          controller.showTypingIndicator.value = data["display"];
         }
         return;
       case "incoming-facetime":
