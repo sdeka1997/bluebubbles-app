@@ -45,8 +45,8 @@ class HeldChunkService extends MessagesService {
   final release = Completer<void>();
   bool held = false;
   @override
-  Future<List<Message>> loadOlderPage({int limit = 25}) async {
-    final page = await super.loadOlderPage(limit: limit);
+  Future<List<Message>> loadOlderPage({int limit = 25, int? recoveryGeneration}) async {
+    final page = await super.loadOlderPage(limit: limit, recoveryGeneration: recoveryGeneration);
     if (!held) {
       held = true;
       captured.complete();
@@ -61,8 +61,8 @@ class HeldSearchService extends HeldChunkService {
   HeldSearchService(super.tag);
 
   @override
-  Future<List<Message>> loadAroundPage(Message around, {int limit = 25}) async {
-    final page = await super.loadAroundPage(around, limit: limit);
+  Future<List<Message>> loadAroundPage(Message around, {int limit = 25, int? recoveryGeneration}) async {
+    final page = await super.loadAroundPage(around, limit: limit, recoveryGeneration: recoveryGeneration);
     if (!held) {
       held = true;
       captured.complete();
@@ -146,12 +146,19 @@ void main() {
             MessagingStore.use(f.store);
             await refreshCommittedHistory(result);
             if (!pageFirst) {
+              final cursorAfterRecovery = service.olderCursor;
+              final guidsAfterRecovery = service.struct.messages.map((message) => message.guid).toList();
               release.complete();
               await loading;
+              expect(service.olderCursor, cursorAfterRecovery);
+              expect(service.struct.messages.map((message) => message.guid).toList(), guidsAfterRecovery);
             }
             expect(service.struct.getMessage('moved'), isNull);
             expect(service.getMessageStateIfExists('moved'), isNull);
-            expect(service.struct.getMessage('survivor'), isNotNull);
+            expect(
+              service.struct.getMessage('survivor'),
+              !pageFirst && (kind == 'older' || kind == 'around') ? isNull : isNotNull,
+            );
             expect((await f.store.messageByGuid('moved'))!.chat.targetId, destination.id);
           } finally {
             MessagingStore.use(f.store);

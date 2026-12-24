@@ -12,6 +12,7 @@ import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/timest
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:bluebubbles/app/state/message_state.dart';
+import 'package:bluebubbles/app/state/attachment_state.dart';
 import 'package:bluebubbles/app/state/chat_state.dart';
 import 'package:bluebubbles/app/state/chat_state_scope.dart';
 import 'package:bluebubbles/services/services.dart';
@@ -111,6 +112,20 @@ void main() {
   storeTests((fixture) {
     setUp(() => GetIt.I.registerSingleton<SettingsService>(SettingsService()..settings = Settings()));
     tearDown(() => GetIt.I.unregister<SettingsService>());
+
+    test('permanent attachment whose GUID begins with temp stays complete', () {
+      final state = AttachmentState(Attachment(guid: 'temporary-apple-guid', isDownloaded: true, isOutgoing: true));
+
+      expect(state.transferState.value, AttachmentTransferState.complete);
+    });
+
+    test('local temp attachment never reconstructs as a completed upload', () {
+      final state = AttachmentState(Attachment(guid: 'temp-orphan', isDownloaded: true, isOutgoing: true));
+
+      expect(state.transferState.value, AttachmentTransferState.idle);
+      expect(state.isSending.value, isTrue);
+    });
+
     test('socket failure wins before stale HTTP acceptance; actual matcher dispatch stays failed', () async {
       final dir = Directory.systemTemp.createTempSync('truthful-status-');
       GetIt.I.registerSingleton<FilesystemService>(FilesystemService()..appDocDir = dir);

@@ -70,6 +70,125 @@ void main() {
       await GetIt.I.unregister<ChatsService>();
     });
 
+    test('recovery generation change prevents reconciliation persistence and projection', () async {
+      final pending = await fixture().message('temp-generation-changed', chat, t0);
+      final transactionEntered = Completer<void>();
+      final releaseTransaction = Completer<void>();
+      final holding = fixture().db.writeSendOutcome((tx) async {
+        transactionEntered.complete();
+        await releaseTransaction.future;
+      });
+      await transactionEntered.future;
+
+      var current = true;
+      final reconciling = handler.reconcileLoadedSend(chat, pending, isCurrent: () => current);
+      await Future<void>.delayed(Duration.zero);
+      current = false;
+      releaseTransaction.complete();
+      await holding;
+
+      final result = await reconciling;
+      expect(result.sendStatus, MessageSendStatus.pending);
+      expect((await fixture().store.messageById(pending.id!))!.sendStatus, MessageSendStatus.pending);
+      expect(pending.sendStatus, MessageSendStatus.pending);
+    });
+
+    test('overlapping HTTP operations keep the same GUID active until both finalize', () async {
+      GetIt.I.registerSingleton<SettingsService>(SettingsService()..settings = Settings());
+      addTearDown(() => GetIt.I.unregister<SettingsService>());
+      SettingsSvc.settings.apiTimeout.value = 1;
+      final pending = await fixture().message('temp-overlap', chat, t0);
+      final first = Completer<Map<String, dynamic>>();
+      final second = Completer<Map<String, dynamic>>();
+      final firstRace = handler.debugSendWithRace(
+        tempGuid: pending.guid!,
+        chat: chat,
+        httpCall: () => first.future,
+        onSuccess: (_) async {},
+        onError: (_, _) async {},
+      );
+      final secondRace = handler.debugSendWithRace(
+        tempGuid: pending.guid!,
+        chat: chat,
+        httpCall: () => second.future,
+        onSuccess: (_) async {},
+        onError: (_, _) async {},
+      );
+      await Future.wait([firstRace, secondRace]);
+
+      first.complete({'data': {}});
+      await Future<void>.delayed(Duration.zero);
+      expect((await handler.reconcileLoadedSend(chat, pending)).sendStatus, MessageSendStatus.pending);
+
+      second.complete({'data': {}});
+      await Future<void>.delayed(Duration.zero);
+      expect((await handler.reconcileLoadedSend(chat, pending)).sendStatus, MessageSendStatus.unknown);
+    });
+
+    test('stale attachment progress alone does not keep a temp send active', () async {
+      final pending = await fixture().message('temp-stale-progress', chat, t0);
+      handler.attachmentProgress.add(AttachmentUploadProgress(pending.guid!, 0.4.obs));
+
+      final result = await handler.reconcileLoadedSend(chat, pending);
+
+      expect(result.sendStatus, MessageSendStatus.unknown);
+    });
+
+    test('dispose does not expose an unresolved HTTP operation as abandoned', () async {
+      GetIt.I.registerSingleton<SettingsService>(SettingsService()..settings = Settings());
+      addTearDown(() => GetIt.I.unregister<SettingsService>());
+      final pending = await fixture().message('temp-disposed-active', chat, t0);
+      final http = Completer<Map<String, dynamic>>();
+      final sending = handler.debugSendWithRace(
+        tempGuid: pending.guid!,
+        chat: chat,
+        httpCall: () => http.future,
+        onSuccess: (_) async {},
+        onError: (_, _) async {},
+      );
+      handler.completeSendProgressIfExists(pending.guid!, Origin.incomingMessageHandler);
+      await sending;
+
+      handler.dispose();
+
+      expect((await handler.reconcileLoadedSend(chat, pending)).sendStatus, MessageSendStatus.pending);
+      http.complete({'data': {}});
+      await Future<void>.delayed(Duration.zero);
+    });
+
+    test('loaded temp row with no active operation becomes unknown without a failure notification', () async {
+      final pending = await fixture().message('temp-abandoned', chat, t0);
+
+      final result = await handler.reconcileLoadedSend(chat, pending);
+
+      expect(result.sendStatus, MessageSendStatus.unknown);
+      expect((await fixture().store.messageById(pending.id!))!.sendStatus, MessageSendStatus.unknown);
+      expect(notifications.failed, isEmpty);
+    });
+
+    test('socket progress completion does not abandon an HTTP operation still in flight', () async {
+      GetIt.I.registerSingleton<SettingsService>(SettingsService()..settings = Settings());
+      addTearDown(() => GetIt.I.unregister<SettingsService>());
+      final pending = await fixture().message('temp-active', chat, t0);
+      final http = Completer<Map<String, dynamic>>();
+      final sending = handler.debugSendWithRace(
+        tempGuid: pending.guid!,
+        chat: chat,
+        httpCall: () => http.future,
+        onSuccess: (_) async {},
+        onError: (_, _) async {},
+      );
+
+      handler.completeSendProgressIfExists(pending.guid!, Origin.incomingMessageHandler);
+      await sending;
+      final result = await handler.reconcileLoadedSend(chat, pending);
+
+      expect(result.sendStatus, MessageSendStatus.pending);
+      expect((await fixture().store.messageById(pending.id!))!.sendStatus, MessageSendStatus.pending);
+      http.complete({'data': {}});
+      await Future<void>.delayed(Duration.zero);
+    });
+
     test('socket-confirmed sent without receipts ignores late HTTP transport failure in background', () async {
       GetIt.I.registerSingleton<SettingsService>(SettingsService()..settings = Settings());
       addTearDown(() => GetIt.I.unregister<SettingsService>());
@@ -86,16 +205,15 @@ void main() {
           finalized.complete(await handler.debugFinalizeOutgoingFailure(chat, pending, tempGuid, error));
         },
       );
-      await fixture().store.replaceMessage(
-        tempGuid,
-        Message(guid: 'real-socket-sent', isFromMe: true, isSent: true),
-      );
+      await fixture().store.replaceMessage(tempGuid, Message(guid: 'real-socket-sent', isFromMe: true, isSent: true));
       handler.completeSendProgressIfExists(tempGuid, Origin.incomingMessageHandler);
       await sending;
-      http.completeError(DioException(
-        requestOptions: RequestOptions(path: '/message/text'),
-        type: DioExceptionType.receiveTimeout,
-      ));
+      http.completeError(
+        DioException(
+          requestOptions: RequestOptions(path: '/message/text'),
+          type: DioExceptionType.receiveTimeout,
+        ),
+      );
       final result = await finalized.future;
       expect(notifications.failed, isEmpty);
       expect(result.guid, 'real-socket-sent');
@@ -161,13 +279,20 @@ void main() {
             ),
           );
           if (evidence == 'incoming') {
-            await fixture().db.write((tx) => tx.execute('UPDATE messages SET is_from_me = 0 WHERE id = ?', [pending.id]));
+            await fixture().db.write(
+              (tx) => tx.execute('UPDATE messages SET is_from_me = 0 WHERE id = ?', [pending.id]),
+            );
           }
         }
-        final result = await handler.debugFinalizeOutgoingFailure(chat, pending, pending.guid!, DioException(
-          requestOptions: RequestOptions(path: '/message/text'),
-          type: DioExceptionType.connectionError,
-        ));
+        final result = await handler.debugFinalizeOutgoingFailure(
+          chat,
+          pending,
+          pending.guid!,
+          DioException(
+            requestOptions: RequestOptions(path: '/message/text'),
+            type: DioExceptionType.connectionError,
+          ),
+        );
         expect(notifications.failed, evidence == 'apple-error' ? [chat.guid] : isEmpty);
         expect(result.hasSendSuccess, isFalse);
         if (evidence == 'pending' || evidence == 'unknown') {
@@ -183,24 +308,25 @@ void main() {
 
     test('generic unknown error does not use sent-only confirmation', () async {
       final pending = await fixture().message('temp-generic', chat, t0);
-      await fixture().store.replaceMessage(
-        pending.guid, Message(guid: 'real-generic', isFromMe: true, isSent: true),
-      );
+      await fixture().store.replaceMessage(pending.guid, Message(guid: 'real-generic', isFromMe: true, isSent: true));
       await handler.debugFinalizeOutgoingFailure(chat, pending, pending.guid!, Exception('unknown'));
       expect(notifications.failed, [chat.guid]);
     });
 
     test('transport-typed exception with HTTP response is not transport-only', () async {
       final pending = await fixture().message('temp-response', chat, t0);
-      await fixture().store.replaceMessage(
-        pending.guid, Message(guid: 'real-response', isFromMe: true, isSent: true),
-      );
+      await fixture().store.replaceMessage(pending.guid, Message(guid: 'real-response', isFromMe: true, isSent: true));
       final request = RequestOptions(path: '/message/text');
-      await handler.debugFinalizeOutgoingFailure(chat, pending, pending.guid!, DioException(
-        requestOptions: request,
-        type: DioExceptionType.receiveTimeout,
-        response: Response(requestOptions: request, statusCode: 500),
-      ));
+      await handler.debugFinalizeOutgoingFailure(
+        chat,
+        pending,
+        pending.guid!,
+        DioException(
+          requestOptions: request,
+          type: DioExceptionType.receiveTimeout,
+          response: Response(requestOptions: request, statusCode: 500),
+        ),
+      );
       expect(notifications.failed, [chat.guid]);
     });
 

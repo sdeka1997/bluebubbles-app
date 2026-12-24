@@ -9,6 +9,7 @@ import 'package:bluebubbles/database/sqlite/db.dart';
 import 'package:bluebubbles/database/store/messaging_store.dart';
 import 'package:bluebubbles/env.dart';
 import 'package:bluebubbles/services/backend/java_dart_interop/method_channel_handlers.dart';
+import 'package:bluebubbles/services/backend/notification_reply.dart';
 import 'package:bluebubbles/services/backend/settings/actions/shared_preferences_messaging_actions.dart';
 import 'package:bluebubbles/services/services.dart';
 import 'package:dio/dio.dart';
@@ -130,16 +131,8 @@ void main() {
         'notificationId': 42,
         'tag': 'fixture-notification',
       };
-      final channel = MethodChannelHandlers(
-        _Delegate(),
-        replyProcessEpoch: 'synthetic-process-epoch-$pid',
-        beforeReplyDispatch: mode == 'prepare' || mode == 'body'
-            ? (message) async {
-                report('barrier.json', {'pid': pid, 'tempGuid': message.guid, ...pragmas});
-                if (mode == 'prepare') await Completer<void>().future;
-              }
-            : null,
-      );
+      final processEpoch = 'synthetic-process-epoch-$pid';
+      final channel = MethodChannelHandlers(_Delegate(), replyProcessEpoch: processEpoch);
       Future<Object> reply(Map<String, dynamic> envelope) async {
         try {
           return await channel.handle(call, envelope);
@@ -149,7 +142,16 @@ void main() {
       }
 
       poll = () => reply(args);
-      final replay = await reply(args);
+      late final Object replay;
+      if (mode == 'prepare' || mode == 'body') {
+        final durableReply = NotificationReply.fromEnvelope(args, processEpoch)!;
+        final prepared = await OutgoingMsgHandler.prepareDurableReply(durableReply, args['text'] as String);
+        report('barrier.json', {'pid': pid, 'tempGuid': prepared.message!.guid, ...pragmas});
+        if (mode == 'prepare') await Completer<void>().future;
+        replay = await OutgoingMsgHandler.queueDurableReply(durableReply, prepared.chat!, prepared.message!);
+      } else {
+        replay = await reply(args);
+      }
       if (mode != 'recover') fail('Sender settled before intended SIGKILL: $replay');
       final repeated = await reply(args);
       expect(repeated, replay);

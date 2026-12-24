@@ -22,11 +22,7 @@ import 'method_channel_constants.dart';
 /// Android can leave both the background-isolate marker and socket connected
 /// flag stale after the activity backgrounds. Only the actual UI lifecycle is
 /// strong enough evidence that the foreground socket will deliver the event.
-bool shouldDropChatReadPush({
-  required bool headless,
-  required bool isForeground,
-  required bool socketConnected,
-}) =>
+bool shouldDropChatReadPush({required bool headless, required bool isForeground, required bool socketConnected}) =>
     !headless && isForeground && socketConnected;
 
 abstract class MethodChannelServiceDelegate {
@@ -39,7 +35,7 @@ abstract class MethodChannelServiceDelegate {
 }
 
 class MethodChannelHandlers {
-  MethodChannelHandlers(this.service, {this.replyProcessEpoch, this.loadReplyProcessEpoch, this.beforeReplyDispatch}) {
+  MethodChannelHandlers(this.service, {this.replyProcessEpoch, this.loadReplyProcessEpoch}) {
     _handlers = {
       MethodChannelInboundMethods.newServerUrl: _handleNewServerUrl,
       MethodChannelInboundMethods.newMessage: _handleNewMessage,
@@ -73,8 +69,7 @@ class MethodChannelHandlers {
   @visibleForTesting
   final String? replyProcessEpoch;
   final Future<String?> Function()? loadReplyProcessEpoch;
-  @visibleForTesting
-  final Future<void> Function(Message)? beforeReplyDispatch;
+
   late final Map<String, Future<bool> Function(MethodCall, Map<String, dynamic>?)> _handlers;
 
   Future<bool> handle(MethodCall call, Map<String, dynamic>? arguments) async {
@@ -142,17 +137,19 @@ class MethodChannelHandlers {
           if (chat == null) return await _retry();
           payload.data['chats'] = [chat.toMap()];
         }
-        await IncomingMsgHandler.handle(IncomingPayload(
-          type: MessageEventType.newMessage,
-          source: MessageSource.methodChannel,
-          chat: Chat.fromMap(payload.data['chats'].first.cast<String, Object>()),
-          message: Message.fromMap(payload.data),
-          attachments: ((payload.data['attachments'] as List?) ?? const [])
-              .whereType<Map>()
-              .map((e) => Attachment.fromMap(e.cast<String, Object>()))
-              .toList(),
-          tempGuid: payload.data['tempGuid'],
-        ));
+        await IncomingMsgHandler.handle(
+          IncomingPayload(
+            type: MessageEventType.newMessage,
+            source: MessageSource.methodChannel,
+            chat: Chat.fromMap(payload.data['chats'].first.cast<String, Object>()),
+            message: Message.fromMap(payload.data),
+            attachments: ((payload.data['attachments'] as List?) ?? const [])
+                .whereType<Map>()
+                .map((e) => Attachment.fromMap(e.cast<String, Object>()))
+                .toList(),
+            tempGuid: payload.data['tempGuid'],
+          ),
+        );
       }
     } catch (e, s) {
       debugPrint('Error processing new message: $e');
@@ -195,17 +192,19 @@ class MethodChannelHandlers {
           }
         }
 
-        await IncomingMsgHandler.handle(IncomingPayload(
-          type: MessageEventType.updatedMessage,
-          source: MessageSource.methodChannel,
-          chat: Chat.fromMap(payload.data['chats'].first.cast<String, Object>()),
-          message: Message.fromMap(payload.data),
-          attachments: ((payload.data['attachments'] as List?) ?? const [])
-              .whereType<Map>()
-              .map((e) => Attachment.fromMap(e.cast<String, Object>()))
-              .toList(),
-          tempGuid: payload.data['tempGuid'],
-        ));
+        await IncomingMsgHandler.handle(
+          IncomingPayload(
+            type: MessageEventType.updatedMessage,
+            source: MessageSource.methodChannel,
+            chat: Chat.fromMap(payload.data['chats'].first.cast<String, Object>()),
+            message: Message.fromMap(payload.data),
+            attachments: ((payload.data['attachments'] as List?) ?? const [])
+                .whereType<Map>()
+                .map((e) => Attachment.fromMap(e.cast<String, Object>()))
+                .toList(),
+            tempGuid: payload.data['tempGuid'],
+          ),
+        );
       }
     } catch (e, s) {
       return Future.error(e, s);
@@ -228,7 +227,8 @@ class MethodChannelHandlers {
       if (!isNullOrEmpty(data)) {
         final payload = ServerPayload.fromJson(data!);
         await MessageHandlerSvc.handleNewOrUpdatedChat(
-            Chat.fromMap(payload.data['chats'].first.cast<String, Object>()));
+          Chat.fromMap(payload.data['chats'].first.cast<String, Object>()),
+        );
       }
     } catch (e, s) {
       return Future.error(e, s);
@@ -301,7 +301,6 @@ class MethodChannelHandlers {
       case 'dispatching':
         return false;
       case 'prepared':
-        await beforeReplyDispatch?.call(prepared.message!);
         final outcome = await OutgoingMsgHandler.queueDurableReply(reply, prepared.chat!, prepared.message!);
         if (outcome == ReplySendOutcome.confirmed) return true;
         if (outcome == ReplySendOutcome.inProgress || outcome == ReplySendOutcome.retryable) return _retry();

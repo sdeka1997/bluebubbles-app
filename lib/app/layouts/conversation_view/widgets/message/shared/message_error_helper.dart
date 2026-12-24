@@ -27,6 +27,44 @@ class ErrorHelper {
   }
 }
 
+/// Marker and explicit local-only cleanup action for an outgoing send whose
+/// Apple acceptance cannot be confirmed.
+class LocalOrphanIndicator extends StatelessWidget {
+  const LocalOrphanIndicator({super.key, required this.onRemove});
+
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    return IconButton(
+      tooltip: 'Send status unknown',
+      icon: Icon(Icons.help_outline, color: context.theme.colorScheme.error),
+      onPressed: () {
+        showDialog<void>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: const Text('Not synchronized'),
+            content: const Text(
+              "BubbleBeam couldn't confirm this message reached Apple. "
+              'Removing it here affects BubbleBeam only.',
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.of(dialogContext).pop(), child: const Text('Keep')),
+              TextButton(
+                onPressed: () {
+                  Navigator.of(dialogContext).pop();
+                  onRemove();
+                },
+                child: const Text('Remove from BubbleBeam'),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
 /// Shared widget for displaying message/reaction error dialogs
 class MessageErrorDialog extends StatelessWidget {
   const MessageErrorDialog({
@@ -52,16 +90,20 @@ class MessageErrorDialog extends StatelessWidget {
       content: Text(errorText, style: context.theme.textTheme.bodyLarge),
       actions: <Widget>[
         TextButton(
-          child: Text("Retry",
-              style: context.theme.textTheme.bodyLarge!.copyWith(color: Get.context!.theme.colorScheme.primary)),
+          child: Text(
+            "Retry",
+            style: context.theme.textTheme.bodyLarge!.copyWith(color: Get.context!.theme.colorScheme.primary),
+          ),
           onPressed: () async {
             Navigator.of(context).pop();
             onRetry();
           },
         ),
         TextButton(
-          child: Text("Remove",
-              style: context.theme.textTheme.bodyLarge!.copyWith(color: Get.context!.theme.colorScheme.primary)),
+          child: Text(
+            "Remove",
+            style: context.theme.textTheme.bodyLarge!.copyWith(color: Get.context!.theme.colorScheme.primary),
+          ),
           onPressed: () async {
             Navigator.of(context).pop();
             onRemove();
@@ -69,24 +111,22 @@ class MessageErrorDialog extends StatelessWidget {
           },
         ),
         TextButton(
-          child: Text("Cancel",
-              style: context.theme.textTheme.bodyLarge!.copyWith(color: Get.context!.theme.colorScheme.primary)),
+          child: Text(
+            "Cancel",
+            style: context.theme.textTheme.bodyLarge!.copyWith(color: Get.context!.theme.colorScheme.primary),
+          ),
           onPressed: () async {
             Navigator.of(context).pop();
             await NotificationsSvc.clearFailedToSend(chatId);
           },
-        )
+        ),
       ],
     );
   }
 }
 
 /// Shared retry logic for reactions
-Future<void> retryReaction({
-  required Message reaction,
-  required Chat chat,
-  required Message selected,
-}) async {
+Future<void> retryReaction({required Message reaction, required Chat chat, required Message selected}) async {
   // Remove the original message and notification
   await MessagesSvc(chat.guid).deleteMessage(reaction);
   await NotificationsSvc.clearFailedToSend(chat.id!);
@@ -117,10 +157,7 @@ Future<void> retryReaction({
 }
 
 /// Shared remove logic for reactions
-Future<void> removeReaction({
-  required Message reaction,
-  required Chat chat,
-}) async {
+Future<void> removeReaction({required Message reaction, required Chat chat}) async {
   // Delete the message from DB and service
   await MessagesSvc(chat.guid).deleteMessage(reaction);
 

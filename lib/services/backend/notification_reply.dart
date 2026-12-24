@@ -109,7 +109,7 @@ class NotificationReply {
       ? _preparedRow(tx, record)
       : _liveRow(tx, record['permanent_row_id'], record['permanent_guid']);
 
-  Future<ReplyPreparation?> _replay() async {
+  Future<ReplyPreparation?> _replay({void Function(String guid)? onPreparedGuid}) async {
     final store = MessagingStore.current;
     return store.db.writeSendOutcome((tx) async {
       final record = await _record(tx);
@@ -119,11 +119,16 @@ class NotificationReply {
       if (phase != 'prepared') {
         if (phase == 'dispatching' && record['owner_epoch'] != epoch) {
           final settlement = await _settleFailure(tx, record);
-          return (phase: settlement.disposition == ReplyClaim.accepted ? 'accepted' : 'unconfirmed',
-              chat: null, message: null);
+          return (
+            phase: settlement.disposition == ReplyClaim.accepted ? 'accepted' : 'unconfirmed',
+            chat: null,
+            message: null,
+          );
         }
         return (phase: phase, chat: null, message: null);
       }
+      final tempGuid = record['temp_guid'];
+      if (tempGuid is String) onPreparedGuid?.call(tempGuid);
       final existing = await _preparedRow(tx, record);
       final chat = await store.chatByGuid(chatGuid);
       if (!_matchesPreflight(record) || existing == null || chat == null || existing.error != 0) {
@@ -134,8 +139,8 @@ class NotificationReply {
     });
   }
 
-  Future<ReplyPreparation> prepare(Message? Function(Chat) build) async {
-    final existing = await _replay();
+  Future<ReplyPreparation> prepare(Message? Function(Chat) build, {void Function(String guid)? onPreparedGuid}) async {
+    final existing = await _replay(onPreparedGuid: onPreparedGuid);
     if (existing != null) return existing;
     final store = MessagingStore.current;
     final created = await store.db.write<ReplyPreparation?>((tx) async {
@@ -166,7 +171,7 @@ class NotificationReply {
       );
       return (phase: 'prepared', chat: chat, message: hydrated);
     });
-    return created ?? (await _replay())!;
+    return created ?? (await _replay(onPreparedGuid: onPreparedGuid))!;
   }
 
   /// At the transport boundary; a losing duplicate never enters Dio.
@@ -232,9 +237,10 @@ class NotificationReply {
         throw StateError('Notification reply lacks exact single-row HTTP acceptance');
       }
       final owner = await _claimedRow(tx, record);
-      if (owner == null || (record['permanent_guid'] != null
-          ? replacement.guid != owner.guid
-          : await store.messageByGuid(replacement.guid!) != null)) {
+      if (owner == null ||
+          (record['permanent_guid'] != null
+              ? replacement.guid != owner.guid
+              : await store.messageByGuid(replacement.guid!) != null)) {
         throw StateError('Notification reply lacks exact single-row HTTP acceptance');
       }
       final accepted = await reconcileAcceptedMessage(chat, owner.guid!, replacement);
@@ -283,8 +289,10 @@ class NotificationReply {
   }
 
   Future<({ReplyClaim disposition, Message? message, bool failed, bool updated})> _settleFailure(
-    WriteTx tx, Map<String, Object?> record, [Object? error]
-  ) async {
+    WriteTx tx,
+    Map<String, Object?> record, [
+    Object? error,
+  ]) async {
     final row = await _claimedRow(tx, record);
     if (row == null) {
       await tx.execute("UPDATE notification_replies SET phase = 'unconfirmed' WHERE gesture_id = ?", [gesture]);
@@ -295,16 +303,26 @@ class NotificationReply {
     // failures and a dead dispatcher are only missing confirmation.
     final missingConfirmation = error == null || isUnansweredSend(error);
     final unanswered = record['permanent_guid'] == null || missingConfirmation || httpStatusCodeOf(error) == null;
-    final result = await settleSendFailure(tx, row,
-        describeSendFailure(error ?? const SendTransportFailure('Missing reply confirmation'), unanswered: unanswered),
-        unanswered: unanswered, allowSentEvidence: missingConfirmation);
+    final result = await settleSendFailure(
+      tx,
+      row,
+      describeSendFailure(error ?? const SendTransportFailure('Missing reply confirmation'), unanswered: unanswered),
+      unanswered: unanswered,
+      allowSentEvidence: missingConfirmation,
+    );
     final settled = result.message;
     if (settled == null) throw StateError('Notification reply settlement did not read back');
     final accepted = record['permanent_guid'] != null && settled.error == 0;
     await tx.execute('UPDATE notification_replies SET phase = ?, accepted_guid = ? WHERE gesture_id = ?', [
-      accepted ? 'accepted' : 'unconfirmed', accepted ? settled.guid : null, gesture,
+      accepted ? 'accepted' : 'unconfirmed',
+      accepted ? settled.guid : null,
+      gesture,
     ]);
-    return (disposition: accepted ? ReplyClaim.accepted : ReplyClaim.notConfirmed,
-        message: settled, failed: result.failed, updated: result.updated);
+    return (
+      disposition: accepted ? ReplyClaim.accepted : ReplyClaim.notConfirmed,
+      message: settled,
+      failed: result.failed,
+      updated: result.updated,
+    );
   }
 }

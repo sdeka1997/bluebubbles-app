@@ -83,8 +83,10 @@ class _SendProgressTracker {
 class OutgoingMessageHandler {
   OutgoingMessageHandler() {
     if (GetIt.I.isRegistered<GlobalIsolate>()) {
-      GetIt.I<GlobalIsolate>()
-          .addEventListener(IsolateEvent.attachmentUploadProgress, _handleAttachmentUploadProgressEvent);
+      GetIt.I<GlobalIsolate>().addEventListener(
+        IsolateEvent.attachmentUploadProgress,
+        _handleAttachmentUploadProgressEvent,
+      );
     }
   }
 
@@ -132,6 +134,61 @@ class OutgoingMessageHandler {
   /// event echoing our own message arrives before the HTTP response.
   final Map<String, _SendProgressTracker> _sendProgressTrackers = {};
 
+  /// Exact operation count per GUID that is being prepared or persisted but
+  /// has not yet transferred to queue ownership.
+  final Map<String, int> _activePreparationCounts = {};
+
+  /// Exact operation count per GUID whose HTTP result/finalizer has not
+  /// completed yet. This outlives the socket race tracker, which is
+  /// intentionally removed as soon as a socket echo unblocks the serial queue.
+  final Map<String, int> _activeDispatchCounts = {};
+  final Set<_OutgoingEntry> _unsettledReplyEntries = {};
+  bool _disposed = false;
+
+  void _trackReplyEntry(_OutgoingEntry entry) {
+    final outcome = entry.replyOutcome;
+    if (outcome == null) return;
+    _unsettledReplyEntries.add(entry);
+    unawaited(outcome.future.whenComplete(() => _unsettledReplyEntries.remove(entry)));
+  }
+
+  void _markPreparationActive(String tempGuid) {
+    _activePreparationCounts.update(tempGuid, (count) => count + 1, ifAbsent: () => 1);
+  }
+
+  void _markPreparationInactive(String tempGuid) {
+    final count = _activePreparationCounts[tempGuid];
+    if (count == null || count <= 1) {
+      _activePreparationCounts.remove(tempGuid);
+    } else {
+      _activePreparationCounts[tempGuid] = count - 1;
+    }
+  }
+
+  void _releasePreparation(Iterable<Message> messages) {
+    for (final message in messages) {
+      _markPreparationInactive(message.guid!);
+    }
+  }
+
+  void _markDispatchActive(String tempGuid) {
+    _activeDispatchCounts.update(tempGuid, (count) => count + 1, ifAbsent: () => 1);
+  }
+
+  void _markDispatchInactive(String tempGuid) {
+    final count = _activeDispatchCounts[tempGuid];
+    if (count == null || count <= 1) {
+      _activeDispatchCounts.remove(tempGuid);
+    } else {
+      _activeDispatchCounts[tempGuid] = count - 1;
+    }
+  }
+
+  bool hasActiveSend(String tempGuid) =>
+      _queue.any((entry) => entry.item.message.guid == tempGuid) ||
+      (_activePreparationCounts[tempGuid] ?? 0) > 0 ||
+      (_activeDispatchCounts[tempGuid] ?? 0) > 0;
+
   /// Registers a tracker so that [completeSendProgressIfExists] can complete
   /// [completer] and update [chat.sendProgress] if the socket event wins the
   /// HTTP vs. socket race.
@@ -145,12 +202,7 @@ class OutgoingMessageHandler {
   /// Completes the registered completer early and drives the progress
   /// animation to its final state so the UI doesn't wait for the HTTP
   /// response.
-  void completeSendProgressIfExists(
-    String tempGuid,
-    Origin origin, {
-    Object? error,
-    StackTrace? stack,
-  }) {
+  void completeSendProgressIfExists(String tempGuid, Origin origin, {Object? error, StackTrace? stack}) {
     final tracker = _sendProgressTrackers.remove(tempGuid);
     if (tracker == null) return;
 
@@ -208,7 +260,11 @@ class OutgoingMessageHandler {
     // message so it is never silently dropped. See [_prepItemWithRetry].
     final prepared = await _prepItemWithRetry(item);
     if (prepared == null) return;
-    _enqueuePrepared(item.chat, prepared.map((message) => _OutgoingEntry(_copyWithMessage(item, message))));
+    try {
+      _enqueuePrepared(item.chat, prepared.map((message) => _OutgoingEntry(_copyWithMessage(item, message))));
+    } finally {
+      _releasePreparation(prepared);
+    }
   }
 
   /// A native reply waits for finalization, not for the queue's move-on race.
@@ -221,30 +277,96 @@ class OutgoingMessageHandler {
     final entries = [
       for (final saved in prepared) _OutgoingEntry(_copyWithMessage(item, saved), Completer<ReplySendOutcome>()),
     ];
-    _enqueuePrepared(chat, entries);
+    for (final entry in entries) {
+      _trackReplyEntry(entry);
+    }
+    try {
+      _enqueuePrepared(chat, entries);
+    } finally {
+      _releasePreparation(prepared);
+    }
     final outcomes = await Future.wait(entries.map((entry) => entry.replyOutcome!.future));
     if (outcomes.contains(ReplySendOutcome.rejected)) return ReplySendOutcome.rejected;
     if (outcomes.contains(ReplySendOutcome.unconfirmed)) return ReplySendOutcome.unconfirmed;
     return ReplySendOutcome.confirmed;
   }
 
-  Future<({String phase, Chat? chat, Message? message})> prepareDurableReply(NotificationReply reply, String text) =>
-      reply.prepare((chat) {
-        final message = Message(text: text, dateCreated: DateTime.now(), hasAttachments: false, isFromMe: true,
-            handleId: 0, appleChatGuid: chat.guid)..generateTempGuid();
-        final built = _buildOutgoingMessages(chat, message, null, isRetry: false);
-        return built.length == 1 ? built.single : null;
-      });
+  Future<({String phase, Chat? chat, Message? message})> prepareDurableReply(
+    NotificationReply reply,
+    String text,
+  ) async {
+    String? ownedGuid;
+    void own(String guid) {
+      if (ownedGuid == guid) return;
+      if (ownedGuid != null) _markPreparationInactive(ownedGuid!);
+      ownedGuid = guid;
+      _markPreparationActive(guid);
+    }
 
-  Future<ReplySendOutcome> queueDurableReply(NotificationReply reply, Chat chat, Message message) {
+    try {
+      final prepared = await reply.prepare((chat) {
+        final message = Message(
+          text: text,
+          dateCreated: DateTime.now(),
+          hasAttachments: false,
+          isFromMe: true,
+          handleId: 0,
+          appleChatGuid: chat.guid,
+        )..generateTempGuid();
+        final built = _buildOutgoingMessages(chat, message, null, isRetry: false);
+        if (built.length != 1) return null;
+        final owned = built.single;
+        own(owned.guid!);
+        return owned;
+      }, onPreparedGuid: own);
+
+      final preparedMessage = prepared.message;
+      if (prepared.phase == 'prepared' && preparedMessage != null) {
+        own(preparedMessage.guid!);
+        return prepared;
+      }
+
+      if (ownedGuid != null) _markPreparationInactive(ownedGuid!);
+      return prepared;
+    } catch (_) {
+      if (ownedGuid != null) _markPreparationInactive(ownedGuid!);
+      rethrow;
+    }
+  }
+
+  Future<ReplySendOutcome> queueDurableReply(NotificationReply reply, Chat chat, Message message) async {
     final result = Completer<ReplySendOutcome>();
-    _enqueuePrepared(chat, [
-      _OutgoingEntry(OutgoingMessage(chat: chat, message: message, clearNotificationsIfFromMe: false), result, reply),
-    ]);
+    final entry = _OutgoingEntry(
+      OutgoingMessage(chat: chat, message: message, clearNotificationsIfFromMe: false),
+      result,
+      reply,
+    );
+    _trackReplyEntry(entry);
+    try {
+      if (_disposed) {
+        entry.settleReply(ReplySendOutcome.unconfirmed);
+      }
+      if (!_disposed && !result.isCompleted) {
+        _enqueuePrepared(chat, [entry]);
+      } else {
+        entry.settleReply(ReplySendOutcome.unconfirmed);
+      }
+    } finally {
+      _markPreparationInactive(message.guid!);
+    }
     return result.future;
   }
 
   void _enqueuePrepared(Chat chat, Iterable<_OutgoingEntry> entries) {
+    if (_disposed) {
+      final error = StateError('OutgoingMessageHandler disposed before item was queued');
+      for (final entry in entries) {
+        final completer = entry.item.completer;
+        if (completer != null && !completer.isCompleted) completer.completeError(error);
+        entry.settleReply(ReplySendOutcome.unconfirmed);
+      }
+      return;
+    }
     // Every dispatch carries the saved row, including uploads.
     _queue.addAll(entries);
     pendingChatGuids.add(chat.guid);
@@ -288,64 +410,77 @@ class OutgoingMessageHandler {
       if (built.isEmpty) return const <Message>[];
     }
 
-    Object? lastError;
-    StackTrace? lastStack;
-    int attempts = 0;
-    for (int attempt = 1; attempt <= _maxPrepAttempts; attempt++) {
-      attempts = attempt;
-      try {
-        if (isAttachment) {
-          return [await prepAttachment(item.chat, item.message, item.attachment)];
-        }
-        return await _persistOutgoingMessages(
-          item.chat,
-          built!,
-          item.reaction,
-          clearNotificationsIfFromMe: item.clearNotificationsIfFromMe,
-        );
-      } catch (ex, st) {
-        lastError = ex;
-        lastStack = st;
-        // Only retry while at least one unit of work (the single message, the
-        // attachment, or one of the up-to-2 split messages) is still unsaved.
-        final bool stillUnsaved;
-        if (isAttachment) {
-          stillUnsaved = await MessagingStore.current.messageByGuid(item.message.guid!) == null;
-        } else {
-          var missing = false;
-          for (final message in built!) {
-            if (await MessagingStore.current.messageByGuid(message.guid!) == null) {
-              missing = true;
-              break;
-            }
-          }
-          stillUnsaved = missing;
-        }
-        if (!stillUnsaved || attempt >= _maxPrepAttempts) break;
-        Logger.warn('Outgoing prep attempt $attempt failed; retrying', error: ex, trace: st, tag: _tag);
-        await Future.delayed(Duration(milliseconds: _retryBackoffMs * attempt));
-      }
+    final preparationMessages = isAttachment ? <Message>[item.message] : built!;
+    for (final message in preparationMessages) {
+      _markPreparationActive(message.guid!);
     }
+    var transferredToQueue = false;
 
-    // Retries exhausted (or nothing left unsaved to retry): surface the
-    // failure(s) as failed messages so they're visible + retryable rather than
-    // silently dropped. For a split send, both halves are failed together —
-    // it's one logical send, so a half-sent result would be confusing and
-    // would strand the successful half in "sending" state forever (queue()
-    // only enqueues what this function returns).
-    final toFail = isAttachment ? [item.message] : built!;
-    for (final m in toFail) {
-      await _finalizeOutgoingFailure(
-        item.chat,
-        m,
-        m.guid!,
-        logMessage: 'Failed to prepare outgoing message after $attempts attempt(s)',
-        error: lastError,
-        stack: lastStack,
-      );
+    try {
+      Object? lastError;
+      StackTrace? lastStack;
+      int attempts = 0;
+      for (int attempt = 1; attempt <= _maxPrepAttempts; attempt++) {
+        attempts = attempt;
+        try {
+          final List<Message> saved;
+          if (isAttachment) {
+            saved = [await prepAttachment(item.chat, item.message, item.attachment)];
+          } else {
+            saved = await _persistOutgoingMessages(
+              item.chat,
+              preparationMessages,
+              item.reaction,
+              clearNotificationsIfFromMe: item.clearNotificationsIfFromMe,
+            );
+          }
+          transferredToQueue = true;
+          return saved;
+        } catch (ex, st) {
+          lastError = ex;
+          lastStack = st;
+          // Only retry while at least one unit of work (the single message, the
+          // attachment, or one of the up-to-2 split messages) is still unsaved.
+          final bool stillUnsaved;
+          if (isAttachment) {
+            stillUnsaved = await MessagingStore.current.messageByGuid(item.message.guid!) == null;
+          } else {
+            var missing = false;
+            for (final message in preparationMessages) {
+              if (await MessagingStore.current.messageByGuid(message.guid!) == null) {
+                missing = true;
+                break;
+              }
+            }
+            stillUnsaved = missing;
+          }
+          if (!stillUnsaved || attempt >= _maxPrepAttempts) break;
+          Logger.warn('Outgoing prep attempt $attempt failed; retrying', error: ex, trace: st, tag: _tag);
+          await Future.delayed(Duration(milliseconds: _retryBackoffMs * attempt));
+        }
+      }
+
+      // Retries exhausted (or nothing left unsaved to retry): surface the
+      // failure(s) as failed messages so they're visible + retryable rather than
+      // silently dropped. For a split send, both halves are failed together —
+      // it's one logical send, so a half-sent result would be confusing and
+      // would strand the successful half in "sending" state forever (queue()
+      // only enqueues what this function returns).
+      for (final message in preparationMessages) {
+        await _finalizeOutgoingFailure(
+          item.chat,
+          message,
+          message.guid!,
+          logMessage: 'Failed to prepare outgoing message after $attempts attempt(s)',
+          error: lastError,
+          stack: lastStack,
+        );
+      }
+      item.completer?.completeError(lastError ?? StateError('Outgoing prep failed'));
+      return null;
+    } finally {
+      if (!transferredToQueue) _releasePreparation(preparationMessages);
     }
-    item.completer?.completeError(lastError ?? StateError('Outgoing prep failed'));
-    return null;
   }
 
   OutgoingQueueItem _copyWithMessage(OutgoingQueueItem item, Message message) {
@@ -530,6 +665,7 @@ class OutgoingMessageHandler {
   }) {
     final race = Completer<void>();
     registerSendProgressTracker(tempGuid, chat, race);
+    _markDispatchActive(tempGuid);
 
     // The server holds a send's response until iMessage has acted, which can take minutes. The queue is shared by
     // every chat, so it doesn't wait that long behind one message: after the usual request timeout (what it waited
@@ -540,32 +676,34 @@ class OutgoingMessageHandler {
       race.complete();
     });
 
-    httpCall().then((data) async {
-      moveOn.cancel();
-      completeSendProgressIfExists(tempGuid, Origin.outgoingMessageHandler);
-      try {
-        await onSuccess(data);
-      } catch (ex, st) {
-        onFinalizationError?.call();
-        Logger.warn('Send success handler threw for $tempGuid', error: ex, trace: st, tag: _tag);
-      }
-      if (!race.isCompleted) race.complete();
-    }, onError: (Object error, StackTrace stack) async {
-      moveOn.cancel();
-      completeSendProgressIfExists(
-        tempGuid,
-        Origin.outgoingMessageHandler,
-        error: error,
-        stack: stack,
-      );
-      try {
-        await onError(error, stack);
-      } catch (ex, st) {
-        onFinalizationError?.call();
-        Logger.warn('Send error handler threw for $tempGuid', error: ex, trace: st, tag: _tag);
-      }
-      if (!race.isCompleted) race.completeError(error, stack);
-    });
+    Future<Map<String, dynamic>>.sync(httpCall).then(
+      (data) async {
+        moveOn.cancel();
+        completeSendProgressIfExists(tempGuid, Origin.outgoingMessageHandler);
+        try {
+          await onSuccess(data);
+        } catch (ex, st) {
+          onFinalizationError?.call();
+          Logger.warn('Send success handler threw for $tempGuid', error: ex, trace: st, tag: _tag);
+        } finally {
+          _markDispatchInactive(tempGuid);
+        }
+        if (!race.isCompleted) race.complete();
+      },
+      onError: (Object error, StackTrace stack) async {
+        moveOn.cancel();
+        completeSendProgressIfExists(tempGuid, Origin.outgoingMessageHandler, error: error, stack: stack);
+        try {
+          await onError(error, stack);
+        } catch (ex, st) {
+          onFinalizationError?.call();
+          Logger.warn('Send error handler threw for $tempGuid', error: ex, trace: st, tag: _tag);
+        } finally {
+          _markDispatchInactive(tempGuid);
+        }
+        if (!race.isCompleted) race.completeError(error, stack);
+      },
+    );
 
     return race.future;
   }
@@ -587,8 +725,14 @@ class OutgoingMessageHandler {
         final typed = item as OutgoingMessage;
         return entry.replyOutcome == null
             ? sendMessage(typed.chat, typed.message, null, null)
-            : _sendMessage(typed.chat, typed.message, null, null,
-                replyOutcome: entry.settleReply, durableReply: entry.durableReply);
+            : _sendMessage(
+                typed.chat,
+                typed.message,
+                null,
+                null,
+                replyOutcome: entry.settleReply,
+                durableReply: entry.durableReply,
+              );
       case QueueType.sendReaction:
         final typed = item as OutgoingReaction;
         return sendMessage(typed.chat, typed.message, typed.selectedMessage, typed.reaction);
@@ -597,12 +741,7 @@ class OutgoingMessageHandler {
         return sendMultipart(typed.chat, typed.message, null, null);
       case QueueType.sendAttachment:
         final typed = item as OutgoingAttachment;
-        return sendAttachment(
-          typed.chat,
-          typed.message,
-          typed.isAudioMessage,
-          typed.attachment,
-        );
+        return sendAttachment(typed.chat, typed.message, typed.isAudioMessage, typed.attachment);
     }
   }
 
@@ -810,8 +949,9 @@ class OutgoingMessageHandler {
   ///   originator, or expressive effect).
   String _resolveMethod(Message m, {bool forAttachment = false}) {
     final papiEnabled = SettingsSvc.settings.enablePrivateAPI.value;
-    final papiSend =
-        forAttachment ? SettingsSvc.settings.privateAPIAttachmentSend.value : SettingsSvc.settings.privateAPISend.value;
+    final papiSend = forAttachment
+        ? SettingsSvc.settings.privateAPIAttachmentSend.value
+        : SettingsSvc.settings.privateAPISend.value;
     if ((papiEnabled && papiSend) ||
         (m.subject?.isNotEmpty ?? false) ||
         m.threadOriginatorGuid != null ||
@@ -952,11 +1092,20 @@ class OutgoingMessageHandler {
     );
   }
 
-  Future<ReplySendOutcome> _projectDurableReplyDisposition(Chat chat, String tempGuid, Map<String, dynamic> data) async {
+  Future<ReplySendOutcome> _projectDurableReplyDisposition(
+    Chat chat,
+    String tempGuid,
+    Map<String, dynamic> data,
+  ) async {
     if (data['settledGuid'] case final String guid) {
       final row = await MessagingStore.current.messageByGuid(guid);
-      if (row != null && row.id == data['settledId'] && row.isFromMe == true && row.appleChatGuid == chat.guid &&
-          row.dateDeleted == null && row.chat.target != null && row.chat.target!.dateDeleted == null) {
+      if (row != null &&
+          row.id == data['settledId'] &&
+          row.isFromMe == true &&
+          row.appleChatGuid == chat.guid &&
+          row.dateDeleted == null &&
+          row.chat.target != null &&
+          row.chat.target!.dateDeleted == null) {
         final destination = row.chat.target!;
         final failed = data['settledFailure'] == true && row.error != 0 && !row.isSendUnconfirmed;
         _projectFailedSend(chat, destination, tempGuid, row, failed: failed);
@@ -1114,29 +1263,73 @@ class OutgoingMessageHandler {
   }
 
   Future<Message> _finalizeAttachmentFailure(
-    Chat c, Message m, String tempGuid, Attachment attachment, Object error, StackTrace stack,
-  ) =>
-      _finalizeOutgoingFailure(
-        c,
-        m,
-        tempGuid,
-        logMessage: 'Failed to send attachment',
-        error: error,
-        stack: stack,
-        onFailure: (errorMsg) async {
-          // updateMessage (inside _finalizeOutgoingFailure) has already
-          // re-keyed MessageState to errorMsg.guid, so notifyAttachmentTransferError
-          // can use that key directly.
-          if (Get.isRegistered<MessagesService>(tag: c.guid)) {
-            MessagesSvc(c.guid).notifyAttachmentTransferError(errorMsg.guid!, attachment.guid!);
-          }
-        },
-      ).whenComplete(() => attachmentProgress.removeWhere((e) => e.guid == tempGuid));
+    Chat c,
+    Message m,
+    String tempGuid,
+    Attachment attachment,
+    Object error,
+    StackTrace stack,
+  ) => _finalizeOutgoingFailure(
+    c,
+    m,
+    tempGuid,
+    logMessage: 'Failed to send attachment',
+    error: error,
+    stack: stack,
+    onFailure: (errorMsg) async {
+      // updateMessage (inside _finalizeOutgoingFailure) has already
+      // re-keyed MessageState to errorMsg.guid, so notifyAttachmentTransferError
+      // can use that key directly.
+      if (Get.isRegistered<MessagesService>(tag: c.guid)) {
+        MessagesSvc(c.guid).notifyAttachmentTransferError(errorMsg.guid!, attachment.guid!);
+      }
+    },
+  ).whenComplete(() => attachmentProgress.removeWhere((e) => e.guid == tempGuid));
 
   @visibleForTesting
   Future<Message> debugFinalizeAttachmentFailure(
-    Chat chat, Message message, String tempGuid, Attachment attachment, Object error,
+    Chat chat,
+    Message message,
+    String tempGuid,
+    Attachment attachment,
+    Object error,
   ) => _finalizeAttachmentFailure(chat, message, tempGuid, attachment, error, StackTrace.current);
+
+  /// Reclassifies a local temp row loaded without its originating operation.
+  ///
+  /// Process-local queues and requests cannot survive a restart. The exact row
+  /// therefore remains removable evidence of an ambiguous send, not proof of a
+  /// terminal failure or a completed submission.
+  Future<Message> reconcileLoadedSend(Chat chat, Message message, {bool Function()? isCurrent}) async {
+    final guid = message.guid;
+    if (guid == null ||
+        message.id == null ||
+        !guid.startsWith('temp-') ||
+        isCurrent?.call() == false ||
+        hasActiveSend(guid) ||
+        message.isFromMe != true ||
+        message.dateDeleted != null ||
+        message.sendStatus != MessageSendStatus.pending) {
+      return message;
+    }
+    final outcome = describeSendFailure(
+      const SendTransportFailure('The send is no longer active. It may still have gone through.'),
+      unanswered: true,
+    );
+    try {
+      final result = await MessagingStore.current.db.writeSendOutcome((tx) async {
+        if (isCurrent?.call() == false || hasActiveSend(guid)) return null;
+        final current = await readSendAttempt(tx, MessagingStore.current, message.id!, guid, message);
+        if (isCurrent?.call() == false || hasActiveSend(guid) || current == null) return null;
+        return settleSendFailure(tx, current, outcome, unanswered: true);
+      });
+      if (isCurrent?.call() == false) return message;
+      return result?.message ?? message;
+    } catch (error, stack) {
+      Logger.warn('Unable to reconcile loaded send', error: error, trace: stack, tag: _tag);
+      return message;
+    }
+  }
 
   // ── Finalization helpers ─────────────────────────────────────────────────
 
@@ -1187,8 +1380,16 @@ class OutgoingMessageHandler {
     Future<void> Function(Message errorMsg)? onFailure,
   }) async {
     if (error != null) {
-      return _finalizeSendOutcome(c, m, tempGuid, error,
-          logMessage: logMessage, stack: stack, onExtra: onExtra, onFailure: onFailure);
+      return _finalizeSendOutcome(
+        c,
+        m,
+        tempGuid,
+        error,
+        logMessage: logMessage,
+        stack: stack,
+        onExtra: onExtra,
+        onFailure: onFailure,
+      );
     }
 
     try {
@@ -1232,7 +1433,10 @@ class OutgoingMessageHandler {
       try {
         final result = await store.db.writeSendOutcome((tx) async {
           final current = await readSendAttempt(tx, store, id, tempGuid, original);
-          if (current == null || current.dateDeleted != null || current.isFromMe != true || current.guid == null ||
+          if (current == null ||
+              current.dateDeleted != null ||
+              current.isFromMe != true ||
+              current.guid == null ||
               (current.guid!.startsWith('temp-') && current.guid != tempGuid)) {
             return (message: null as Message?, failed: !unanswered, updated: false);
           }
@@ -1271,9 +1475,12 @@ class OutgoingMessageHandler {
       }
       final chatState = ChatsSvc.getChatState(guid);
       final latest = chatState?.latestMessage.value;
-      if (latest != null && (latest.guid == tempGuid || latest.guid == message.guid) &&
+      if (latest != null &&
+          (latest.guid == tempGuid || latest.guid == message.guid) &&
           (latest.error == 0 || latest.isSendUnconfirmed) &&
-          !latest.isDelivered && latest.dateRead == null && (failed || !latest.hasSendSuccess)) {
+          !latest.isDelivered &&
+          latest.dateRead == null &&
+          (failed || !latest.hasSendSuccess)) {
         chatState!.updateLatestMessageInternal(message);
       }
     }
@@ -1290,9 +1497,12 @@ class OutgoingMessageHandler {
       _finalizeOutgoingFailure(chat, message, tempGuid, error: error);
 
   @visibleForTesting
-  Future<void> debugFinalizeOutgoingSuccess(Chat chat, String tempGuid, Map<String, dynamic> data,
-      {Future<void> Function(Message)? onExtra}) =>
-      _finalizeOutgoingSuccess(chat, tempGuid, data, onExtra: onExtra);
+  Future<void> debugFinalizeOutgoingSuccess(
+    Chat chat,
+    String tempGuid,
+    Map<String, dynamic> data, {
+    Future<void> Function(Message)? onExtra,
+  }) => _finalizeOutgoingSuccess(chat, tempGuid, data, onExtra: onExtra);
 
   @visibleForTesting
   Future<void> debugMatchMessageWithExisting(Chat chat, String guid, Message replacement) =>
@@ -1311,11 +1521,7 @@ class OutgoingMessageHandler {
   ///   and update the controller.
   /// * Otherwise: call [Message.replaceMessage] to rename the temp record to
   ///   the real GUID.
-  Future<Message> _matchMessageWithExisting(
-    Chat chat,
-    String existingGuid,
-    Message replacement,
-  ) async {
+  Future<Message> _matchMessageWithExisting(Chat chat, String existingGuid, Message replacement) async {
     final _confirmedMessage = await reconcileAcceptedMessage(chat, existingGuid, replacement);
     _projectAcceptedMessage(chat, existingGuid, _confirmedMessage);
 
@@ -1353,11 +1559,7 @@ class OutgoingMessageHandler {
 
   /// Swaps a temp attachment GUID for the real one after the server confirms
   /// the upload.
-  Future<void> _matchAttachmentWithExisting(
-    Chat chat,
-    String existingGuid,
-    Attachment replacement,
-  ) async {
+  Future<void> _matchAttachmentWithExisting(Chat chat, String existingGuid, Attachment replacement) async {
     final replacementId = await MessagingStore.current.findAttachmentId(replacement.guid!);
     final alreadyPresent = replacementId == null ? null : await MessagingStore.current.attachmentById(replacementId);
     if (alreadyPresent != null) {
@@ -1406,9 +1608,14 @@ class OutgoingMessageHandler {
   ///
   /// Called by GetIt when the singleton is unregistered.
   void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+
     if (GetIt.I.isRegistered<GlobalIsolate>()) {
-      GetIt.I<GlobalIsolate>()
-          .removeEventListener(IsolateEvent.attachmentUploadProgress, _handleAttachmentUploadProgressEvent);
+      GetIt.I<GlobalIsolate>().removeEventListener(
+        IsolateEvent.attachmentUploadProgress,
+        _handleAttachmentUploadProgressEvent,
+      );
     }
 
     latestCancelToken?.cancel('OutgoingMessageHandler disposed');
@@ -1417,10 +1624,17 @@ class OutgoingMessageHandler {
 
     while (_queue.isNotEmpty) {
       final entry = _queue.removeFirst();
-      entry.item.completer?.completeError(
-        StateError('OutgoingMessageHandler disposed before item was processed'),
-      );
+      final completer = entry.item.completer;
+      if (completer != null && !completer.isCompleted) {
+        completer.completeError(StateError('OutgoingMessageHandler disposed before item was processed'));
+      }
+      entry.settleReply(ReplySendOutcome.unconfirmed);
     }
+    for (final entry in _unsettledReplyEntries) {
+      entry.settleReply(ReplySendOutcome.unconfirmed);
+    }
+    _unsettledReplyEntries.clear();
+    _activePreparationCounts.clear();
 
     _isProcessing = false;
   }

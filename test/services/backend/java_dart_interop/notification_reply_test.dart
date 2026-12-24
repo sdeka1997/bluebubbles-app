@@ -10,6 +10,7 @@ import 'package:bluebubbles/database/store/messaging_store.dart';
 import 'package:bluebubbles/env.dart';
 import 'package:bluebubbles/services/backend/accepted_message.dart';
 import 'package:bluebubbles/services/backend/java_dart_interop/method_channel_handlers.dart';
+import 'package:bluebubbles/services/backend/notification_reply.dart';
 import 'package:bluebubbles/services/backend/settings/actions/shared_preferences_messaging_actions.dart';
 import 'package:bluebubbles/services/services.dart';
 import 'package:flutter/services.dart';
@@ -48,6 +49,34 @@ class _Notices extends NotificationsService {
   Future<void> createFailedToSend(Chat chat, {bool scheduled = false}) async {
     if (!failed.isCompleted) failed.complete();
   }
+}
+
+class _HeldChatLookupStore implements MessagingStore {
+  _HeldChatLookupStore(this.inner);
+  final MessagingStore inner;
+  final captured = Completer<void>();
+  final release = Completer<void>();
+  bool held = false;
+
+  @override
+  Db get db => inner.db;
+
+  @override
+  Future<Message?> messageById(int id) => inner.messageById(id);
+
+  @override
+  Future<Chat?> chatByGuid(String guid) async {
+    final chat = await inner.chatByGuid(guid);
+    if (!held) {
+      held = true;
+      captured.complete();
+      await release.future;
+    }
+    return chat;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 const _epoch = 'fixture-live-process';
@@ -187,7 +216,13 @@ void main() {
       ('sent-only resolves missing confirmation', true, false, true, ''),
       ('sent-only does not resolve explicit rejection', false, false, true, ''),
       ('link update ABORT rolls back promotion and can be retried', false, false, false, 'abort'),
-      ('merged copies preserve the notification destination even with newer activity elsewhere', false, false, false, 'merged-pinned'),
+      (
+        'merged copies preserve the notification destination even with newer activity elsewhere',
+        false,
+        false,
+        false,
+        'merged-pinned',
+      ),
       ('HTTP success joins the exact already-promoted row', false, false, false, 'success'),
       ('Mark Read while Reply response is held', false, false, false, 'held-mark-read'),
       ('Mark Read before Reply starts', false, false, false, 'mark-read-first'),
@@ -195,6 +230,8 @@ void main() {
       ('fresh epoch accepts a clean receipt on the exact promoted row', false, true, false, 'fresh-epoch'),
       ('message status and reply ledger roll back together on settlement ABORT', true, false, false, 'settle-abort'),
       ('same content without explicit alias is not a permanent owner', false, false, false, 'no-alias'),
+      ('dispose settles the durable reply currently dispatching', false, false, false, 'dispose-active'),
+      ('dispose settles a durable reply already queued behind dispatch', false, false, false, 'dispose-queued'),
     ]) {
       final combinesMarkRead = edge == 'held-mark-read' || edge == 'mark-read-first';
       final httpSuccess = edge == 'success' || edge == 'merged-pinned' || combinesMarkRead;
@@ -258,8 +295,17 @@ void main() {
             firstPost.complete(body['tempGuid'] as String);
             await release.future;
             if (httpSuccess) {
-              request.response.write(jsonEncode({'data': Message(guid: 'promoted-reply', dateCreated: ms(t0),
-                  isFromMe: true, isSent: true, text: text).toMap()}));
+              request.response.write(
+                jsonEncode({
+                  'data': Message(
+                    guid: 'promoted-reply',
+                    dateCreated: ms(t0),
+                    isFromMe: true,
+                    isSent: true,
+                    text: text,
+                  ).toMap(),
+                }),
+              );
             } else {
               request.response
                 ..statusCode = ambiguous ? 200 : 400
@@ -346,10 +392,20 @@ void main() {
         if (edge == 'merged-pinned') {
           final newerCopy = await f.chat('SMS;-;reply@example.com', handles: [handle]);
           await f.db.write((tx) async {
-            await tx.execute('UPDATE chats SET thread_key = ? WHERE id IN (?, ?)', ['reply-thread', chat.id, newerCopy.id]);
+            await tx.execute('UPDATE chats SET thread_key = ? WHERE id IN (?, ?)', [
+              'reply-thread',
+              chat.id,
+              newerCopy.id,
+            ]);
           });
           await f.message('incoming', chat, t0, from: handle, appleChatGuid: chat.guid);
-          await f.message('newer-other-copy', chat, t0 + 1, appleChatGuid: newerCopy.guid, edit: (m) => m.isSent = true);
+          await f.message(
+            'newer-other-copy',
+            chat,
+            t0 + 1,
+            appleChatGuid: newerCopy.guid,
+            edit: (m) => m.isSent = true,
+          );
         }
 
         var firstSettled = false;
@@ -358,6 +414,30 @@ void main() {
         final rowId = (await f.store.messageByGuid(temp))!.id;
         expect(await receipt(args), containsPair('row_id', rowId));
         expect(await receipt(args), containsPair('phase', 'dispatching'));
+        if (edge == 'dispose-active') {
+          OutgoingMsgHandler.dispose();
+          expect(await first.timeout(const Duration(seconds: 5)), notConfirmed);
+          expect(firstSettled, isTrue);
+          expect(sent, ['first reply']);
+          return;
+        }
+        if (edge == 'dispose-queued') {
+          final queuedArgs = {
+            ...args,
+            'text': 'queued durable reply',
+            'workId': 'bf8e1e9d-5af6-4d05-bd14-cd855b986467',
+            'gestureId': 'adbb3936-a04b-4ae3-9c46-d37c83dc0c2e',
+            'presentationToken': '895cdffa-2b47-436c-b543-30773c253bb8',
+          };
+          final durable = NotificationReply.fromEnvelope(queuedArgs, _epoch)!;
+          final prepared = await OutgoingMsgHandler.prepareDurableReply(durable, queuedArgs['text'] as String);
+          expect(prepared.phase, 'prepared');
+          final queued = OutgoingMsgHandler.queueDurableReply(durable, prepared.chat!, prepared.message!);
+          OutgoingMsgHandler.dispose();
+          expect(await queued.timeout(const Duration(seconds: 5)), ReplySendOutcome.unconfirmed);
+          expect(sent, ['first reply']);
+          return;
+        }
         // Simulate a WorkManager deadline, not native WorkManager execution.
         expect(await _replay(file.path, http.origin, args), isFalse);
         List<Map<String, Object?>>? newerAuthority;
@@ -411,23 +491,32 @@ void main() {
         Future<Message> promote() => reconcileAcceptedMessage(
           chat,
           temp,
-          Message(guid: 'promoted-reply', dateCreated: ms(t0), isFromMe: true, text: 'first reply',
-              isSent: sentOnly ? true : null),
+          Message(
+            guid: 'promoted-reply',
+            dateCreated: ms(t0),
+            isFromMe: true,
+            text: 'first reply',
+            isSent: sentOnly ? true : null,
+          ),
         );
         if (edge == 'abort') {
           final tempBefore = (await f.db.select('SELECT * FROM messages WHERE guid = ?', [temp])).single;
           final permanentBefore = (await f.db.select('SELECT * FROM messages WHERE id = ?', [existing.id])).single;
           final recordBefore = await receipt(args);
-          await f.db.write((tx) => tx.execute("""
+          await f.db.write(
+            (tx) => tx.execute("""
             CREATE TRIGGER reject_reply_link BEFORE UPDATE OF permanent_guid ON notification_replies
             BEGIN SELECT RAISE(ABORT, 'fixture: reject reply link'); END
-          """));
+          """),
+          );
           await expectLater(promote(), throwsA(predicate((e) => e.toString().contains('fixture: reject reply link'))));
           expect(await receipt(args), recordBefore);
           expect((await f.db.select('SELECT * FROM messages WHERE guid = ?', [temp])).single, tempBefore);
           expect((await f.db.select('SELECT * FROM messages WHERE id = ?', [existing.id])).single, permanentBefore);
-          expect(await f.db.select('SELECT value FROM storage_meta WHERE key = ?', ['outgoing_attempt_alias:$temp']),
-              isEmpty);
+          expect(
+            await f.db.select('SELECT value FROM storage_meta WHERE key = ?', ['outgoing_attempt_alias:$temp']),
+            isEmpty,
+          );
           expect(await _replay(file.path, http.origin, args), isFalse);
           await f.db.write((tx) => tx.execute('DROP TRIGGER reject_reply_link'));
         }
@@ -436,8 +525,14 @@ void main() {
         } else {
           await promote();
           expect(await f.store.messageByGuid(temp), isNull);
-          expect(await receipt(args), allOf(containsPair('permanent_guid', 'promoted-reply'),
-              containsPair('permanent_row_id', existing.id), containsPair('phase', 'dispatching')));
+          expect(
+            await receipt(args),
+            allOf(
+              containsPair('permanent_guid', 'promoted-reply'),
+              containsPair('permanent_row_id', existing.id),
+              containsPair('phase', 'dispatching'),
+            ),
+          );
         }
         if (edge == 'recreated') {
           await f.store.deleteMessage('promoted-reply');
@@ -566,5 +661,55 @@ void main() {
         }
       }, timeout: const Timeout(Duration(seconds: 25)));
     }
+
+    test('replayed durable reply owns its persisted GUID before awaited reads finish', () async {
+      if (!Database.initComplete.isCompleted) Database.initComplete.complete();
+      T register<T extends Object>(T service) {
+        GetIt.I.registerSingleton<T>(service);
+        addTearDown(() async {
+          if (GetIt.I.isRegistered<T>()) await GetIt.I.unregister<T>();
+        });
+        return service;
+      }
+
+      register(SettingsService()..settings = Settings());
+      register(HttpService()..originOverride = 'http://127.0.0.1:1');
+      register(ChatsService());
+      final f = fixture();
+      final chat = await f.chat('iMessage;-;replay-owner@example.com');
+      final args = {
+        'protocolVersion': 1,
+        'chatGuid': chat.guid,
+        'messageGuid': 'incoming-replay-owner',
+        'text': 'durable replay',
+        'workId': 'c74b315c-7f6a-4a14-9da2-7554a4b682ac',
+        'gestureId': '50e2469d-22d6-4b52-a5f8-734b83ec1dfd',
+        'presentationToken': 'b7669da9-ae25-4d7b-a00f-e8a9e31de2aa',
+        'notificationId': 73,
+        'tag': 'fixture-replay-owner',
+      };
+      final durable = NotificationReply.fromEnvelope(args, _epoch)!;
+      final seedHandler = OutgoingMessageHandler();
+      final prepared = await seedHandler.prepareDurableReply(durable, args['text'] as String);
+      final persisted = prepared.message!;
+      seedHandler.dispose();
+
+      final heldStore = _HeldChatLookupStore(f.store);
+      MessagingStore.use(heldStore);
+      final replayHandler = OutgoingMessageHandler();
+      addTearDown(() {
+        if (!heldStore.release.isCompleted) heldStore.release.complete();
+        replayHandler.dispose();
+        MessagingStore.use(f.store);
+      });
+
+      final replay = replayHandler.prepareDurableReply(durable, args['text'] as String);
+      await heldStore.captured.future.timeout(const Duration(seconds: 5));
+      final duringReplay = await replayHandler.reconcileLoadedSend(chat, persisted);
+      expect(duringReplay.sendStatus, MessageSendStatus.pending);
+      heldStore.release.complete();
+      expect((await replay).message?.guid, persisted.guid);
+      expect((await f.store.messageByGuid(persisted.guid!))!.sendStatus, MessageSendStatus.pending);
+    });
   });
 }

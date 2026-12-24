@@ -9,6 +9,7 @@ import 'package:bluebubbles/database/store/messaging_store.dart';
 import 'package:bluebubbles/env.dart';
 import 'package:bluebubbles/services/backend/actions/send_message_actions.dart';
 import 'package:bluebubbles/services/backend/java_dart_interop/method_channel_handlers.dart';
+import 'package:bluebubbles/services/backend/notification_reply.dart';
 import 'package:bluebubbles/services/backend/settings/actions/shared_preferences_messaging_actions.dart';
 import 'package:bluebubbles/services/isolates/global_isolate.dart';
 import 'package:bluebubbles/services/services.dart';
@@ -113,18 +114,23 @@ class _Harness {
     });
   }
 
-  Future<Object> reply({Future<void> Function(Message)? beforeDispatch, Map<String, dynamic> args = _args}) async {
-    final channel = MethodChannelHandlers(
-      _Delegate(),
-      replyProcessEpoch: 'fixture-epoch',
-      beforeReplyDispatch: beforeDispatch,
-    );
+  Future<Object> reply({Map<String, dynamic> args = _args}) async {
+    final channel = MethodChannelHandlers(_Delegate(), replyProcessEpoch: 'fixture-epoch');
     try {
       return await channel.handle(const MethodCall('ReplyChat'), args);
     } on PlatformException catch (error) {
       return error.code;
     }
   }
+
+  Future<(NotificationReply, Chat, Message)> prepareReply() async {
+    final reply = NotificationReply.fromEnvelope(_args, 'fixture-epoch')!;
+    final prepared = await OutgoingMsgHandler.prepareDurableReply(reply, _args['text'] as String);
+    return (reply, prepared.chat!, prepared.message!);
+  }
+
+  Future<ReplySendOutcome> queuePrepared((NotificationReply, Chat, Message) prepared) =>
+      OutgoingMsgHandler.queueDurableReply(prepared.$1, prepared.$2, prepared.$3);
 
   Future<Map<String, Object?>> record() async => (await f.db.select('SELECT * FROM notification_replies')).single;
 
@@ -144,11 +150,13 @@ Settings _settings() => Settings()
   ..guidAuthKey.value = 'original-fixture-auth'
   ..customHeaders.value = {'x-fixture-stale': 'old'};
 
-Future<void> _abortClaimRejection(Db db) => db.write((tx) => tx.execute('''
+Future<void> _abortClaimRejection(Db db) => db.write(
+  (tx) => tx.execute('''
   CREATE TRIGGER abort_reply_claim_rejection BEFORE UPDATE OF phase ON notification_replies
   WHEN OLD.phase = 'prepared' AND NEW.phase = 'unconfirmed'
   BEGIN SELECT RAISE(ABORT, 'fixture claim rejection rollback'); END
-'''));
+'''),
+);
 
 Future<_Harness> _setup(StoreFixture f, {bool cloudflare = false, bool direct = true}) async {
   if (!Database.initComplete.isCompleted) Database.initComplete.complete();
@@ -213,7 +221,13 @@ void main() {
 
     test('configuration change after preparation terminates without a POST or retry', () async {
       final h = await _setup(fixture());
-      expect(await h.reply(beforeDispatch: (_) async => h.changeConfig()), 'reply-not-confirmed');
+      final reply = NotificationReply.fromEnvelope(_args, 'fixture-epoch')!;
+      final prepared = await OutgoingMsgHandler.prepareDurableReply(reply, _args['text'] as String);
+      h.changeConfig();
+      expect(
+        await OutgoingMsgHandler.queueDurableReply(reply, prepared.chat!, prepared.message!),
+        ReplySendOutcome.unconfirmed,
+      );
       expect(await h.reply(), 'reply-not-confirmed');
       expect(h.requests, isEmpty);
       h.http.originOverride = 'http://127.0.0.1:${h.server.port}';
@@ -232,20 +246,18 @@ void main() {
           (await h.f.db.select('SELECT * FROM messages WHERE is_from_me = 1')).single;
       late Map<String, Object?> prepared;
       late Map<String, Object?> original;
-      final result = await h.reply(
-        beforeDispatch: (_) async {
-          prepared = await h.record();
-          expect(prepared['phase'], 'prepared');
-          original = await fullRow();
-          expect(original['error'], 0);
-          h.changeConfig();
-          await _abortClaimRejection(h.f.db);
-        },
-      );
+      final preparedReply = await h.prepareReply();
+      prepared = await h.record();
+      expect(prepared['phase'], 'prepared');
+      original = await fullRow();
+      expect(original['error'], 0);
+      h.changeConfig();
+      await _abortClaimRejection(h.f.db);
+      final result = await h.queuePrepared(preparedReply);
       expect(h.requests, isEmpty);
       expect(await h.record(), prepared);
       expect(await fullRow(), original);
-      expect(result, isFalse);
+      expect(result, ReplySendOutcome.retryable);
 
       await h.f.db.write((tx) => tx.execute('DROP TRIGGER abort_reply_claim_rejection'));
       expect(await h.reply(), 'reply-not-confirmed');
@@ -279,39 +291,28 @@ void main() {
         await GetIt.I.unregister<GlobalIsolate>();
       });
 
-      final result = await h.reply(
-        beforeDispatch: (_) async {
-          expect((await h.record())['phase'], 'prepared');
-          h.changeConfig();
-          expect(
-            await worker.send<bool>(IsolateRequestType.testReturnInput, input: (file.path, h.http.origin)),
-            isTrue,
-          );
-          await _abortClaimRejection(f.db);
-        },
-      );
+      final preparedReply = await h.prepareReply();
+      expect((await h.record())['phase'], 'prepared');
+      h.changeConfig();
+      expect(await worker.send<bool>(IsolateRequestType.testReturnInput, input: (file.path, h.http.origin)), isTrue);
+      await _abortClaimRejection(f.db);
+      final result = await h.queuePrepared(preparedReply);
       expect(h.requests, isEmpty);
       expect((await h.record())['phase'], 'prepared');
       expect((await h.row())['error'], 0);
-      expect(result, isFalse);
+      expect(result, ReplySendOutcome.retryable);
     });
 
     test('same-process claimant is retryable only while it is actually dispatching', () async {
       final h = await _setup(fixture());
-      final releaseDuplicate = Completer<void>();
-      final prepared = Completer<void>();
-      final duplicate = h.reply(
-        beforeDispatch: (_) {
-          prepared.complete();
-          return releaseDuplicate.future;
-        },
-      );
-      await prepared.future;
+      final prepared = await h.prepareReply();
       final owner = h.reply();
       await h.arrived.future;
       expect(await h.reply(), isFalse); // Replay sees the live claim during prepare.
-      releaseDuplicate.complete();
-      expect(await duplicate, isFalse); // Prepared duplicate loses at transport CAS.
+      expect(
+        await h.queuePrepared(prepared),
+        ReplySendOutcome.inProgress,
+      ); // Prepared duplicate observes the active transport claim.
       h.release.complete(200);
       expect(await owner, isTrue);
       expect(h.requests, hasLength(1));
@@ -319,19 +320,10 @@ void main() {
 
     test('already prepared duplicate observes the acceptance of the original claimant', () async {
       final h = await _setup(fixture());
-      final releaseDuplicate = Completer<void>();
-      final prepared = Completer<void>();
-      final duplicate = h.reply(
-        beforeDispatch: (_) {
-          prepared.complete();
-          return releaseDuplicate.future;
-        },
-      );
-      await prepared.future;
+      final prepared = await h.prepareReply();
       h.release.complete(200);
       expect(await h.reply(), isTrue);
-      releaseDuplicate.complete();
-      expect(await duplicate, isTrue);
+      expect(await h.queuePrepared(prepared), ReplySendOutcome.confirmed);
       expect(h.requests, hasLength(1));
     });
 
