@@ -43,8 +43,10 @@ class InternalIntentReceiver: BroadcastReceiver() {
                 val readPresentation = intent.getStringExtra("readPresentation")
                 if (method == "MarkChatRead" && (tag.isNullOrBlank() || unreadGeneration.isNullOrBlank() ||
                         readPresentation.isNullOrBlank())) return // Legacy action has no read authority.
-                // Completion belongs to the durable worker, not this receiver's
-                // in-memory callback (which is lost when the process dies).
+                // Mark-read must keep this cold/background broadcast alive until
+                // WorkManager durably commits the immutable action. Worker completion
+                // remains asynchronous and owns the later notification dismissal.
+                val pending = if (method == "MarkChatRead") goAsync() else null
                 DartWorkManager.createWorker(context, method, hashMapOf<String, Any?>(
                     "chatGuid" to chatGuid,
                     "messageGuid" to messageGuid,
@@ -54,6 +56,13 @@ class InternalIntentReceiver: BroadcastReceiver() {
                     if (method == "MarkChatRead") {
                         put("unreadGeneration", unreadGeneration)
                         put("readPresentation", readPresentation)
+                    }
+                }, onEnqueued = { committed ->
+                    try {
+                        if (!committed) PersistentLog.e(context, Constants.logTag,
+                            "$method could not be committed to WorkManager")
+                    } finally {
+                        pending?.finish()
                     }
                 }) { succeeded ->
                     if (!succeeded) PersistentLog.e(context, Constants.logTag,

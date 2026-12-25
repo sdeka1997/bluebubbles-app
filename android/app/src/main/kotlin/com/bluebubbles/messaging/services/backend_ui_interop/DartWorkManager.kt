@@ -58,9 +58,16 @@ object DartWorkManager {
     /// and CANCELLED, which is exactly what happens when a cold engine boot fails while
     /// the app is killed. Reporting those as success makes the UI claim work was done
     /// that never happened (e.g. a notification reply that was never sent).
-    fun createWorker(context: Context, method: String, arguments: HashMap<String, Any?>, callback: (Boolean) -> (Unit)) {
+    fun createWorker(
+        context: Context,
+        method: String,
+        arguments: HashMap<String, Any?>,
+        onEnqueued: (Boolean) -> Unit = {},
+        callback: (Boolean) -> Unit,
+    ) {
         // FCM, sockets and other generic callers cannot mint notification-reply work.
         if (method == ReplyHandoff.METHOD) {
+            onEnqueued(false)
             callback(false)
             return
         }
@@ -75,12 +82,34 @@ object DartWorkManager {
             // Dropping the event is the only option left, but it must not kill the caller's
             // thread — for socket events that thread belongs to socket.io itself.
             PersistentLog.e(context, Constants.logTag, "Failed to build input data for method $method — dropping event", e)
+            onEnqueued(false)
             callback(false)
             return
         }
 
         val work = buildRequest(inputData)
-        WorkManager.getInstance(context).enqueue(work)
+        val enqueueResult = try {
+            WorkManager.getInstance(context).enqueue(work).result
+        } catch (e: Exception) {
+            PersistentLog.e(context, Constants.logTag, "Could not enqueue worker for method $method", e)
+            onEnqueued(false)
+            callback(false)
+            return
+        }
+        enqueueResult.addListener({
+            val committed = try {
+                enqueueResult.get()
+                true
+            } catch (e: Exception) {
+                PersistentLog.e(context, Constants.logTag, "Worker enqueue did not commit for method $method", e)
+                false
+            }
+            try {
+                onEnqueued(committed)
+            } catch (e: Exception) {
+                PersistentLog.e(context, Constants.logTag, "Error reporting enqueue result for method $method", e)
+            }
+        }, { it.run() })
 
         // Observe when the worker is finished and run the provided callback.
         // Everything runs on the main thread (LiveData requirement), and we must hold

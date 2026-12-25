@@ -53,6 +53,62 @@ void main() {
     expect(branch, contains('put("readPresentation", readPresentation)'));
   });
 
+  test('Android MarkChatRead holds the broadcast until WorkManager commits the enqueue', () {
+    final receiver = File('$nativeServices/intents/InternalIntentReceiver.kt').readAsStringSync();
+    final branch = RegExp(r'"MarkChatRead", "ArchiveChat" -> \{([\s\S]*?)\n {12}}').firstMatch(receiver)!.group(1)!;
+    const pendingLine = 'val pending = if (method == "MarkChatRead") goAsync() else null';
+    const callbackLine = 'onEnqueued = { committed ->';
+    const finishLine = 'pending?.finish()';
+    final pendingAt = branch.indexOf(pendingLine);
+    final callbackAt = branch.indexOf(callbackLine);
+    final finishAt = branch.indexOf(finishLine);
+    final workerCallbackAt = branch.indexOf('}) { succeeded ->');
+    expect(pendingAt, greaterThanOrEqualTo(0));
+    expect(callbackAt, greaterThan(pendingAt));
+    expect(finishAt, greaterThan(callbackAt));
+    expect(
+      workerCallbackAt,
+      greaterThan(finishAt),
+      reason: 'finish belongs to enqueue acknowledgment, not worker completion',
+    );
+    expect(
+      RegExp(RegExp.escape(finishLine)).allMatches(branch),
+      hasLength(1),
+      reason: 'PendingResult finishes exactly once',
+    );
+    expect(
+      branch.substring(0, callbackAt),
+      isNot(contains(finishLine)),
+      reason: 'receiver must stay alive before enqueue acknowledgment',
+    );
+
+    final manager = File('$nativeServices/backend_ui_interop/DartWorkManager.kt').readAsStringSync();
+    expect(manager, contains('onEnqueued: (Boolean) -> Unit = {}'));
+    final createWorker = manager.split('fun createWorker(').last.split('private fun buildRequest').first;
+    const enqueueCall = 'WorkManager.getInstance(context).enqueue(work).result';
+    const listenerOpen = 'enqueueResult.addListener({';
+    const listenerClose = '}, { it.run() })';
+    final enqueueAt = createWorker.indexOf(enqueueCall);
+    final listenerAt = createWorker.indexOf(listenerOpen, enqueueAt);
+    final listenerEnd = createWorker.indexOf(listenerClose, listenerAt);
+    expect(enqueueAt, greaterThanOrEqualTo(0));
+    expect(listenerAt, greaterThan(enqueueAt));
+    expect(listenerEnd, greaterThan(listenerAt));
+
+    final listenerBody = createWorker.substring(listenerAt + listenerOpen.length, listenerEnd);
+    final getAt = listenerBody.indexOf('enqueueResult.get()');
+    final reportAt = listenerBody.indexOf('onEnqueued(committed)');
+    expect(getAt, greaterThanOrEqualTo(0));
+    expect(reportAt, greaterThan(getAt), reason: 'success is acknowledged only after Operation.result completes');
+    expect(RegExp(r'onEnqueued\(').allMatches(listenerBody), hasLength(1));
+
+    final outsideListener = createWorker.replaceRange(listenerAt, listenerEnd + listenerClose.length, '');
+    const terminalFailure = 'onEnqueued(false)\n            callback(false)\n            return';
+    expect(RegExp(r'onEnqueued\(committed\)').allMatches(outsideListener), isEmpty);
+    expect(RegExp(r'onEnqueued\(false\)').allMatches(outsideListener), hasLength(3));
+    expect(terminalFailure.allMatches(outsideListener), hasLength(3), reason: 'every pre-commit failure is terminal');
+  });
+
   test('Android Mark as Read uses separate immutable action identities for same-slot presentations', () {
     final producer = File('$nativeServices/notifications/CreateIncomingMessageNotification.kt').readAsStringSync();
     final action = producer.split('val markAsReadIntent = ').last.split('val markAsReadAction').first;
@@ -75,7 +131,9 @@ void main() {
     expect(matcher, contains('extras.getString("messageGuid") == messageGuid'));
     expect(
       worker,
-      contains('if (isRead && (tag.isNullOrBlank() || generation.isNullOrBlank() || presentation.isNullOrBlank())) return'),
+      contains(
+        'if (isRead && (tag.isNullOrBlank() || generation.isNullOrBlank() || presentation.isNullOrBlank())) return',
+      ),
     );
     expect(matcher, contains('extras.getString("unreadGeneration") == generation'));
     expect(matcher, contains('extras.getString("readPresentation") == presentation'));
