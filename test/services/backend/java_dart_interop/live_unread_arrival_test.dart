@@ -36,12 +36,7 @@ class _Notices extends NotificationsService {
   final shown = <(String, String)>[];
   final generations = <String?>[];
   @override
-  Future<void> createNotification(
-    Chat chat,
-    Message message, {
-    bool silent = false,
-    String? unreadGeneration,
-  }) async {
+  Future<void> createNotification(Chat chat, Message message, {bool silent = false, String? unreadGeneration}) async {
     shown.add((chat.guid, message.guid!));
     generations.add(unreadGeneration);
   }
@@ -175,10 +170,7 @@ void main() {
     try {
       if (!Database.initComplete.isCompleted) Database.initComplete.complete();
       MessagingStore.use(reopenedStore);
-      final handler = MethodChannelHandlers(
-        _Delegate(),
-        markNotificationChatRead: (_) async => true,
-      );
+      final handler = MethodChannelHandlers(_Delegate(), markNotificationChatRead: (_) async => true);
       expect(
         await handler.handle(const MethodCall('MarkChatRead'), {
           'chatGuid': 'v9-chat',
@@ -291,7 +283,7 @@ void main() {
           appleChatGuid: (origin ?? chat).guid,
           groupActionType: item == 3 ? 3 : null,
         );
-    Future<bool> deliver(Message m, {Chat? origin}) async {
+    Future<Object?> deliver(Message m, {Chat? origin}) async {
       const call = MethodCall('new-message');
       expect(dispatcher.hasHandlerFor(call.method), isTrue);
       return dispatcher.handle(call, {
@@ -321,7 +313,7 @@ void main() {
       });
     }
 
-    Future<bool> tap(String messageGuid, Object? generation, {Chat? target}) => dispatcher.handle(
+    Future<Object?> tap(String messageGuid, Object? generation, {Chat? target}) => dispatcher.handle(
       const MethodCall('MarkChatRead'),
       {'chatGuid': (target ?? chat).guid, 'messageGuid': messageGuid, 'unreadGeneration': generation},
     );
@@ -351,10 +343,7 @@ void main() {
       sender = await fixture().handle('frontier@example.test', rowId: 1);
       chat = await fixture().chat('iMessage;-;${sender.address}', handles: [sender], identifier: sender.address);
       await configure(chat);
-      dispatcher = MethodChannelHandlers(
-        _Delegate(),
-        markNotificationChatRead: (_) async => true,
-      );
+      dispatcher = MethodChannelHandlers(_Delegate(), markNotificationChatRead: (_) async => true);
     });
     tearDown(() async {
       isIsolateOverride = false;
@@ -454,7 +443,7 @@ void main() {
       expect(await frontier(), isNull);
       await push(message('later-after-read', 3000));
       final latest = (await frontier())!;
-      expect(await tap('arrival-first', first['generation']), isTrue);
+      expect(await tap('arrival-first', first['generation']), 'mark-read-stale');
       expect((await load()).hasUnreadMessage, isTrue);
       expect(await frontier(), latest);
       expect(notices.shown, [(chat.guid, 'arrival-first'), (chat.guid, 'later-after-read')]);
@@ -496,7 +485,7 @@ void main() {
       );
       // Capture the reply, then establish that the transaction had already
       // succeeded even on the pre-fix failure path.
-      final reply = await deliver(message('committed-live', 1000)).then<Object>((v) => v, onError: (Object e) => e);
+      final reply = await deliver(message('committed-live', 1000)).then<Object?>((v) => v, onError: (Object e) => e);
       expect((await fixture().store.messageByGuid('committed-live'))?.chat.targetId, chat.id);
       expect((await load()).hasUnreadMessage, isTrue);
       expect(await frontier(), {'message_guid': 'committed-live', 'generation': isNotEmpty});
@@ -557,7 +546,7 @@ void main() {
       expect((await load()).dbLatestMessage.target?.guid, 'historical-preview');
       expect(notices.shown, [(chat.guid, 'first')]);
       expect(notices.generations, [first['generation']], reason: 'presentation keeps its saved generation');
-      expect(await tap('first', notices.generations.single), isTrue);
+      expect(await tap('first', notices.generations.single), 'mark-read-stale');
       expect((await load()).hasUnreadMessage, isTrue, reason: 'older tap must preserve the newer muted unread');
       expect(await frontier(), muted);
       expect(await tap('muted', muted['generation']), isTrue);
@@ -566,7 +555,7 @@ void main() {
       await push(message('next', 1000));
       final next = await frontier();
       expect(next?['message_guid'], 'next');
-      expect(await tap('muted', muted['generation']), isTrue);
+      expect(await tap('muted', muted['generation']), 'mark-read-stale');
       expect((await load()).hasUnreadMessage, isTrue);
       expect(await frontier(), next);
     });
@@ -596,7 +585,7 @@ void main() {
       release.complete();
       final newer = await writer;
       expect(newer['unreadGeneration'], isNotEmpty);
-      expect(await tapping, isTrue);
+      expect(await tapping, 'mark-read-stale');
       expect((await load()).hasUnreadMessage, isTrue);
       expect(await frontier(), {'message_guid': 'new', 'generation': newer['unreadGeneration']});
     });

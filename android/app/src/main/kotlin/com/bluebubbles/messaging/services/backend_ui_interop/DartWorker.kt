@@ -9,6 +9,7 @@ import androidx.work.ForegroundInfo
 import androidx.work.ListenableWorker
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import com.bluebubbles.messaging.Constants
 import com.bluebubbles.messaging.MainActivity
 import com.bluebubbles.messaging.R
@@ -51,8 +52,8 @@ import net.wolverinebeach.flutter_timezone.FlutterTimezonePlugin
 import org.unifiedpush.flutter.connector.Plugin as UnifiedPushConnectorPlugin
 
 class DartWorker(context: Context, workerParams: WorkerParameters): ListenableWorker(context, workerParams) {
-
     companion object {
+        private const val MARK_READ_STALE = "mark-read-stale"
         var workerEngine: FlutterEngine? = null
 
         // Single lock guarding all [workerEngine] state transitions (init, use-selection,
@@ -133,7 +134,10 @@ class DartWorker(context: Context, workerParams: WorkerParameters): ListenableWo
                 return@future retryOrFail(method, "could not decode worker arguments")
             }
             val result = runWork(method, payload)
-            if (result is Result.Success && (method == "ArchiveChat" || method == "MarkChatRead")) {
+            val shouldDismiss = method == "ArchiveChat" ||
+                (method == "MarkChatRead" && result is Result.Success &&
+                    result.outputData.getBoolean("markReadConfirmed", false))
+            if (result is Result.Success && shouldDismiss) {
                 try {
                     dismissAcknowledgedNotification(method, payload)
                 } catch (e: Exception) {
@@ -234,12 +238,20 @@ class DartWorker(context: Context, workerParams: WorkerParameters): ListenableWo
                             // method-channel call, so it arrives here rather than in error() —
                             // ignoring the value silently converted every "retry me" into
                             // "done", permanently dropping the event.
-                            if (result == false || ((isReply || method == "MarkChatRead") && result != true)) {
+                            if (method == "MarkChatRead" && result == MARK_READ_STALE) {
+                                PersistentLog.d(applicationContext, Constants.logTag,
+                                    "MarkChatRead is stale; completing without notification dismissal")
+                                if (cont.isActive) cont.resume(
+                                    Result.success(workDataOf("markReadConfirmed" to false))
+                                )
+                            } else if (result == false || ((isReply || method == "MarkChatRead") && result != true)) {
                                 PersistentLog.w(applicationContext, Constants.logTag, "Worker with method $method asked to be retried")
                                 if (cont.isActive) cont.resume(retryOrFail(method, "Dart requested a retry"))
                             } else {
                                 PersistentLog.d(applicationContext, Constants.logTag, "Worker with method $method completed successfully")
-                                if (cont.isActive) cont.resume(Result.success())
+                                if (cont.isActive) cont.resume(
+                                    Result.success(workDataOf("markReadConfirmed" to (result == true)))
+                                )
                             }
                             callbackFinished()
                         }

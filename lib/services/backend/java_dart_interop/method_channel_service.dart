@@ -106,13 +106,14 @@ class MethodChannelService implements MethodChannelServiceDelegate {
     }
   }
 
-  Future<bool> _callHandler(MethodCall call) async {
-    final Map<String, dynamic>? arguments =
-        call.arguments is String ? jsonDecode(call.arguments) : call.arguments?.cast<String, Object>();
+  Future<Object?> _callHandler(MethodCall call) async {
+    final Map<String, dynamic>? arguments = call.arguments is String
+        ? jsonDecode(call.arguments)
+        : call.arguments?.cast<String, Object>();
 
-    // ONLY RETURN Future.value or Future.error
-    // Future.value(false) will have the engine retry the call
-    // Future.value(true) will have the engine stop trying to call the method
+    // Closed worker response protocol: true confirms success, false requests
+    // retry, and MethodChannelHandlers.markReadStale is a terminal no-op for
+    // stale MarkChatRead work. Exceptions also use the worker retry path.
 
     return _handlers.handle(call, arguments);
   }
@@ -150,8 +151,7 @@ class MethodChannelService implements MethodChannelServiceDelegate {
     await actions.createNotificationChannel(
       channelId: NotificationsService.FOREGROUND_SERVICE_CHANNEL,
       channelName: "Foreground Service",
-      channelDescription:
-          "Allows BubbleBeam to stay open in the background for notifications if FCM is not being used",
+      channelDescription: "Allows BubbleBeam to stay open in the background for notifications if FCM is not being used",
     );
   }
 }

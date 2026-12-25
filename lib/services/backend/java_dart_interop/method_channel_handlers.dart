@@ -36,6 +36,7 @@ abstract class MethodChannelServiceDelegate {
 }
 
 class MethodChannelHandlers {
+  static const markReadStale = 'mark-read-stale';
   MethodChannelHandlers(
     this.service, {
     this.replyProcessEpoch,
@@ -78,9 +79,9 @@ class MethodChannelHandlers {
   @visibleForTesting
   final Future<bool> Function(String chatGuid)? markNotificationChatRead;
 
-  late final Map<String, Future<bool> Function(MethodCall, Map<String, dynamic>?)> _handlers;
+  late final Map<String, Future<Object?> Function(MethodCall, Map<String, dynamic>?)> _handlers;
 
-  Future<bool> handle(MethodCall call, Map<String, dynamic>? arguments) async {
+  Future<Object?> handle(MethodCall call, Map<String, dynamic>? arguments) async {
     final handler = _handlers[call.method];
     if (handler == null) return _ok();
     return handler(call, arguments);
@@ -332,7 +333,7 @@ class MethodChannelHandlers {
     return _ok();
   }
 
-  Future<bool> _handleMarkChatRead(MethodCall _, Map<String, dynamic>? arguments) async {
+  Future<Object?> _handleMarkChatRead(MethodCall _, Map<String, dynamic>? arguments) async {
     final chatGuid = arguments?['chatGuid'];
     final messageGuid = arguments?['messageGuid'];
     final generation = arguments?['unreadGeneration'];
@@ -344,12 +345,12 @@ class MethodChannelHandlers {
         messageGuid.isEmpty ||
         generation is! String ||
         generation.isEmpty) {
-      return _ok();
+      return markReadStale;
     }
 
     await Database.waitForInit();
     final authorizedGuid = await MessagingStore.current.authorizeLiveUnreadArrival(chatGuid, messageGuid, generation);
-    if (authorizedGuid == null) return _ok();
+    if (authorizedGuid == null) return markReadStale;
 
     final serverConfirmed = await (markNotificationChatRead ?? _markNotificationChatRead)(authorizedGuid);
     if (!serverConfirmed) return _retry();

@@ -81,7 +81,8 @@ void main() {
     final worker = File(
       'android/app/src/main/kotlin/com/bluebubbles/messaging/services/backend_ui_interop/DartWorker.kt',
     ).readAsStringSync();
-    expect(worker, contains('if (result is Result.Success && (method == "ArchiveChat" || method == "MarkChatRead"))'));
+    expect(worker, contains('val shouldDismiss = method == "ArchiveChat" ||'));
+    expect(worker, contains('if (result is Result.Success && shouldDismiss)'));
     expect(worker, contains('extras.getString("messageGuid") == messageGuid'));
     expect(worker, contains('extras.getString("chatGuid") == chatGuid'));
   });

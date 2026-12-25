@@ -175,10 +175,16 @@ void main() {
     expect(action.indexOf('_markNotificationChatRead'), lessThan(action.indexOf('consumeLiveUnreadArrival')));
   });
 
-  test('Android worker dismissal requires a positive MarkChatRead acknowledgment', () {
+  test('Android worker dismisses MarkChatRead only after confirmed server read', () {
     final worker = File('$nativeServices/backend_ui_interop/DartWorker.kt').readAsStringSync();
-    expect(worker, contains('result == false || ((isReply || method == "MarkChatRead") && result != true)'));
-    expect(worker, contains('if (result is Result.Success && (method == "ArchiveChat" || method == "MarkChatRead"))'));
+    expect(worker, contains('private const val MARK_READ_STALE = "mark-read-stale"'));
+    expect(worker, contains('result == MARK_READ_STALE'));
+    expect(worker, contains('"markReadConfirmed" to (result == true)'));
+    expect(worker, contains('result.outputData.getBoolean("markReadConfirmed", false)'));
+    expect(
+      worker,
+      isNot(contains('if (result is Result.Success && (method == "ArchiveChat" || method == "MarkChatRead"))')),
+    );
   });
 
   test('Android worker requires matching tag, ID, chat and message, not just the same slot', () {
@@ -427,7 +433,7 @@ void main() {
 
       expect(
         await dispatcher.handle(const MethodCall('MarkChatRead'), {...payload, 'unreadGeneration': 'stale'}),
-        isTrue,
+        'mark-read-stale',
       );
       expect(serverCalls, 0);
       expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isTrue);
@@ -480,7 +486,7 @@ void main() {
         {...payload, 'chatGuid': 'iMessage;+;missing'},
         {...payload, 'chatGuid': other.guid},
       ]) {
-        expect(await dispatcher.handle(action, invalid), isTrue);
+        expect(await dispatcher.handle(action, invalid), 'mark-read-stale');
         expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isTrue);
         expect((await fixture().store.chatByGuid(other.guid))!.hasUnreadMessage, isTrue);
         expect(await tokens(), before);
@@ -496,7 +502,7 @@ void main() {
         (tx) => tx.execute('UPDATE messages SET date_deleted_us = 1 WHERE guid = ?', [payload['messageGuid']]),
       );
       final dispatcher = handler(false);
-      expect(await dispatcher.handle(const MethodCall('MarkChatRead'), payload), isTrue);
+      expect(await dispatcher.handle(const MethodCall('MarkChatRead'), payload), 'mark-read-stale');
       expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isTrue);
       expect(await tokens(), before);
     });

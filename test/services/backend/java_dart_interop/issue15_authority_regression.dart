@@ -225,14 +225,11 @@ void main() {
         await temp.delete(recursive: true);
       });
       chat = await fixture().chat('iMessage;+;authority-target', identifier: 'authority-target');
-      dispatcher = MethodChannelHandlers(
-        _Delegate(),
-        markNotificationChatRead: (_) async => true,
-      );
+      dispatcher = MethodChannelHandlers(_Delegate(), markNotificationChatRead: (_) async => true);
     });
 
     Future<void> assertOldTapNoOp(Map<String, dynamic> payload) async {
-      expect(await dispatcher.handle(tapCall, payload), isTrue, reason: 'stale work is terminal');
+      expect(await dispatcher.handle(tapCall, payload), 'mark-read-stale', reason: 'stale work is terminal');
       expect((await load()).hasUnreadMessage, isTrue, reason: 'old alert cannot clear independently authored unread');
       expect(await generation(), isNull, reason: 'independent unread must be unanchored');
     }
@@ -397,10 +394,12 @@ void main() {
         final store = _RetryBulkStore(fixture().db);
         MessagingStore.use(store);
         final state = chats.getOrCreateChatState(await load());
-        await fixture().db.write((tx) => tx.execute(
-              "CREATE TRIGGER reject_bulk_read BEFORE UPDATE OF has_unread_message ON chats "
-              "BEGIN SELECT RAISE(ABORT, 'reject bulk read'); END",
-            ));
+        await fixture().db.write(
+          (tx) => tx.execute(
+            "CREATE TRIGGER reject_bulk_read BEFORE UPDATE OF has_unread_message ON chats "
+            "BEGIN SELECT RAISE(ABORT, 'reject bulk read'); END",
+          ),
+        );
 
         await chats.markAllAsRead(chatGuids: {chat.guid});
         expect((await load()).hasUnreadMessage, isTrue, reason: 'the real SQLite write rolled back');
@@ -460,7 +459,7 @@ void main() {
         expect((await load()).hasUnreadMessage, isFalse);
         expect(await generation(), isNull);
         expect(failing.attempts, mounted ? 1 : 0, reason: 'no readback if there is no mounted state');
-        expect(await dispatcher.handle(tapCall, old), isTrue);
+        expect(await dispatcher.handle(tapCall, old), 'mark-read-stale');
         expect(failing.attempts, mounted ? 1 : 0, reason: 'replay does not re-project a consumed action');
       });
     }
@@ -503,7 +502,7 @@ void main() {
       expect(await filing(), chat.id);
       await regroup(copyKey);
       expect(await filing(), copy.id);
-      expect(await dispatcher.handle(tapCall, old), isTrue);
+      expect(await dispatcher.handle(tapCall, old), 'mark-read-stale');
       expect((await load()).hasUnreadMessage, isTrue, reason: 'while moved away the tap is stale');
       await regroup(ownerKey);
       expect(await filing(), chat.id);
