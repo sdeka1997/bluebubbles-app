@@ -23,6 +23,10 @@ import 'package:collection/collection.dart';
 /// [Db.write]; address formatting and contact lookup stay in ChatActions.
 mixin SqliteChatStore implements ChatStore, MessageStore, SqliteStorePart {
   @override
+  Future<String?> authorizeLiveUnreadArrival(String chatGuid, String messageGuid, String generation) =>
+      db.write((tx) => ChatRepo(tx).authorizeLiveUnreadArrival(tx, chatGuid, messageGuid, generation));
+
+  @override
   Future<String?> consumeLiveUnreadArrival(String chatGuid, String messageGuid, String generation) =>
       db.write((tx) => ChatRepo(tx).consumeLiveUnreadArrival(tx, chatGuid, messageGuid, generation));
 

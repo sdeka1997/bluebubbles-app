@@ -30,15 +30,23 @@ class ChatActions {
     }
   }
 
+  static Future<bool> markChatReadOnServer(String chatGuid) async {
+    if (!SettingsSvc.settings.enablePrivateAPI.value) return false;
+    for (final guid in await MessagingStore.current.threadGuidsToMarkRead(chatGuid)) {
+      await HttpSvc.chat.markRead(guid);
+    }
+    return true;
+  }
+
   static Future<void> markChatReadUnread(dynamic data) async {
     final chatGuid = data['chatGuid'] as String;
     final markAsRead = data['markAsRead'] as bool;
     final shouldMarkOnServer = data['shouldMarkOnServer'] as bool;
     if (shouldMarkOnServer && SettingsSvc.settings.enablePrivateAPI.value) {
-      for (final guid in await MessagingStore.current.threadGuidsToMarkRead(chatGuid)) {
-        if (markAsRead) {
-          await HttpSvc.chat.markRead(guid);
-        } else {
+      if (markAsRead) {
+        await markChatReadOnServer(chatGuid);
+      } else {
+        for (final guid in await MessagingStore.current.threadGuidsToMarkRead(chatGuid)) {
           await HttpSvc.chat.markUnread(guid);
         }
       }

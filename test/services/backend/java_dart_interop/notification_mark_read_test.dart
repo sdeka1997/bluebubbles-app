@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:bluebubbles/database/database.dart';
@@ -5,8 +7,13 @@ import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/env.dart';
 import 'package:bluebubbles/services/backend/java_dart_interop/method_channel_handlers.dart';
 import 'package:bluebubbles/services/backend/lifecycle/lifecycle_service.dart';
+import 'package:bluebubbles/services/backend/settings/settings_service.dart';
 import 'package:bluebubbles/services/backend/notifications/notifications_service.dart';
 import 'package:bluebubbles/services/ui/chat/chats_service.dart';
+import 'package:bluebubbles/services/network/api/base_api.dart';
+import 'package:bluebubbles/services/network/api/chat_api.dart';
+import 'package:bluebubbles/services/network/http_service.dart';
+import 'package:dio/dio.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get_it/get_it.dart';
@@ -36,6 +43,40 @@ class _Lifecycle extends LifecycleService {
 class _HostNotifications extends NotificationsService {
   @override
   Future<void> clearDesktopNotificationsForChat(String chatGuid) async {}
+}
+
+class _ControlledHttpAdapter implements HttpClientAdapter {
+  final request = Completer<RequestOptions>();
+  final response = Completer<ResponseBody>();
+
+  @override
+  Future<ResponseBody> fetch(RequestOptions options, Stream<Uint8List>? requestStream, Future<void>? cancelFuture) {
+    request.complete(options);
+    return response.future;
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
+
+class _ControlledApi implements BaseApi {
+  _ControlledApi(this.dio);
+
+  @override
+  final Dio dio;
+  @override
+  String get origin => 'http://server';
+  @override
+  String get apiRoot => 'http://server/api/v1';
+  @override
+  Map<String, String> get headers => const {};
+  @override
+  Map<String, dynamic> buildQueryParams([Map<String, dynamic> params = const {}]) => Map.of(params);
+  @override
+  Future<Response> runApiGuarded(Future<Response> Function() func, {bool checkOrigin = true}) => func();
+  @override
+  Future<Response> returnSuccessOrError(Response response) =>
+      response.statusCode == 200 ? Future.value(response) : Future.error(response);
 }
 
 void main() {
@@ -117,6 +158,23 @@ void main() {
     expect(action, isNot(contains('FLAG_UPDATE_CURRENT')));
   });
 
+  test('default MarkChatRead acknowledgment requests an awaited server read', () {
+    final handlers = File('lib/services/backend/java_dart_interop/method_channel_handlers.dart').readAsStringSync();
+    final callback = handlers
+        .split('Future<bool> _markNotificationChatRead')
+        .last
+        .split('Future<bool> _handleChatReadStatusChanged')
+        .first;
+    expect(callback, contains('ChatActions.markChatReadOnServer'));
+    final action = handlers
+        .split('Future<bool> _handleMarkChatRead')
+        .last
+        .split('Future<bool> _markNotificationChatRead')
+        .first;
+    expect(action.indexOf('authorizeLiveUnreadArrival'), lessThan(action.indexOf('_markNotificationChatRead')));
+    expect(action.indexOf('_markNotificationChatRead'), lessThan(action.indexOf('consumeLiveUnreadArrival')));
+  });
+
   test('Android worker dismissal requires a positive MarkChatRead acknowledgment', () {
     final worker = File('$nativeServices/backend_ui_interop/DartWorker.kt').readAsStringSync();
     expect(worker, contains('result == false || ((isReply || method == "MarkChatRead") && result != true)'));
@@ -141,6 +199,12 @@ void main() {
   });
 
   storeTests((fixture) {
+    MethodChannelHandlers handler(bool headless, {Future<bool> Function(String chatGuid)? markNotificationChatRead}) =>
+        MethodChannelHandlers(
+          _Delegate(headless),
+          markNotificationChatRead: markNotificationChatRead ?? (_) async => true,
+        );
+
     Future<Map<String, dynamic>> admit(Chat chat, [String guid = 'previous-incoming']) async {
       final result = await fixture().store.addMessageToChat(
         Message(guid: guid, dateCreated: ms(t0), isFromMe: false, appleChatGuid: chat.guid),
@@ -168,6 +232,8 @@ void main() {
       await GetIt.I.unregister<ChatsService>();
       await GetIt.I.unregister<NotificationsService>();
       await GetIt.I.unregister<LifecycleService>();
+      if (GetIt.I.isRegistered<SettingsService>()) await GetIt.I.unregister<SettingsService>();
+      if (GetIt.I.isRegistered<HttpService>()) await GetIt.I.unregister<HttpService>();
     });
 
     for (final (label, headless, alive, foreground) in [
@@ -188,11 +254,11 @@ void main() {
         expect(before.hasUnreadMessage, isTrue);
         expect(before.autoSendReadReceipts, isFalse);
 
-        final handler = MethodChannelHandlers(_Delegate(headless));
+        final dispatcher = handler(headless);
         const action = MethodCall('MarkChatRead');
-        expect(handler.hasHandlerFor(action.method), isTrue);
+        expect(dispatcher.hasHandlerFor(action.method), isTrue);
         final payload = await admit(target);
-        expect(await handler.handle(action, payload), isTrue);
+        expect(await dispatcher.handle(action, payload), isTrue);
         expect(await tokens(), isEmpty);
         expect(
           (await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage,
@@ -202,6 +268,171 @@ void main() {
         expect((await fixture().store.chatByGuid(other.guid))!.hasUnreadMessage, isTrue);
       });
     }
+
+    test('authorized MarkChatRead awaits server confirmation before acknowledging locally', () async {
+      GetIt.I.registerSingleton<LifecycleService>(_Lifecycle(isAlive: false, isForeground: false));
+      final target = await fixture().chat('iMessage;+;action-target', unread: true);
+      final payload = await admit(target);
+      final serverStarted = Completer<String>();
+      final serverConfirmed = Completer<void>();
+      final dispatcher = handler(
+        true,
+        markNotificationChatRead: (chatGuid) async {
+          serverStarted.complete(chatGuid);
+          await serverConfirmed.future;
+          return true;
+        },
+      );
+
+      final action = dispatcher.handle(const MethodCall('MarkChatRead'), payload);
+      expect(await serverStarted.future, target.guid);
+      expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isTrue);
+      expect(await tokens(), isNotEmpty);
+
+      serverConfirmed.complete();
+      expect(await action, isTrue);
+      expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isFalse);
+      expect(await tokens(), isEmpty);
+    });
+
+    test('production server path awaits the real HTTP mark-read confirmation', () async {
+      GetIt.I.registerSingleton<LifecycleService>(_Lifecycle(isAlive: false, isForeground: false));
+      final settings = Settings()..enablePrivateAPI.value = true;
+      GetIt.I.registerSingleton<SettingsService>(SettingsService()..settings = settings);
+      final adapter = _ControlledHttpAdapter();
+      final api = _ControlledApi(Dio()..httpClientAdapter = adapter);
+      GetIt.I.registerSingleton<HttpService>(HttpService()..chat = ChatApi(api));
+      final target = await fixture().chat('iMessage;+;production-path', unread: true);
+      final payload = await admit(target);
+      final action = MethodChannelHandlers(_Delegate(true)).handle(const MethodCall('MarkChatRead'), payload);
+
+      final request = await adapter.request.future;
+      expect(request.method, 'POST');
+      expect(request.path, contains('/api/v1/chat/'));
+      expect(request.path, endsWith('/read'));
+      expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isTrue);
+      expect(await tokens(), isNotEmpty);
+
+      adapter.response.complete(
+        ResponseBody.fromString(
+          jsonEncode({'status': 200, 'data': {}}),
+          200,
+          headers: {
+            Headers.contentTypeHeader: [Headers.jsonContentType],
+          },
+        ),
+      );
+      expect(await action, isTrue);
+      expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isFalse);
+      expect(await tokens(), isEmpty);
+    });
+
+    test('production server path rejects disabled Private API without consuming unread', () async {
+      GetIt.I.registerSingleton<LifecycleService>(_Lifecycle(isAlive: false, isForeground: false));
+      GetIt.I.registerSingleton<SettingsService>(SettingsService()..settings = Settings());
+      final target = await fixture().chat('iMessage;+;private-api-disabled', unread: true);
+      final payload = await admit(target);
+      final before = await tokens();
+
+      expect(await MethodChannelHandlers(_Delegate(true)).handle(const MethodCall('MarkChatRead'), payload), isFalse);
+      expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isTrue);
+      expect(await tokens(), before);
+    });
+
+    test('production HTTP failure preserves unread authority for retry', () async {
+      GetIt.I.registerSingleton<LifecycleService>(_Lifecycle(isAlive: false, isForeground: false));
+      final settings = Settings()..enablePrivateAPI.value = true;
+      GetIt.I.registerSingleton<SettingsService>(SettingsService()..settings = settings);
+      final adapter = _ControlledHttpAdapter();
+      final api = _ControlledApi(Dio()..httpClientAdapter = adapter);
+      GetIt.I.registerSingleton<HttpService>(HttpService()..chat = ChatApi(api));
+      final target = await fixture().chat('iMessage;+;http-failure', unread: true);
+      final payload = await admit(target);
+      final before = await tokens();
+      final action = MethodChannelHandlers(_Delegate(true)).handle(const MethodCall('MarkChatRead'), payload);
+      await adapter.request.future;
+      adapter.response.complete(ResponseBody.fromString('server error', 500));
+
+      await expectLater(action, throwsA(anything));
+      expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isTrue);
+      expect(await tokens(), before);
+    });
+
+    test('newer unread arriving while server confirmation is pending survives the tap', () async {
+      GetIt.I.registerSingleton<LifecycleService>(_Lifecycle(isAlive: false, isForeground: false));
+      final target = await fixture().chat('iMessage;+;in-flight-arrival', unread: true);
+      final payload = await admit(target);
+      final serverStarted = Completer<void>();
+      final serverConfirmed = Completer<void>();
+      final dispatcher = handler(
+        true,
+        markNotificationChatRead: (_) async {
+          serverStarted.complete();
+          await serverConfirmed.future;
+          return true;
+        },
+      );
+      final action = dispatcher.handle(const MethodCall('MarkChatRead'), payload);
+      await serverStarted.future;
+      final newer = await admit(target, 'newer-incoming-during-server');
+      serverConfirmed.complete();
+
+      expect(await action, isTrue);
+      expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isTrue);
+      final remaining = await tokens();
+      expect(remaining, hasLength(1));
+      expect(remaining.single['message_guid'], newer['messageGuid']);
+      expect(remaining.single['generation'], newer['unreadGeneration']);
+    });
+
+    test('failed server MarkChatRead preserves unread authority for retry', () async {
+      GetIt.I.registerSingleton<LifecycleService>(_Lifecycle(isAlive: false, isForeground: false));
+      final target = await fixture().chat('iMessage;+;action-target', unread: true);
+      final payload = await admit(target);
+      final before = await tokens();
+      final dispatcher = handler(
+        true,
+        markNotificationChatRead: (_) => Future<bool>.error(StateError('server unavailable')),
+      );
+
+      await expectLater(dispatcher.handle(const MethodCall('MarkChatRead'), payload), throwsA(isA<StateError>()));
+      expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isTrue);
+      expect(await tokens(), before);
+    });
+
+    test('unconfirmed server MarkChatRead preserves unread authority and requests retry', () async {
+      GetIt.I.registerSingleton<LifecycleService>(_Lifecycle(isAlive: false, isForeground: false));
+      final target = await fixture().chat('iMessage;+;action-target', unread: true);
+      final payload = await admit(target);
+      final before = await tokens();
+      final dispatcher = handler(true, markNotificationChatRead: (_) async => false);
+
+      expect(await dispatcher.handle(const MethodCall('MarkChatRead'), payload), isFalse);
+      expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isTrue);
+      expect(await tokens(), before);
+    });
+
+    test('stale MarkChatRead never calls the server', () async {
+      GetIt.I.registerSingleton<LifecycleService>(_Lifecycle(isAlive: false, isForeground: false));
+      final target = await fixture().chat('iMessage;+;action-target', unread: true);
+      final payload = await admit(target);
+      var serverCalls = 0;
+      final dispatcher = handler(
+        true,
+        markNotificationChatRead: (_) async {
+          serverCalls++;
+          return true;
+        },
+      );
+
+      expect(
+        await dispatcher.handle(const MethodCall('MarkChatRead'), {...payload, 'unreadGeneration': 'stale'}),
+        isTrue,
+      );
+      expect(serverCalls, 0);
+      expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isTrue);
+      expect(await tokens(), isNotEmpty);
+    });
 
     for (final (label, trigger) in [
       ('unread write', 'BEFORE UPDATE OF has_unread_message ON chats'),
@@ -215,16 +446,16 @@ void main() {
         await fixture().db.write(
           (tx) => tx.execute("CREATE TRIGGER reject_read $trigger BEGIN SELECT RAISE(ABORT, 'reject tap'); END"),
         );
-        final handler = MethodChannelHandlers(_Delegate(false));
+        final dispatcher = handler(false);
         const action = MethodCall('MarkChatRead');
         await expectLater(
-          handler.handle(action, payload),
+          dispatcher.handle(action, payload),
           throwsA(predicate((Object e) => e.toString().contains('reject tap'))),
         );
         expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isTrue);
         expect(await tokens(), before);
         await fixture().db.write((tx) => tx.execute('DROP TRIGGER reject_read'));
-        expect(await handler.handle(action, payload), isTrue);
+        expect(await dispatcher.handle(action, payload), isTrue);
         expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isFalse);
         expect(await tokens(), isEmpty);
       });
@@ -236,7 +467,7 @@ void main() {
       final other = await fixture().chat('iMessage;+;other', unread: true);
       final payload = await admit(target);
       final before = await tokens();
-      final handler = MethodChannelHandlers(_Delegate(false));
+      final dispatcher = handler(false);
       const action = MethodCall('MarkChatRead');
       for (final invalid in <Map<String, dynamic>?>[
         null,
@@ -249,7 +480,7 @@ void main() {
         {...payload, 'chatGuid': 'iMessage;+;missing'},
         {...payload, 'chatGuid': other.guid},
       ]) {
-        expect(await handler.handle(action, invalid), isTrue);
+        expect(await dispatcher.handle(action, invalid), isTrue);
         expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isTrue);
         expect((await fixture().store.chatByGuid(other.guid))!.hasUnreadMessage, isTrue);
         expect(await tokens(), before);
@@ -264,8 +495,8 @@ void main() {
       await fixture().db.write(
         (tx) => tx.execute('UPDATE messages SET date_deleted_us = 1 WHERE guid = ?', [payload['messageGuid']]),
       );
-      final handler = MethodChannelHandlers(_Delegate(false));
-      expect(await handler.handle(const MethodCall('MarkChatRead'), payload), isTrue);
+      final dispatcher = handler(false);
+      expect(await dispatcher.handle(const MethodCall('MarkChatRead'), payload), isTrue);
       expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isTrue);
       expect(await tokens(), before);
     });
@@ -279,8 +510,8 @@ void main() {
         (tx) => tx.execute('UPDATE chats SET auto_send_read_receipts = 0 WHERE id = ?', [target.id]),
       );
 
-      final handler = MethodChannelHandlers(_Delegate(false));
-      expect(await handler.handle(const MethodCall('MarkChatRead'), payload), isTrue);
+      final dispatcher = handler(false);
+      expect(await dispatcher.handle(const MethodCall('MarkChatRead'), payload), isTrue);
       final readChat = (await fixture().store.chatByGuid(target.guid))!;
       expect(readChat.hasUnreadMessage, isFalse);
 

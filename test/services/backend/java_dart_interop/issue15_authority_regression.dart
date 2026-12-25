@@ -225,7 +225,10 @@ void main() {
         await temp.delete(recursive: true);
       });
       chat = await fixture().chat('iMessage;+;authority-target', identifier: 'authority-target');
-      dispatcher = MethodChannelHandlers(_Delegate());
+      dispatcher = MethodChannelHandlers(
+        _Delegate(),
+        markNotificationChatRead: (_) async => true,
+      );
     });
 
     Future<void> assertOldTapNoOp(Map<String, dynamic> payload) async {

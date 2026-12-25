@@ -483,6 +483,10 @@ abstract interface class ChatStore {
   /// conversation as the user sees it (read, typing) applies to this chat.
   Future<Chat?> shownChatByGuid(String guid);
 
+  /// Returns the shown chat GUID only while the exact live unread admission
+  /// remains current. Does not consume the admission or clear unread.
+  Future<String?> authorizeLiveUnreadArrival(String chatGuid, String messageGuid, String generation);
+
   /// Clears local unread and consumes the matching admission in one write.
   /// Returns the changed shown chat GUID, or null for a stale action.
   Future<String?> consumeLiveUnreadArrival(String chatGuid, String messageGuid, String generation);

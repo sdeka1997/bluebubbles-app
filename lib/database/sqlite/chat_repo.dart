@@ -257,10 +257,15 @@ class ChatRepo {
     return generation;
   }
 
-  /// Consumes only the exact live unread admission. The notification normally
+  /// Resolves only the exact live unread admission. The notification normally
   /// names the shown chat; a payload naming the message's exact Apple copy can
   /// resolve to that same owner. Neither the preview nor history is consulted.
-  Future<String?> consumeLiveUnreadArrival(WriteTx tx, String chatGuid, String messageGuid, String generation) async {
+  Future<({int id, String guid})?> _liveUnreadAuthority(
+    WriteTx tx,
+    String chatGuid,
+    String messageGuid,
+    String generation,
+  ) async {
     await regroupIfPending(tx);
     final rows = await tx.select(
       'SELECT owner.id, owner.guid FROM messages m '
@@ -274,10 +279,22 @@ class ChatRepo {
       [messageGuid, generation, chatGuid, chatGuid],
     );
     if (rows.isEmpty) return null;
-    final owner = rows.single;
-    final ownerId = owner['id'] as int;
-    await setUnread(tx, [ownerId], false);
-    return owner['guid'] as String;
+    return (id: rows.single['id'] as int, guid: rows.single['guid'] as String);
+  }
+
+  Future<String?> authorizeLiveUnreadArrival(
+    WriteTx tx,
+    String chatGuid,
+    String messageGuid,
+    String generation,
+  ) async => (await _liveUnreadAuthority(tx, chatGuid, messageGuid, generation))?.guid;
+
+  /// Consumes the same authority rechecked after the server confirms the read.
+  Future<String?> consumeLiveUnreadArrival(WriteTx tx, String chatGuid, String messageGuid, String generation) async {
+    final owner = await _liveUnreadAuthority(tx, chatGuid, messageGuid, generation);
+    if (owner == null) return null;
+    await setUnread(tx, [owner.id], false);
+    return owner.guid;
   }
 
   Future<void> setLastReadMessageGuid(WriteTx tx, int chatId, String? guid) =>

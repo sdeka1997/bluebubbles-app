@@ -175,7 +175,10 @@ void main() {
     try {
       if (!Database.initComplete.isCompleted) Database.initComplete.complete();
       MessagingStore.use(reopenedStore);
-      final handler = MethodChannelHandlers(_Delegate());
+      final handler = MethodChannelHandlers(
+        _Delegate(),
+        markNotificationChatRead: (_) async => true,
+      );
       expect(
         await handler.handle(const MethodCall('MarkChatRead'), {
           'chatGuid': 'v9-chat',
@@ -348,7 +351,10 @@ void main() {
       sender = await fixture().handle('frontier@example.test', rowId: 1);
       chat = await fixture().chat('iMessage;-;${sender.address}', handles: [sender], identifier: sender.address);
       await configure(chat);
-      dispatcher = MethodChannelHandlers(_Delegate());
+      dispatcher = MethodChannelHandlers(
+        _Delegate(),
+        markNotificationChatRead: (_) async => true,
+      );
     });
     tearDown(() async {
       isIsolateOverride = false;

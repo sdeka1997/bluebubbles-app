@@ -7,6 +7,7 @@ import 'package:bluebubbles/database/store/messaging_store.dart';
 import 'package:bluebubbles/helpers/backend/settings_helpers.dart';
 import 'package:bluebubbles/helpers/helpers.dart';
 import 'package:bluebubbles/services/services.dart';
+import 'package:bluebubbles/services/backend/actions/chat_actions.dart';
 import '../notification_reply.dart';
 import 'package:bluebubbles/utils/logger/logger.dart';
 import 'package:flutter/foundation.dart';
@@ -35,7 +36,12 @@ abstract class MethodChannelServiceDelegate {
 }
 
 class MethodChannelHandlers {
-  MethodChannelHandlers(this.service, {this.replyProcessEpoch, this.loadReplyProcessEpoch}) {
+  MethodChannelHandlers(
+    this.service, {
+    this.replyProcessEpoch,
+    this.loadReplyProcessEpoch,
+    this.markNotificationChatRead,
+  }) {
     _handlers = {
       MethodChannelInboundMethods.newServerUrl: _handleNewServerUrl,
       MethodChannelInboundMethods.newMessage: _handleNewMessage,
@@ -69,6 +75,8 @@ class MethodChannelHandlers {
   @visibleForTesting
   final String? replyProcessEpoch;
   final Future<String?> Function()? loadReplyProcessEpoch;
+  @visibleForTesting
+  final Future<bool> Function(String chatGuid)? markNotificationChatRead;
 
   late final Map<String, Future<bool> Function(MethodCall, Map<String, dynamic>?)> _handlers;
 
@@ -340,14 +348,21 @@ class MethodChannelHandlers {
     }
 
     await Database.waitForInit();
+    final authorizedGuid = await MessagingStore.current.authorizeLiveUnreadArrival(chatGuid, messageGuid, generation);
+    if (authorizedGuid == null) return _ok();
+
+    final serverConfirmed = await (markNotificationChatRead ?? _markNotificationChatRead)(authorizedGuid);
+    if (!serverConfirmed) return _retry();
     final changedGuid = await MessagingStore.current.consumeLiveUnreadArrival(chatGuid, messageGuid, generation);
-    // Notify the mounted projection, not with the old transaction's value.
-    // Do not send a chat-wide Apple receipt for this conditional local action.
+    // A newer arrival can supersede the action while the server request is in flight.
+    // Project only the exact generation that is still authorized after confirmation.
     if (changedGuid != null && GetIt.I.isRegistered<ChatsService>()) {
       await ChatsSvc.refreshMountedUnread(changedGuid);
     }
     return _ok();
   }
+
+  Future<bool> _markNotificationChatRead(String chatGuid) => ChatActions.markChatReadOnServer(chatGuid);
 
   Future<bool> _handleChatReadStatusChanged(MethodCall _, Map<String, dynamic>? arguments) async {
     // The headless DartWorker never registers SocketService, so check headless

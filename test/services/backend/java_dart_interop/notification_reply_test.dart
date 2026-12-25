@@ -339,7 +339,11 @@ void main() {
           'notificationId': 42,
           'tag': 'fixture-notification',
         };
-        final handler = MethodChannelHandlers(_Delegate(), replyProcessEpoch: _epoch);
+        final handler = MethodChannelHandlers(
+          _Delegate(),
+          replyProcessEpoch: _epoch,
+          markNotificationChatRead: (_) async => true,
+        );
         const notConfirmed = 'reply-not-confirmed';
         Future<Map<String, Object?>> receipt(Map<String, dynamic> envelope) async => (await f.db.select(
           'SELECT * FROM notification_replies WHERE gesture_id = ?',
