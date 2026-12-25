@@ -84,7 +84,7 @@ const _call = MethodCall('ReplyChat');
 
 Future<Object> _reply(MethodChannelHandlers handler, Map<String, dynamic> args) async {
   try {
-    return await handler.handle(_call, args);
+    return (await handler.handle(_call, args)) as Object;
   } on PlatformException catch (error) {
     return error.code;
   }
@@ -599,7 +599,11 @@ void main() {
           expect(settled, containsPair('accepted_guid', 'promoted-reply'));
           expect(await unread(), isTrue, reason: 'late Reply settlement must not clear a newer arrival');
           expect(await arrivals(), newerAuthority);
-          expect(await handler.handle(markRead, tap), isTrue, reason: 'the consumed action is a terminal no-op');
+          expect(
+            await handler.handle(markRead, tap),
+            'mark-read-stale',
+            reason: 'the consumed action is a terminal no-op',
+          );
           expect(await unread(), isTrue);
           expect(await arrivals(), newerAuthority);
         }

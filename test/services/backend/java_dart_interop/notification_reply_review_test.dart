@@ -117,7 +117,7 @@ class _Harness {
   Future<Object> reply({Map<String, dynamic> args = _args}) async {
     final channel = MethodChannelHandlers(_Delegate(), replyProcessEpoch: 'fixture-epoch');
     try {
-      return await channel.handle(const MethodCall('ReplyChat'), args);
+      return (await channel.handle(const MethodCall('ReplyChat'), args)) as Object;
     } on PlatformException catch (error) {
       return error.code;
     }

@@ -187,11 +187,11 @@ void main() {
             isSent: true,
             text: text,
           );
-          Future<bool> echo({String? alias}) => handler.handle(updated, {
+          Future<bool> echo({String? alias}) async => (await handler.handle(updated, {
             ...delivered.toMap(),
             'chats': [chat.toMap()],
             'tempGuid': ?alias,
-          });
+          })) as bool;
 
           if (separate) {
             // Model an independent import as a fixture, not a second HTTP send.

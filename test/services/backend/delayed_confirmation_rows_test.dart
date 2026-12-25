@@ -99,11 +99,11 @@ void main() {
           final pending = await f.message('temp-echo', chat, t0, text: 'keep');
           if (separate) await f.message('real-echo', chat, t0, text: 'keep');
           final handler = MethodChannelHandlers(_Headless());
-          Future<bool> echo(bool? sent) => handler.handle(const MethodCall('updated-message'), {
+          Future<bool> echo(bool? sent) async => (await handler.handle(const MethodCall('updated-message'), {
             ...Message(guid: 'real-echo', isFromMe: true, isSent: sent,
                 text: 'keep', dateCreated: ms(t0), hasDdResults: false).toMap(),
             'chats': [chat.toMap()], 'tempGuid': 'temp-echo',
-          });
+          })) as bool;
           Future<void> loseResponse() async {
             await outgoing.debugFinalizeOutgoingFailure(chat, pending, 'temp-echo', const SendTransportFailure('no response'));
           }
