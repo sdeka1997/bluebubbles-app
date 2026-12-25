@@ -62,6 +62,16 @@ class _SendAnimationState extends CustomState<SendAnimation, SendData, Conversat
     super.dispose();
   }
 
+  Attachment _outgoingAttachment(PlatformFile file) => Attachment(
+        isOutgoing: true,
+        mimeType: mime(file.path) ?? mime(file.name),
+        uti: "public.jpg",
+        transferName: file.name,
+        totalBytes: file.size,
+        metadata: file.path != null ? {'source_path': file.path} : null,
+        bytes: file.path == null ? file.bytes : null,
+      );
+
   Future<void> send(SendData data) async {
     if (!_ownsSendCallback) return;
     // Keep using the original conversation if an already started send outlives the widget.
@@ -97,52 +107,52 @@ class _SendAnimationState extends CustomState<SendAnimation, SendData, Conversat
       }
     }
 
-    final attachmentBatchId = attachments.length > 1 ? 'batch-${randomString(12)}' : null;
-    for (int i = 0; i < attachments.length; i++) {
-      final file = attachments[i];
-      final attachment = Attachment(
-        isOutgoing: true,
-        mimeType: mime(file.path) ?? mime(file.name),
-        uti: "public.jpg",
-        transferName: file.name,
-        totalBytes: file.size,
-        // Store the original source path in metadata so prepAttachment can copy it.
-        // For bytes-only files (clipboard/GIF keyboard), store bytes in the transient field
-        // so prepAttachment can write them to disk.
-        metadata: file.path != null ? {'source_path': file.path} : null,
-        bytes: file.path == null ? file.bytes : null,
-      );
-
+    final sendTogether = attachments.length > 1 &&
+        !data.isAudioMessage &&
+        attachments.every((file) => file.balloonBundleId == null) &&
+        SettingsSvc.canSendAttachmentsTogether;
+    if (sendTogether) {
       final message = Message(
         text: "",
         dateCreated: DateTime.now(),
         hasAttachments: true,
-        balloonBundleId: file.balloonBundleId,
         isFromMe: true,
         handleId: 0,
-        threadOriginatorGuid: i == 0 ? data.replyGuid : null,
-        threadOriginatorPart: i == 0 ? "${data.replyPart ?? 0}:0:0" : null,
+        threadOriginatorGuid: data.replyGuid,
+        threadOriginatorPart: "${data.replyPart ?? 0}:0:0",
         expressiveSendStyleId: data.effectId,
-        metadata: attachmentBatchId == null
-            ? null
-            : {
-                'attachmentBatch': {
-                  'id': attachmentBatchId,
-                  'index': i,
-                  'count': attachments.length,
-                },
-              },
-      );
-      message.generateTempGuid();
-      attachment.guid = message.guid;
+      )..generateTempGuid();
       await OutgoingMsgHandler.queue(
-        OutgoingAttachment(
+        OutgoingMultiAttachment(
           chat: controller.chat,
           message: message,
-          attachment: attachment,
-          isAudioMessage: data.isAudioMessage,
+          attachments: attachments.map(_outgoingAttachment).toList(),
         ),
       );
+    } else {
+      for (int i = 0; i < attachments.length; i++) {
+        final file = attachments[i];
+        final message = Message(
+          text: "",
+          dateCreated: DateTime.now(),
+          hasAttachments: true,
+          balloonBundleId: file.balloonBundleId,
+          isFromMe: true,
+          handleId: 0,
+          threadOriginatorGuid: i == 0 ? data.replyGuid : null,
+          threadOriginatorPart: i == 0 ? "${data.replyPart ?? 0}:0:0" : null,
+          expressiveSendStyleId: data.effectId,
+        )..generateTempGuid();
+        final attachment = _outgoingAttachment(file)..guid = message.guid;
+        await OutgoingMsgHandler.queue(
+          OutgoingAttachment(
+            chat: controller.chat,
+            message: message,
+            attachment: attachment,
+            isAudioMessage: data.isAudioMessage,
+          ),
+        );
+      }
     }
 
     if (text.isNotEmpty || data.subject.isNotEmpty) {

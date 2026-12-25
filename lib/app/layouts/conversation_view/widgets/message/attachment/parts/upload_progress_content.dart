@@ -54,8 +54,9 @@ class UploadProgressContent extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final attachmentState = AttachmentStateScope.of(context);
+    final messageState = MessageStateScope.of(context);
     final previewFile = attachmentState.uploadPreviewFile.value;
-    final messageError = MessageStateScope.of(context).error.value;
+    final messageError = messageState.error.value;
     return Stack(
       children: [
         Opacity(opacity: previewFile != null ? 0.8 : 1.0, child: _buildPreview(context)),
@@ -73,7 +74,7 @@ class UploadProgressContent extends StatelessWidget {
             child: Obx(() {
               final isSending = (attachmentState.uploadProgress.value ?? 0.0) < 1.0;
               return GestureDetector(
-                onTap: isSending ? () => OutgoingMsgHandler.latestCancelToken?.cancel("User cancelled send.") : null,
+                onTap: isSending ? () => OutgoingMsgHandler.cancelAttachmentSend(messageState.guid.value) : null,
                 child: Container(
                   width: 22,
                   height: 22,

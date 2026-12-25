@@ -7,6 +7,7 @@ import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/database/sqlite/message_repo.dart';
 import 'package:bluebubbles/database/sqlite/db.dart';
 import 'package:bluebubbles/database/store/messaging_store.dart';
+import 'package:bluebubbles/models/models.dart' show AttachmentUploadProgress;
 import 'package:bluebubbles/app/state/message_state_scope.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/timestamp/delivered_indicator.dart';
 import 'package:flutter/material.dart';
@@ -112,6 +113,42 @@ void main() {
   storeTests((fixture) {
     setUp(() => GetIt.I.registerSingleton<SettingsService>(SettingsService()..settings = Settings()));
     tearDown(() => GetIt.I.unregister<SettingsService>());
+
+    test('a success-reconciliation exception is finalized through onError', () async {
+      final handler = OutgoingMessageHandler();
+      addTearDown(handler.dispose);
+      final finalized = Completer<Object>();
+
+      await handler.debugSendWithRace(
+        tempGuid: 'temp-finalization-error',
+        chat: Chat(guid: 'iMessage;-;finalization-error'),
+        httpCall: () async => {'data': <String, dynamic>{}},
+        onSuccess: (_) async => throw const SendTransportFailure('malformed confirmation'),
+        onError: (error, _) async => finalized.complete(error),
+      );
+
+      expect(await finalized.future.timeout(const Duration(seconds: 1)), isA<SendTransportFailure>());
+    });
+
+    test('multipart progress updates only the named child attachment', () {
+      final handler = OutgoingMessageHandler();
+      addTearDown(handler.dispose);
+      handler.attachmentProgress.addAll([
+        AttachmentUploadProgress('temp-progress-part-0', 0.0.obs),
+        AttachmentUploadProgress('temp-progress-part-1', 0.0.obs),
+      ]);
+
+      handler.debugHandleAttachmentUploadProgress({
+        'chatGuid': 'iMessage;-;progress',
+        'messageGuid': 'temp-progress',
+        'attachmentGuid': 'temp-progress-part-1',
+        'progress': 0.5,
+      });
+
+      expect(handler.attachmentProgress.firstWhere((entry) => entry.guid == 'temp-progress-part-0').progress.value, 0);
+      expect(handler.attachmentProgress.firstWhere((entry) => entry.guid == 'temp-progress-part-1').progress.value, 0.5);
+      expect(handler.attachmentProgress.any((entry) => entry.guid == 'temp-progress'), isFalse);
+    });
 
     test('permanent attachment whose GUID begins with temp stays complete', () {
       final state = AttachmentState(Attachment(guid: 'temporary-apple-guid', isDownloaded: true, isOutgoing: true));
@@ -240,6 +277,285 @@ void main() {
       expect(observed.comparisonTransactions.toSet(), hasLength(1));
       expect((await fixture().store.messageByGuid(existing.guid!))!.isSent, true);
     });
+    test('socket child replacement failure aborts reconciliation', () async {
+      final dir = Directory.systemTemp.createTempSync('multipart-socket-failure-');
+      isIsolateOverride = true;
+      GetIt.I.registerSingleton<FilesystemService>(FilesystemService()..appDocDir = dir);
+      GetIt.I.registerSingleton<ChatsService>(ChatsService());
+      addTearDown(() async {
+        isIsolateOverride = false;
+        await GetIt.I.unregister<ChatsService>();
+        await GetIt.I.unregister<FilesystemService>();
+        dir.deleteSync(recursive: true);
+      });
+      final chat = await fixture().chat('iMessage;-;multipart-socket-failure');
+      final temp = await fixture().message('temp-multipart-socket-failure', chat, t0);
+      await fixture().attachment('temp-multipart-socket-failure-part-0', temp);
+      await fixture().attachment('temp-multipart-socket-failure-part-1', temp);
+      final storedTemp = (await fixture().store.messageByGuid(temp.guid!))!;
+
+      await expectLater(
+        IncomingMessageHandler().debugReplaceAttachments(
+          chat,
+          temp.guid!,
+          storedTemp,
+          Message(guid: 'real-multipart-socket-failure', dateCreated: ms(t0), isSent: true),
+          [Attachment(guid: 'malformed-real-socket-part')],
+        ),
+        throwsA(anything),
+      );
+      expect(await fixture().store.findAttachmentId('temp-multipart-socket-failure-part-0'), isNotNull);
+    });
+
+    test('socket multipart duplicate child identities leave every temporary row unchanged', () async {
+      final chat = await fixture().chat('iMessage;-;multipart-socket-duplicate');
+      final temp = await fixture().message('temp-multipart-socket-duplicate', chat, t0);
+      await fixture().attachment('temp-multipart-socket-duplicate-part-0', temp);
+      await fixture().attachment('temp-multipart-socket-duplicate-part-1', temp);
+      final stored = (await fixture().store.messageByGuid(temp.guid!))!;
+
+      await expectLater(
+        IncomingMessageHandler().debugReplaceAttachments(
+          chat,
+          temp.guid!,
+          stored,
+          Message(guid: 'real-multipart-socket-duplicate', dateCreated: ms(t0), isSent: true),
+          [Attachment(guid: 'real-socket-duplicate'), Attachment(guid: 'real-socket-duplicate')],
+        ),
+        throwsA(anything),
+      );
+
+      expect(await fixture().store.messageByGuid(temp.guid!), isNotNull);
+      expect(await fixture().store.messageByGuid('real-multipart-socket-duplicate'), isNull);
+      expect(await fixture().store.findAttachmentId('temp-multipart-socket-duplicate-part-0'), isNotNull);
+      expect(await fixture().store.findAttachmentId('temp-multipart-socket-duplicate-part-1'), isNotNull);
+    });
+
+    test('socket multipart rejects a permanent child owned by another message', () async {
+      final chat = await fixture().chat('iMessage;-;multipart-socket-owner');
+      final temp = await fixture().message('temp-multipart-socket-owner', chat, t0);
+      await fixture().attachment('temp-multipart-socket-owner-part', temp);
+      final unrelated = await fixture().message('real-multipart-socket-unrelated', chat, t0 + 1);
+      final owned = await fixture().attachment('real-socket-owned-child', unrelated);
+      final stored = (await fixture().store.messageByGuid(temp.guid!))!;
+
+      await expectLater(
+        IncomingMessageHandler().debugReplaceAttachments(
+          chat,
+          temp.guid!,
+          stored,
+          Message(guid: 'real-multipart-socket-owner', dateCreated: ms(t0), isSent: true),
+          [Attachment(guid: owned.guid)],
+        ),
+        throwsA(anything),
+      );
+
+      expect(await fixture().store.messageByGuid(temp.guid!), isNotNull);
+      expect((await fixture().store.attachmentById(owned.id!))?.message.targetId, unrelated.id);
+    });
+
+    test('attachment-less status update remains valid after multipart identity promotion', () async {
+      final dir = Directory.systemTemp.createTempSync('multipart-parent-status-');
+      isIsolateOverride = true;
+      GetIt.I.registerSingleton<FilesystemService>(FilesystemService()..appDocDir = dir);
+      GetIt.I.registerSingleton<ChatsService>(ChatsService());
+      addTearDown(() async {
+        isIsolateOverride = false;
+        await GetIt.I.unregister<ChatsService>();
+        await GetIt.I.unregister<FilesystemService>();
+        dir.deleteSync(recursive: true);
+      });
+      final chat = await fixture().chat('iMessage;-;multipart-parent-status');
+      final parent = await fixture().message('real-multipart-parent-status', chat, t0);
+      await fixture().attachment('real-multipart-parent-status-part-0', parent);
+      await fixture().attachment('real-multipart-parent-status-part-1', parent);
+      final stored = (await fixture().store.messageByGuid(parent.guid!))!;
+
+      await IncomingMessageHandler().debugReplaceAttachments(
+        chat,
+        parent.guid!,
+        stored,
+        Message(guid: parent.guid, dateCreated: ms(t0), isSent: true),
+        const [],
+      );
+
+      expect((await fixture().store.messageByGuid(parent.guid!))!.isSent, true);
+      expect(await fixture().store.findAttachmentId('real-multipart-parent-status-part-0'), isNotNull);
+      expect(await fixture().store.findAttachmentId('real-multipart-parent-status-part-1'), isNotNull);
+    });
+
+    test('socket-first multipart reconciliation promotes each child by slot', () async {
+      final dir = Directory.systemTemp.createTempSync('multipart-socket-first-');
+      isIsolateOverride = true;
+      GetIt.I.registerSingleton<FilesystemService>(FilesystemService()..appDocDir = dir);
+      GetIt.I.registerSingleton<ChatsService>(ChatsService());
+      addTearDown(() async {
+        isIsolateOverride = false;
+        await GetIt.I.unregister<ChatsService>();
+        await GetIt.I.unregister<FilesystemService>();
+        dir.deleteSync(recursive: true);
+      });
+      final chat = await fixture().chat('iMessage;-;multipart-socket-first');
+      final temp = await fixture().message('temp-multipart-socket-first', chat, t0);
+      await fixture().attachment('temp-multipart-socket-first-part-0', temp);
+      await fixture().attachment('temp-multipart-socket-first-part-1', temp);
+      final storedTemp = (await fixture().store.messageByGuid(temp.guid!))!;
+      final replacement = Message(guid: 'real-multipart-socket-first', dateCreated: ms(t0), isSent: true);
+      final messages = _Messages(chat.guid, MessageState(storedTemp));
+      Get.put<MessagesService>(messages, tag: chat.guid);
+      addTearDown(() => Get.delete<MessagesService>(tag: chat.guid, force: true));
+
+      await IncomingMessageHandler().debugReplaceAttachments(
+        chat,
+        temp.guid!,
+        storedTemp,
+        replacement,
+        [
+          Attachment.fromMap({'guid': 'real-socket-part-0'}),
+          Attachment.fromMap({'guid': 'real-socket-part-1'}),
+        ],
+      );
+
+      expect(await fixture().store.findAttachmentId('temp-multipart-socket-first-part-0'), isNull);
+      expect(await fixture().store.findAttachmentId('temp-multipart-socket-first-part-1'), isNull);
+      expect(await fixture().store.findAttachmentId('real-socket-part-0'), isNotNull);
+      expect(await fixture().store.findAttachmentId('real-socket-part-1'), isNotNull);
+      expect(messages.statuses, isEmpty, reason: 'parent publication belongs to the handler dispatch path');
+    });
+
+    test('multipart success reconciles every child before replacing one parent', () async {
+      final dir = Directory.systemTemp.createTempSync('multipart-status-');
+      GetIt.I.registerSingleton<FilesystemService>(FilesystemService()..appDocDir = dir);
+      GetIt.I.registerSingleton<ChatsService>(ChatsService());
+      isIsolateOverride = true;
+      addTearDown(() async {
+        isIsolateOverride = false;
+        await GetIt.I.unregister<FilesystemService>();
+        await GetIt.I.unregister<ChatsService>();
+        dir.deleteSync(recursive: true);
+      });
+      final chat = await fixture().chat('iMessage;-;multipart');
+      final temp = await fixture().message('temp-multipart', chat, t0);
+      await fixture().attachment('temp-part-a', temp);
+      await fixture().attachment('temp-part-b', temp);
+
+      await OutgoingMessageHandler().debugFinalizeMultipartSuccess(
+        chat,
+        temp.guid!,
+        ['temp-part-a', 'temp-part-b'],
+        {
+          'data': {
+            ...Message(guid: 'real-multipart', dateCreated: ms(t0), isSent: true).toMap(),
+            'attachments': [
+              {'guid': 'real-part-a'},
+              {'guid': 'real-part-b'},
+            ],
+          },
+        },
+      );
+
+      expect(await fixture().store.messageByGuid(temp.guid!), isNull);
+      expect(await fixture().store.messageByGuid('real-multipart'), isNotNull);
+      expect(await fixture().store.findAttachmentId('temp-part-a'), isNull);
+      expect(await fixture().store.findAttachmentId('temp-part-b'), isNull);
+      expect(await fixture().store.findAttachmentId('real-part-a'), isNotNull);
+      expect(await fixture().store.findAttachmentId('real-part-b'), isNotNull);
+    });
+
+    test('multipart success rejects an incomplete confirmation before replacing the parent', () async {
+      final dir = Directory.systemTemp.createTempSync('multipart-incomplete-');
+      GetIt.I.registerSingleton<FilesystemService>(FilesystemService()..appDocDir = dir);
+      GetIt.I.registerSingleton<ChatsService>(ChatsService());
+      isIsolateOverride = true;
+      addTearDown(() async {
+        isIsolateOverride = false;
+        await GetIt.I.unregister<FilesystemService>();
+        await GetIt.I.unregister<ChatsService>();
+        dir.deleteSync(recursive: true);
+      });
+      final chat = await fixture().chat('iMessage;-;multipart-incomplete');
+      final temp = await fixture().message('temp-multipart-incomplete', chat, t0);
+      await fixture().attachment('temp-part-incomplete-a', temp);
+      await fixture().attachment('temp-part-incomplete-b', temp);
+
+      await expectLater(
+        OutgoingMessageHandler().debugFinalizeMultipartSuccess(
+          chat,
+          temp.guid!,
+          ['temp-part-incomplete-a', 'temp-part-incomplete-b'],
+          {
+            'data': {
+              ...Message(guid: 'real-multipart-incomplete', dateCreated: ms(t0), isSent: true).toMap(),
+              'attachments': [
+                {'guid': 'real-part-incomplete-a'},
+              ],
+            },
+          },
+        ),
+        throwsA(isA<SendTransportFailure>()),
+      );
+      expect(await fixture().store.messageByGuid(temp.guid!), isNotNull);
+      expect(await fixture().store.messageByGuid('real-multipart-incomplete'), isNull);
+    });
+
+    test('HTTP multipart duplicate child identities leave every temporary row unchanged', () async {
+      final chat = await fixture().chat('iMessage;-;multipart-http-duplicate');
+      final temp = await fixture().message('temp-multipart-http-duplicate', chat, t0);
+      await fixture().attachment('temp-multipart-http-duplicate-part-0', temp);
+      await fixture().attachment('temp-multipart-http-duplicate-part-1', temp);
+
+      await expectLater(
+        OutgoingMessageHandler().debugFinalizeMultipartSuccess(
+          chat,
+          temp.guid!,
+          const ['temp-multipart-http-duplicate-part-0', 'temp-multipart-http-duplicate-part-1'],
+          {
+            'data': {
+              ...Message(guid: 'real-multipart-http-duplicate', dateCreated: ms(t0), isSent: true).toMap(),
+              'attachments': [
+                {'guid': 'real-http-duplicate'},
+                {'guid': 'real-http-duplicate'},
+              ],
+            },
+          },
+        ),
+        throwsA(anything),
+      );
+
+      expect(await fixture().store.messageByGuid(temp.guid!), isNotNull);
+      expect(await fixture().store.messageByGuid('real-multipart-http-duplicate'), isNull);
+      expect(await fixture().store.findAttachmentId('temp-multipart-http-duplicate-part-0'), isNotNull);
+      expect(await fixture().store.findAttachmentId('temp-multipart-http-duplicate-part-1'), isNotNull);
+    });
+
+    test('HTTP multipart rejects a permanent child owned by another message', () async {
+      final chat = await fixture().chat('iMessage;-;multipart-http-owner');
+      final temp = await fixture().message('temp-multipart-http-owner', chat, t0);
+      await fixture().attachment('temp-multipart-http-owner-part', temp);
+      final unrelated = await fixture().message('real-multipart-http-unrelated', chat, t0 + 1);
+      final owned = await fixture().attachment('real-http-owned-child', unrelated);
+
+      await expectLater(
+        OutgoingMessageHandler().debugFinalizeMultipartSuccess(
+          chat,
+          temp.guid!,
+          const ['temp-multipart-http-owner-part'],
+          {
+            'data': {
+              ...Message(guid: 'real-multipart-http-owner', dateCreated: ms(t0), isSent: true).toMap(),
+              'attachments': [
+                {'guid': owned.guid},
+              ],
+            },
+          },
+        ),
+        throwsA(anything),
+      );
+
+      expect(await fixture().store.messageByGuid(temp.guid!), isNotNull);
+      expect((await fixture().store.attachmentById(owned.id!))?.message.targetId, unrelated.id);
+    });
+
     test('attachment success never dispatches rejected status between attachment repairs', () async {
       final dir = Directory.systemTemp.createTempSync('attachment-status-');
       GetIt.I.registerSingleton<FilesystemService>(FilesystemService()..appDocDir = dir);

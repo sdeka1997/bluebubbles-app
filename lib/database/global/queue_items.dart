@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:bluebubbles/database/models.dart';
 
-enum QueueType { sendMessage, sendReaction, sendAttachment, sendMultipart }
+enum QueueType { sendMessage, sendReaction, sendAttachment, sendMultipart, sendMultiAttachment }
 
 abstract class QueueItem {
   QueueType type;
@@ -99,4 +99,20 @@ class OutgoingMultipartMessage extends OutgoingQueueItem {
     this.isRetry = false,
     this.clearNotificationsIfFromMe = true,
   }) : super(type: QueueType.sendMultipart);
+}
+
+class OutgoingMultiAttachment extends OutgoingQueueItem {
+  final List<Attachment> attachments;
+  @override
+  bool isRetry;
+
+  OutgoingMultiAttachment({
+    super.completer,
+    required super.chat,
+    required super.message,
+    required this.attachments,
+    this.isRetry = false,
+  }) : super(type: QueueType.sendMultiAttachment);
+
+  static String tempGuidFor(String messageGuid, int index) => '$messageGuid-part-$index';
 }

@@ -351,6 +351,11 @@ class SettingsService {
   /// Returns the current cached [ServerDetails].
   ServerDetails get serverDetails => _serverDetails.value;
 
+  bool get canSendAttachmentsTogether =>
+      serverDetails.supportsMultiAttachmentSend &&
+      settings.enablePrivateAPI.value &&
+      settings.privateAPIAttachmentSend.value;
+
   /// Group chats can be created on macOS <= Catalina or
   /// if the Private API is enabled, and the server supports it (v1.8.0).
   bool canCreateGroupChat() {

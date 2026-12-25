@@ -80,6 +80,9 @@ class ServerDetails {
   /// Incremental sync using message row IDs instead of timestamps (v1.6.0).
   bool get supportsRowIdSync => serverVersionCode >= 226;
 
+  /// Several attachments in one message (v1.7.0).
+  bool get supportsMultiAttachmentSend => serverVersionCode >= 247;
+
   /// Create new group chats via the Private API (v1.8.0).
   bool get supportsCreateGroupChat => serverVersionCode >= 268;
 

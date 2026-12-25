@@ -1160,12 +1160,13 @@ class MessagesService extends GetxController {
     final retry = newRetryAttempt(message);
     final originalAttachments = message.dbAttachments.whereType<Attachment>().toList(growable: false);
     final retryAttachments = <Attachment>[];
-    for (final original in originalAttachments) {
+    for (int i = 0; i < originalAttachments.length; i++) {
+      final original = originalAttachments[i];
       final bytes = await File(original.path).readAsBytes();
       final attachment = Attachment.fromMap(original.toMap());
       attachment.id = null;
       attachment.originalROWID = null;
-      attachment.guid = retry.guid;
+      attachment.guid = originalAttachments.length == 1 ? retry.guid : '${retry.guid}-part-$i';
       attachment.bytes = bytes;
       final metadata = Map<String, dynamic>.from(attachment.metadata ?? const {});
       metadata.remove('source_path');
@@ -1173,40 +1174,49 @@ class MessagesService extends GetxController {
       retryAttachments.add(attachment);
     }
 
-    await retry.saveAsync(chat: chat);
-    struct.addMessages([retry]);
-    final retryState = getOrCreateMessageState(retry.guid!);
-    newFunc(retry);
+    final savedRetry = (await chat.addMessage(retry, attachments: retryAttachments)).message;
+    for (final attachment in retryAttachments) {
+      attachment.id = savedRetry.dbAttachments.firstWhere((saved) => saved.guid == attachment.guid).id;
+    }
+    struct.addMessages([savedRetry]);
+    final retryState = getOrCreateMessageState(savedRetry.guid!);
+    newFunc(savedRetry);
 
     await NotificationsSvc.clearFailedToSend(chat.id!);
 
     for (final attachment in retryAttachments) {
-      retry.dbAttachments.add(attachment);
-      await attachment.saveAsync(retry);
-
-      if (!OutgoingMsgHandler.attachmentProgress.any((entry) => entry.guid == retry.guid)) {
-        OutgoingMsgHandler.attachmentProgress.add(AttachmentUploadProgress(retry.guid!, 0.0.obs));
+      if (!OutgoingMsgHandler.attachmentProgress.any((entry) => entry.guid == attachment.guid)) {
+        OutgoingMsgHandler.attachmentProgress.add(AttachmentUploadProgress(attachment.guid!, 0.0.obs));
       }
     }
 
-    if (retryAttachments.isNotEmpty) {
+    if (retryAttachments.length > 1) {
+      OutgoingMsgHandler.queue(
+        OutgoingMultiAttachment(
+          chat: chat,
+          message: savedRetry,
+          attachments: retryAttachments,
+          isRetry: true,
+        ),
+      );
+    } else if (retryAttachments.isNotEmpty) {
       OutgoingMsgHandler.queue(
         OutgoingAttachment(
           chat: chat,
-          message: retry,
-          attachment: retryAttachments.first,
-          isAudioMessage: retry.itemType == 5,
+          message: savedRetry,
+          attachment: retryAttachments.single,
+          isAudioMessage: savedRetry.itemType == 5,
           isRetry: true,
         ),
       );
     } else {
-      OutgoingMsgHandler.queue(OutgoingMessage(chat: chat, message: retry, isRetry: true));
+      OutgoingMsgHandler.queue(OutgoingMessage(chat: chat, message: savedRetry, isRetry: true));
     }
 
     // Keep both MessageStates: the failed attempt remains truthful, while the
     // new temporary attempt owns its own progress and eventual confirmation.
-    messageStates[retry.guid!] = retryState;
-    ChatsSvc.updateChatLatestMessage(tag, retry);
+    messageStates[savedRetry.guid!] = retryState;
+    ChatsSvc.updateChatLatestMessage(tag, savedRetry);
   }
 
   bool canRemoveLocalOrphan(String guid) {

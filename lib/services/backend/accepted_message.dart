@@ -68,6 +68,103 @@ Future<Message> reconcileAcceptedMessage(Chat chat, String existingGuid, Message
   });
 }
 
+/// Promotes one multipart parent and all of its ordered attachment slots in a
+/// single SQLite transaction. Nested store writes join [Db.write]'s transaction
+/// zone, so any parent or child failure rolls the entire identity change back.
+Future<Message> reconcileAcceptedMultipart(
+  Chat chat,
+  String existingGuid,
+  Message replacement,
+  List<String> existingAttachmentGuids,
+  List<Attachment> replacementAttachments,
+) {
+  if (existingAttachmentGuids.length != replacementAttachments.length) {
+    throw ArgumentError('Multipart attachment identity counts do not match');
+  }
+  final parentGuid = replacement.guid;
+  final store = MessagingStore.current;
+  return store.db.write((tx) async {
+    if (parentGuid == null || parentGuid.trim().isEmpty || parentGuid.startsWith('temp-')) {
+      throw StateError('Multipart confirmation contained an invalid permanent parent GUID');
+    }
+    final replacementGuids = <String>{};
+    for (final attachment in replacementAttachments) {
+      final guid = attachment.guid;
+      if (guid == null || guid.trim().isEmpty || guid.startsWith('temp-')) {
+        throw StateError('Multipart confirmation contained an invalid permanent attachment GUID');
+      }
+      if (!replacementGuids.add(guid)) {
+        throw StateError('Multipart confirmation contained duplicate attachment GUID $guid');
+      }
+    }
+    final allowedParentIds = <int>{};
+    final temporaryParent = await store.messageByGuid(existingGuid);
+    if (temporaryParent?.id != null) allowedParentIds.add(temporaryParent!.id!);
+    final permanentParent = await store.messageByGuid(parentGuid);
+    if (permanentParent?.id != null) allowedParentIds.add(permanentParent!.id!);
+    if (temporaryParent?.id != null &&
+        permanentParent?.id != null &&
+        temporaryParent!.id != permanentParent!.id) {
+      final corroboratesAlias = existingGuid.startsWith('temp-') &&
+          temporaryParent.guid == existingGuid &&
+          temporaryParent.isFromMe == true &&
+          permanentParent.isFromMe == true &&
+          temporaryParent.chat.targetId == permanentParent.chat.targetId &&
+          temporaryParent.dateCreated == permanentParent.dateCreated &&
+          temporaryParent.text == permanentParent.text &&
+          temporaryParent.subject == permanentParent.subject;
+      if (!corroboratesAlias) {
+        throw StateError('Multipart permanent parent GUID already belongs to another row');
+      }
+    }
+    for (final guid in replacementGuids) {
+      final existingId = await store.findAttachmentId(guid);
+      if (existingId == null) continue;
+      final existingAttachment = await store.attachmentById(existingId);
+      final ownerId = existingAttachment?.message.targetId;
+      if (ownerId == null || !allowedParentIds.contains(ownerId)) {
+        throw StateError('Multipart attachment GUID $guid belongs to another message');
+      }
+    }
+    // Fail closed before mutating the parent: every claimed local slot must
+    // still exist when this transaction obtains the writer lock, unless the
+    // competing delivery path has already promoted that exact real GUID.
+    final effectiveGuids = <String>[];
+    for (int i = 0; i < existingAttachmentGuids.length; i++) {
+      final oldGuid = existingAttachmentGuids[i];
+      final realGuid = replacementAttachments[i].guid;
+      final oldId = await store.findAttachmentId(oldGuid);
+      if (oldId != null) {
+        final source = await store.attachmentById(oldId);
+        final sourceOwnerId = source?.message.targetId;
+        if (sourceOwnerId == null || !allowedParentIds.contains(sourceOwnerId)) {
+          throw StateError('Multipart source attachment GUID $oldGuid belongs to another message');
+        }
+        effectiveGuids.add(oldGuid);
+      } else if (realGuid != null && await store.findAttachmentId(realGuid) != null) {
+        effectiveGuids.add(realGuid);
+      } else {
+        throw StateError('Multipart attachment slot $oldGuid no longer exists');
+      }
+    }
+    for (int i = 0; i < replacementAttachments.length; i++) {
+      await store.replaceAttachment(effectiveGuids[i], replacementAttachments[i]);
+      if (temporaryParent?.id != null &&
+          permanentParent?.id != null &&
+          temporaryParent!.id != permanentParent!.id) {
+        await tx.execute(
+          'UPDATE attachments SET message_id = ? WHERE guid = ? AND message_id = ?',
+          [permanentParent.id, replacementAttachments[i].guid, temporaryParent.id],
+        );
+      }
+    }
+    // Parent reconciliation may delete a stale temporary parent when a socket
+    // path already saved the permanent row, so children must be merged/reparented first.
+    await reconcileAcceptedMessage(chat, existingGuid, replacement);
+    return (await store.messageByGuid(replacement.guid!))!;
+  });
+}
+
 // A short-lived rendezvous for an in-flight HTTP finalizer whose temp row was
 // folded into a separately saved permanent row. No inferred text/time match.
 const _sendAliasPrefix = 'outgoing_attempt_alias:';

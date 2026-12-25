@@ -7,6 +7,29 @@ class AttachmentApi {
 
   AttachmentApi(this._svc);
 
+  /// Upload a staged attachment for later use by `/message/multipart`.
+  Future<Response> upload(
+    String filePath,
+    String fileName, {
+    void Function(int, int)? onSendProgress,
+    CancelToken? cancelToken,
+  }) async {
+    return _svc.runApiGuarded(() async {
+      final form = FormData.fromMap({
+        'attachment': await MultipartFile.fromFile(filePath, filename: fileName),
+      });
+      final response = await _svc.dio.post(
+        '${_svc.apiRoot}/attachment/upload',
+        queryParameters: _svc.buildQueryParams(),
+        data: form,
+        options: Options(headers: _svc.headers),
+        cancelToken: cancelToken,
+        onSendProgress: onSendProgress,
+      );
+      return _svc.returnSuccessOrError(response);
+    });
+  }
+
   /// Get the attachment data for the specified [guid]
   Future<Response> fetch(String guid, {CancelToken? cancelToken}) async {
     return _svc.runApiGuarded(() async {

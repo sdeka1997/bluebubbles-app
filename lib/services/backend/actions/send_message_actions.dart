@@ -14,6 +14,26 @@ import 'package:bluebubbles/services/services.dart';
 /// hydrate a [Message] via `Message.fromMap(result['data'])`.
 ///
 class SendMessageActions {
+  static final Map<String, CancelToken> _multipartCancelTokens = <String, CancelToken>{};
+
+  static void _trackMultipartCancellation(String tempGuid, CancelToken token) {
+    _multipartCancelTokens[tempGuid] = token;
+  }
+
+  static void debugTrackMultipartCancellation(String tempGuid, CancelToken token) {
+    _trackMultipartCancellation(tempGuid, token);
+  }
+
+  static Future<void> cancelMultipartMessage(dynamic data) async {
+    final map = data as Map<String, dynamic>;
+    final tempGuid = map['tempGuid'] as String;
+    final token = _multipartCancelTokens.remove(tempGuid);
+    // Unknown means the action has not started or has already settled. Main-
+    // isolate dispatch ordering handles pre-start cancellation; never retain
+    // an unbounded cancellation that could poison a later GUID reuse.
+    token?.cancel('User cancelled multipart send.');
+  }
+
   static Future<Map<String, dynamic>> _readConfirmation(Future<Response> Function() send) async {
     const unreadable = SendTransportFailure('The server returned an unreadable send confirmation.');
     final Response response;
@@ -114,12 +134,33 @@ class SendMessageActions {
     );
   }
 
+  /// Uploads multipart attachment descriptors in order and returns helper-ready parts.
+  static Future<List<Map<String, dynamic>>> uploadMultipartAttachmentParts(
+    List<Map<String, dynamic>> attachments, {
+    required Future<String> Function(Map<String, dynamic> attachment) upload,
+  }) async {
+    final parts = <Map<String, dynamic>>[];
+    for (int i = 0; i < attachments.length; i++) {
+      final attachment = attachments[i];
+      final serverPath = await upload(attachment);
+      parts.add({
+        'attachment': serverPath,
+        'name': attachment['name'],
+        'partIndex': i,
+      });
+    }
+    return parts;
+  }
+
   /// Sends a multipart (mention / mixed-content) message via HTTP.
   static Future<Map<String, dynamic>> sendMultipartMessage(dynamic data) async {
     final map = data as Map<String, dynamic>;
     final chatGuid = map['chatGuid'] as String;
     final tempGuid = map['tempGuid'] as String;
-    final parts = (map['parts'] as List).cast<Map<String, dynamic>>();
+    final parts = (map['parts'] as List).map((part) => Map<String, dynamic>.from(part as Map)).toList();
+    final attachments = (map['attachments'] as List? ?? const [])
+        .map((attachment) => Map<String, dynamic>.from(attachment as Map))
+        .toList();
     final effectId = map['effectId'] as String?;
     final subject = map['subject'] as String?;
     final selectedMessageGuid = map['selectedMessageGuid'] as String?;
@@ -127,19 +168,58 @@ class SendMessageActions {
     final ddScan = map['ddScan'] as bool?;
     final chatLookup = (map['chatLookup'] as Map?)?.cast<String, dynamic>();
 
-    return _readConfirmation(
-      () => HttpSvc.message.sendMultipart(
-        chatGuid,
-        tempGuid,
-        parts,
-        effectId: effectId,
-        subject: subject,
-        selectedMessageGuid: selectedMessageGuid,
-        partIndex: partIndex,
-        ddScan: ddScan,
-        chatLookup: chatLookup,
-      ),
-    );
+    final cancelToken = attachments.isEmpty ? null : CancelToken();
+    if (cancelToken != null) _trackMultipartCancellation(tempGuid, cancelToken);
+    try {
+      parts.addAll(
+        await uploadMultipartAttachmentParts(
+          attachments,
+          upload: (attachment) async {
+            final attachmentGuid = attachment['guid'] as String;
+            final response = await HttpSvc.attachment.upload(
+              attachment['path'] as String,
+              attachment['name'] as String,
+              cancelToken: cancelToken,
+              onSendProgress: (count, total) {
+                if (total <= 0) return;
+                IsolateEventEmitter.emit(IsolateEvent.attachmentUploadProgress, {
+                  'chatGuid': chatGuid,
+                  'messageGuid': tempGuid,
+                  'attachmentGuid': attachmentGuid,
+                  'progress': count / total,
+                });
+              },
+            );
+            final body = response.data;
+            final data = body is Map ? body['data'] : null;
+            final serverPath = data is Map ? data['path'] : null;
+            if (serverPath is! String || serverPath.isEmpty) {
+              throw const SendTransportFailure('The server returned an unreadable attachment upload confirmation.');
+            }
+            return serverPath;
+          },
+        ),
+      );
+
+      return await _readConfirmation(
+        () => HttpSvc.message.sendMultipart(
+          chatGuid,
+          tempGuid,
+          parts,
+          effectId: effectId,
+          subject: subject,
+          selectedMessageGuid: selectedMessageGuid,
+          partIndex: partIndex,
+          ddScan: ddScan,
+          chatLookup: chatLookup,
+          cancelToken: cancelToken,
+        ),
+      );
+    } finally {
+      if (identical(_multipartCancelTokens[tempGuid], cancelToken)) {
+        _multipartCancelTokens.remove(tempGuid);
+      }
+    }
   }
 
   /// Sends an attachment via HTTP.

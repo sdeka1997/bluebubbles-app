@@ -5,7 +5,7 @@ import 'package:bluebubbles/app/components/custom_text_editing_controllers.dart'
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/send_animation.dart';
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/helpers/helpers.dart' show BubbleText;
-import 'package:bluebubbles/models/models.dart' show MessageReplyContext;
+import 'package:bluebubbles/models/models.dart' show MessageReplyContext, ServerDetails;
 import 'package:bluebubbles/services/services.dart';
 import 'package:bluebubbles/services/ui/chat/send_data.dart';
 import 'package:flutter/material.dart';
@@ -23,11 +23,25 @@ class _Outgoing extends OutgoingMessageHandler {
   }
 }
 
+class _Settings extends SettingsService {
+  ServerDetails details = const ServerDetails(
+    macOSVersion: 15,
+    macOSMinorVersion: 0,
+    serverVersion: '1.7.0',
+    serverVersionCode: 247,
+  );
+
+  @override
+  ServerDetails get serverDetails => details;
+}
+
 void main() {
   late _Outgoing outgoing;
+  late _Settings settings;
 
   setUp(() {
-    GetIt.I.registerSingleton<SettingsService>(SettingsService()..settings = Settings());
+    settings = _Settings()..settings = Settings();
+    GetIt.I.registerSingleton<SettingsService>(settings);
     SettingsSvc.settings.spellcheck.value = false;
     SettingsSvc.settings.scrollToBottomOnSend.value = false;
     SettingsSvc.settings.sendSoundPath.value = null;
@@ -175,7 +189,9 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('selected attachments keep one ordered batch identity', (tester) async {
+  testWidgets('selected attachments queue one ordered multipart Apple message', (tester) async {
+    SettingsSvc.settings.enablePrivateAPI.value = true;
+    SettingsSvc.settings.privateAPIAttachmentSend.value = true;
     final c = makeController();
     await tester.pumpWidget(app(c));
     final files = [
@@ -186,12 +202,87 @@ void main() {
 
     await c.send(SendData(attachments: files, text: '', subject: ''));
 
-    final queued = outgoing.queued.cast<OutgoingAttachment>();
-    expect(queued.map((item) => item.attachment.transferName), ['one.jpg', 'two.jpg', 'three.jpg']);
-    final batches = queued.map((item) => item.message.metadata!['attachmentBatch'] as Map).toList();
-    expect(batches.map((batch) => batch['id']).toSet(), hasLength(1));
-    expect(batches.map((batch) => batch['index']), [0, 1, 2]);
-    expect(batches.map((batch) => batch['count']), [3, 3, 3]);
+    expect(outgoing.queued, hasLength(1));
+    final queued = outgoing.queued.single as OutgoingMultiAttachment;
+    expect(queued.message.hasAttachments, isTrue);
+    expect(queued.attachments.map((attachment) => attachment.transferName), ['one.jpg', 'two.jpg', 'three.jpg']);
+    expect(queued.attachments.map((attachment) => attachment.guid), everyElement(isNull));
+    expect(queued.message.metadata, isNull, reason: 'native multipart identity replaces Android-only batch metadata');
+
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('without Private API selected attachments remain truthful separate Apple messages', (tester) async {
+    SettingsSvc.settings.enablePrivateAPI.value = false;
+    final c = makeController();
+    await tester.pumpWidget(app(c));
+    final files = [
+      PlatformFile(name: 'one.jpg', size: 1, path: '/one.jpg'),
+      PlatformFile(name: 'two.jpg', size: 1, path: '/two.jpg'),
+    ];
+
+    await c.send(SendData(attachments: files, text: '', subject: ''));
+
+    expect(outgoing.queued, hasLength(2));
+    expect(outgoing.queued, everyElement(isA<OutgoingAttachment>()));
+    expect(
+      outgoing.queued.map((item) => (item as OutgoingAttachment).attachment.transferName),
+      ['one.jpg', 'two.jpg'],
+    );
+    expect(outgoing.queued.every((item) => item.message.metadata == null), isTrue);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('an older server keeps selected attachments as separate Apple messages', (tester) async {
+    SettingsSvc.settings.enablePrivateAPI.value = true;
+    SettingsSvc.settings.privateAPIAttachmentSend.value = true;
+    settings.details = const ServerDetails(
+      macOSVersion: 15,
+      macOSMinorVersion: 0,
+      serverVersion: '1.6.0',
+      serverVersionCode: 246,
+    );
+    final c = makeController();
+    await tester.pumpWidget(app(c));
+
+    await c.send(SendData(attachments: [original, newer], text: '', subject: ''));
+
+    expect(outgoing.queued, hasLength(2));
+    expect(outgoing.queued, everyElement(isA<OutgoingAttachment>()));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('disabled Private API attachment sending keeps selected attachments separate', (tester) async {
+    SettingsSvc.settings.enablePrivateAPI.value = true;
+    SettingsSvc.settings.privateAPIAttachmentSend.value = false;
+    final c = makeController();
+    await tester.pumpWidget(app(c));
+
+    await c.send(SendData(attachments: [original, newer], text: '', subject: ''));
+
+    expect(outgoing.queued, hasLength(2));
+    expect(outgoing.queued, everyElement(isA<OutgoingAttachment>()));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('multipart attachments and text remain two visual Apple components', (tester) async {
+    SettingsSvc.settings.enablePrivateAPI.value = true;
+    SettingsSvc.settings.privateAPIAttachmentSend.value = true;
+    final c = makeController();
+    await tester.pumpWidget(app(c));
+    final files = [
+      PlatformFile(name: 'one.jpg', size: 1, path: '/one.jpg'),
+      PlatformFile(name: 'two.jpg', size: 1, path: '/two.jpg'),
+    ];
+
+    await c.send(SendData(attachments: files, text: 'caption', subject: ''));
+
+    expect(outgoing.queued, hasLength(2));
+    expect(outgoing.queued.first, isA<OutgoingMultiAttachment>());
+    expect((outgoing.queued.first as OutgoingMultiAttachment).attachments, hasLength(2));
+    expect(outgoing.queued.last, isA<OutgoingMessage>());
+    expect(outgoing.queued.last.message.text, 'caption');
 
     await tester.pumpWidget(const SizedBox.shrink());
   });

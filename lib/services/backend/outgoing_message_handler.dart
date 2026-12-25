@@ -96,33 +96,55 @@ class OutgoingMessageHandler {
   /// Read by [AttachmentsService] to drive progress indicators in the UI.
   final RxList<AttachmentUploadProgress> attachmentProgress = <AttachmentUploadProgress>[].obs;
 
-  /// The active [CancelToken] for the most-recently-started attachment upload.
-  /// The UI cancels this when the user presses the cancel button in the
-  /// attachment bubble.
-  CancelToken? latestCancelToken;
+  @visibleForTesting
+  Future<void> Function()? debugBeforePublishAttachments;
+
+  /// Active multipart cancellation tokens keyed by their parent temp message GUID.
+  final Map<String, CancelToken> _multipartCancelTokens = <String, CancelToken>{};
+
+  @visibleForTesting
+  void debugTrackMultipartCancellation(String tempGuid, CancelToken token) {
+    _multipartCancelTokens[tempGuid] = token;
+  }
+
+  void cancelAttachmentSend(String? parentGuid) {
+    if (parentGuid == null) return;
+    final active = _multipartCancelTokens[parentGuid];
+    if (active != null) {
+      active.cancel('User cancelled send.');
+    } else {
+      // Prepared multipart bubbles are visible before their serial-queue turn.
+      // cancelMessage removes that exact entry; after settlement it is a no-op.
+      unawaited(cancelMessage(parentGuid));
+    }
+  }
+
+  @visibleForTesting
+  void debugHandleAttachmentUploadProgress(dynamic data) => _handleAttachmentUploadProgressEvent(data);
 
   void _handleAttachmentUploadProgressEvent(dynamic data) {
     if (data is! Map<String, dynamic>) return;
 
     final chatGuid = data['chatGuid'] as String?;
     final messageGuid = data['messageGuid'] as String?;
+    final attachmentGuid = data['attachmentGuid'] as String? ?? messageGuid;
     final rawProgress = data['progress'];
     final progress = rawProgress is num ? rawProgress.toDouble().clamp(0.0, 1.0) : null;
 
-    if (chatGuid == null || messageGuid == null || progress == null) {
+    if (chatGuid == null || messageGuid == null || attachmentGuid == null || progress == null) {
       Logger.warn('Ignoring malformed attachment upload progress event: $data', tag: _tag);
       return;
     }
 
-    final inFlight = attachmentProgress.firstWhereOrNull((entry) => entry.guid == messageGuid);
+    final inFlight = attachmentProgress.firstWhereOrNull((entry) => entry.guid == attachmentGuid);
     if (inFlight != null) {
       inFlight.progress.value = progress;
     } else {
-      attachmentProgress.add(AttachmentUploadProgress(messageGuid, progress.obs));
+      attachmentProgress.add(AttachmentUploadProgress(attachmentGuid, progress.obs));
     }
 
     if (Get.isRegistered<MessagesService>(tag: chatGuid)) {
-      MessagesSvc(chatGuid).notifyAttachmentUploadProgress(messageGuid, messageGuid, progress);
+      MessagesSvc(chatGuid).notifyAttachmentUploadProgress(messageGuid, attachmentGuid, progress);
     }
   }
 
@@ -383,6 +405,11 @@ class OutgoingMessageHandler {
   void _ensureTempGuid(OutgoingQueueItem item) {
     if (item.message.guid == null) item.message.generateTempGuid();
     if (item is OutgoingAttachment) item.attachment.guid = item.message.guid;
+    if (item is OutgoingMultiAttachment) {
+      for (int i = 0; i < item.attachments.length; i++) {
+        item.attachments[i].guid ??= '${item.message.guid}-part-$i';
+      }
+    }
   }
 
   /// Prep [item] with a bounded retry on transient failure.
@@ -403,14 +430,15 @@ class OutgoingMessageHandler {
   /// Returns the saved messages on success, or null after a terminal prep failure.
   Future<List<Message>?> _prepItemWithRetry(OutgoingQueueItem item) async {
     final isAttachment = item is OutgoingAttachment;
+    final isMultipartAttachment = item is OutgoingMultiAttachment && item.attachments.isNotEmpty;
 
     List<Message>? built;
-    if (!isAttachment) {
+    if (!isAttachment && !isMultipartAttachment) {
       built = _buildOutgoingMessages(item.chat, item.message, item.reaction, isRetry: item.isRetry);
       if (built.isEmpty) return const <Message>[];
     }
 
-    final preparationMessages = isAttachment ? <Message>[item.message] : built!;
+    final preparationMessages = (isAttachment || isMultipartAttachment) ? <Message>[item.message] : built!;
     for (final message in preparationMessages) {
       _markPreparationActive(message.guid!);
     }
@@ -426,6 +454,8 @@ class OutgoingMessageHandler {
           final List<Message> saved;
           if (isAttachment) {
             saved = [await prepAttachment(item.chat, item.message, item.attachment)];
+          } else if (isMultipartAttachment) {
+            saved = [await prepMultipartAttachments(item.chat, item.message, item.attachments)];
           } else {
             saved = await _persistOutgoingMessages(
               item.chat,
@@ -442,7 +472,7 @@ class OutgoingMessageHandler {
           // Only retry while at least one unit of work (the single message, the
           // attachment, or one of the up-to-2 split messages) is still unsaved.
           final bool stillUnsaved;
-          if (isAttachment) {
+          if (isAttachment || isMultipartAttachment) {
             stillUnsaved = await MessagingStore.current.messageByGuid(item.message.guid!) == null;
           } else {
             var missing = false;
@@ -492,6 +522,15 @@ class OutgoingMessageHandler {
         reaction: item.reaction,
         isRetry: item.isRetry,
         clearNotificationsIfFromMe: item.clearNotificationsIfFromMe,
+        completer: item.completer,
+      );
+    }
+    if (item is OutgoingMultiAttachment) {
+      return OutgoingMultiAttachment(
+        chat: item.chat,
+        message: message,
+        attachments: item.attachments,
+        isRetry: item.isRetry,
         completer: item.completer,
       );
     }
@@ -662,6 +701,7 @@ class OutgoingMessageHandler {
     required Future<void> Function(Map<String, dynamic> data) onSuccess,
     required Future<void> Function(Object error, StackTrace stack) onError,
     void Function()? onFinalizationError,
+    void Function()? onSettled,
   }) {
     final race = Completer<void>();
     registerSendProgressTracker(tempGuid, chat, race);
@@ -685,8 +725,19 @@ class OutgoingMessageHandler {
         } catch (ex, st) {
           onFinalizationError?.call();
           Logger.warn('Send success handler threw for $tempGuid', error: ex, trace: st, tag: _tag);
+          try {
+            await onError(ex, st);
+          } catch (finalizationError, finalizationStack) {
+            Logger.warn(
+              'Send reconciliation failure finalizer threw for $tempGuid',
+              error: finalizationError,
+              trace: finalizationStack,
+              tag: _tag,
+            );
+          }
         } finally {
           _markDispatchInactive(tempGuid);
+          onSettled?.call();
         }
         if (!race.isCompleted) race.complete();
       },
@@ -700,6 +751,7 @@ class OutgoingMessageHandler {
           Logger.warn('Send error handler threw for $tempGuid', error: ex, trace: st, tag: _tag);
         } finally {
           _markDispatchInactive(tempGuid);
+          onSettled?.call();
         }
         if (!race.isCompleted) race.completeError(error, stack);
       },
@@ -742,6 +794,9 @@ class OutgoingMessageHandler {
       case QueueType.sendAttachment:
         final typed = item as OutgoingAttachment;
         return sendAttachment(typed.chat, typed.message, typed.isAudioMessage, typed.attachment);
+      case QueueType.sendMultiAttachment:
+        final typed = item as OutgoingMultiAttachment;
+        return sendMultipart(typed.chat, typed.message, null, null, attachments: typed.attachments);
     }
   }
 
@@ -844,98 +899,118 @@ class OutgoingMessageHandler {
     return saved;
   }
 
-  /// Copies the attachment file to the local storage directory and saves the
-  /// message to the DB.
-  ///
-  /// Attachment metadata carries the original source path so the file can be
-  /// copied without loading it into memory (except GIFs, which need
-  /// optimisation).
+  void _validateOutgoingAttachmentSource(Attachment attachment) {
+    if (kIsWeb) return;
+    final sourcePath = attachment.metadata?['source_path'] as String?;
+    if (sourcePath == null && attachment.bytes == null) {
+      throw Exception('Attachment has no source_path in metadata or bytes');
+    }
+    if (sourcePath != null && !File(sourcePath).existsSync()) {
+      throw FileSystemException('Attachment source does not exist', sourcePath);
+    }
+  }
+
+  Future<void> _stageOutgoingAttachment(Message message, Attachment attachment) async {
+    if (kIsWeb) return;
+    final sourcePath = attachment.metadata?['source_path'] as String?;
+    final destinationPath = attachment.path;
+    final destinationFile = await File(destinationPath).create(recursive: true);
+
+    if (sourcePath != null) {
+      if (attachment.mimeType == 'image/gif') {
+        final bytes = await File(sourcePath).readAsBytes();
+        await destinationFile.writeAsBytes(await fixSpeedyGifs(bytes));
+      } else {
+        await File(sourcePath).copy(destinationPath);
+      }
+      if (message.balloonBundleId != null) {
+        final mediaPath = message.interactiveMediaPath;
+        if (mediaPath != null) {
+          await File(mediaPath).create(recursive: true);
+          await File(destinationPath).copy(mediaPath);
+        }
+      }
+    } else {
+      Uint8List bytesToWrite = attachment.bytes!;
+      if (attachment.mimeType == 'image/gif') {
+        bytesToWrite = await fixSpeedyGifs(bytesToWrite);
+      }
+      await destinationFile.writeAsBytes(bytesToWrite);
+      if (message.balloonBundleId != null) {
+        final mediaPath = message.interactiveMediaPath;
+        if (mediaPath != null) {
+          await File(mediaPath).create(recursive: true);
+          await File(mediaPath).writeAsBytes(bytesToWrite);
+        }
+      }
+      attachment.bytes = null;
+    }
+
+    if (attachment.mimeStart == 'image') {
+      try {
+        await AttachmentsSvc.loadImageProperties(attachment, actualPath: destinationPath);
+      } catch (ex) {
+        Logger.warn('Failed to load image properties for outgoing attachment', error: ex, tag: _tag);
+      }
+    }
+    attachment.isDownloaded = true;
+  }
+
+  Future<Message> _publishPreparedAttachments(Chat chat, Message message, List<Attachment> attachments) async {
+    final savedMessage = (await chat.addMessage(message, attachments: attachments)).message;
+    if (Get.isRegistered<MessagesService>(tag: chat.guid)) {
+      await MessagesSvc(chat.guid).addNewMessage(savedMessage);
+      for (final attachment in savedMessage.dbAttachments) {
+        MessagesSvc(chat.guid).notifyAttachmentUploadStarted(savedMessage, attachment);
+      }
+    }
+    ChatsSvc.updateChatLatestMessage(chat.guid, savedMessage);
+    return savedMessage;
+  }
+
+  /// Validates and stages every attachment before publishing one multipart row.
+  Future<Message> prepMultipartAttachments(Chat chat, Message message, List<Attachment> attachments) async {
+    if (attachments.length < 2) {
+      throw StateError('Multipart attachment prep requires at least two attachments');
+    }
+    for (final attachment in attachments) {
+      _validateOutgoingAttachmentSource(attachment);
+    }
+
+    final stagedPaths = <String>[];
+    final originalBytes = attachments.map((attachment) => attachment.bytes).toList(growable: false);
+    try {
+      for (final attachment in attachments) {
+        attachmentProgress.add(AttachmentUploadProgress(attachment.guid!, 0.0.obs));
+        stagedPaths.add(attachment.path);
+        await _stageOutgoingAttachment(message, attachment);
+      }
+      await debugBeforePublishAttachments?.call();
+      return await _publishPreparedAttachments(chat, message, attachments);
+    } catch (_) {
+      final persisted = await MessagingStore.current.messageByGuid(message.guid!) != null;
+      if (!persisted) {
+        for (final stagedPath in stagedPaths) {
+          await File(stagedPath).delete().catchError((_) => File(stagedPath));
+        }
+        for (int i = 0; i < attachments.length; i++) {
+          attachments[i].bytes = originalBytes[i];
+        }
+      }
+      attachmentProgress.removeWhere((entry) => attachments.any((attachment) => attachment.guid == entry.guid));
+      rethrow;
+    }
+  }
+
+  /// Copies one attachment file to local storage and publishes its message.
   Future<Message> prepAttachment(Chat c, Message m, Attachment? attachment) async {
     if (attachment == null) {
       throw StateError('Missing attachment for sendAttachment prep on message ${m.guid}');
     }
-
-    final progress = AttachmentUploadProgress(attachment.guid!, 0.0.obs);
-    attachmentProgress.add(progress);
-
-    if (!kIsWeb) {
-      final sourcePath = attachment.metadata?['source_path'] as String?;
-      if (sourcePath == null && attachment.bytes == null) {
-        throw Exception('Attachment has no source_path in metadata or bytes');
-      }
-
-      final destinationPath = attachment.path;
-      final destinationFile = await File(destinationPath).create(recursive: true);
-
-      if (sourcePath != null) {
-        if (attachment.mimeType == 'image/gif') {
-          final bytes = await File(sourcePath).readAsBytes();
-          final optimizedBytes = await fixSpeedyGifs(bytes);
-          await destinationFile.writeAsBytes(optimizedBytes);
-        } else {
-          await File(sourcePath).copy(destinationPath);
-        }
-        // For interactive messages (any balloonBundleId), also stage the media
-        // at interactiveMediaPath so EmbeddedMedia can display it on first
-        // render without waiting for a server download.
-        if (m.balloonBundleId != null) {
-          final mediaPath = m.interactiveMediaPath;
-          if (mediaPath != null) {
-            await File(mediaPath).create(recursive: true);
-            await File(destinationPath).copy(mediaPath);
-          }
-        }
-      } else {
-        Uint8List bytesToWrite = attachment.bytes!;
-        if (attachment.mimeType == 'image/gif') {
-          bytesToWrite = await fixSpeedyGifs(bytesToWrite);
-        }
-        await destinationFile.writeAsBytes(bytesToWrite);
-
-        // For interactive messages (any balloonBundleId), also stage the media
-        // at interactiveMediaPath so EmbeddedMedia can display it on first
-        // render without waiting for a server download.
-        if (m.balloonBundleId != null) {
-          final mediaPath = m.interactiveMediaPath;
-          if (mediaPath != null) {
-            await File(mediaPath).create(recursive: true);
-            await File(mediaPath).writeAsBytes(bytesToWrite);
-          }
-        }
-
-        attachment.bytes = null;
-      }
-
-      if (attachment.mimeStart == 'image') {
-        try {
-          await AttachmentsSvc.loadImageProperties(attachment, actualPath: destinationPath);
-        } catch (ex) {
-          Logger.warn('Failed to load image properties for outgoing attachment', error: ex, tag: _tag);
-        }
-      }
-
-      attachment.isDownloaded = true;
-    }
-
-    // ChatInterface.addMessageToChat returns a DB-hydrated Message loaded from
-    // the main isolate's MessagingStore after its write commits. This object
-    // has its id set and its attachments linked to the main store, so
-    // _handleNewMessage can reload attachments without racing the cross-isolate write.
-    final savedMessage = (await c.addMessage(m, attachments: [attachment])).message;
-
-    // The DB write goes through the GlobalIsolate, so the main-isolate OB watch
-    // subscription won't fire for it.  Explicitly push the message into the view
-    // using the Store-hydrated object so _handleNewMessage can load dbAttachments.
-    if (Get.isRegistered<MessagesService>(tag: c.guid)) {
-      await MessagesSvc(c.guid).addNewMessage(savedMessage);
-      // Register upload-in-progress state.  Must come after addNewMessage so the
-      // MessageState already exists.
-      MessagesSvc(c.guid).notifyAttachmentUploadStarted(savedMessage, attachment);
-    }
-    // Update ChatState immediately so the tile reflects the outgoing attachment
-    // before the queue dispatches the HTTP call.
-    ChatsSvc.updateChatLatestMessage(c.guid, savedMessage);
-    return savedMessage;
+    _validateOutgoingAttachmentSource(attachment);
+    attachmentProgress.add(AttachmentUploadProgress(attachment.guid!, 0.0.obs));
+    await _stageOutgoingAttachment(m, attachment);
+    return _publishPreparedAttachments(c, m, [attachment]);
   }
 
   // ── Send methods ─────────────────────────────────────────────────────────
@@ -949,8 +1024,7 @@ class OutgoingMessageHandler {
   ///   originator, or expressive effect).
   String _resolveMethod(Message m, {bool forAttachment = false, Chat? chat}) {
     final papiEnabled = SettingsSvc.settings.enablePrivateAPI.value;
-    final provisionalGroupAttachment =
-        forAttachment && chat != null && chat.guid.startsWith('new-group;-;');
+    final provisionalGroupAttachment = forAttachment && chat != null && chat.guid.startsWith('new-group;-;');
     if (provisionalGroupAttachment && !papiEnabled) {
       throw StateError('Private API is required to send the first attachment to a new group');
     }
@@ -1139,7 +1213,13 @@ class OutgoingMessageHandler {
   }
 
   /// Sends a multipart (mention / mixed-content) message.
-  Future<void> sendMultipart(Chat c, Message m, Message? selected, String? r) {
+  Future<void> sendMultipart(
+    Chat c,
+    Message m,
+    Message? selected,
+    String? r, {
+    List<Attachment> attachments = const [],
+  }) {
     ChatsSvc.updateChat(c);
 
     // Only update latest message if the failed message is the current latest message.
@@ -1149,25 +1229,46 @@ class OutgoingMessageHandler {
     }
 
     final tempGuid = m.guid!;
-    final parts = m.attributedBody.first.runs
-        .map(
-          (e) => {
-            'text': m.attributedBody.first.string.substring(e.range.first, e.range.first + e.range.last),
-            'mention': e.attributes!.mention,
-            'partIndex': e.attributes!.messagePart,
-          },
-        )
+    final parts = m.attributedBody.isEmpty
+        ? <Map<String, dynamic>>[]
+        : m.attributedBody.first.runs
+              .map(
+                (e) => {
+                  'text': m.attributedBody.first.string.substring(e.range.first, e.range.first + e.range.last),
+                  'mention': e.attributes!.mention,
+                  'partIndex': e.attributes!.messagePart,
+                },
+              )
+              .toList();
+    final attachmentDescriptors = attachments
+        .map((attachment) => {'path': attachment.path, 'name': attachment.transferName, 'guid': attachment.guid})
         .toList();
+    final cancellation = attachments.isEmpty ? null : CancelToken();
+    if (cancellation != null) {
+      _multipartCancelTokens[tempGuid] = cancellation;
+      unawaited(
+        cancellation.whenCancel.then((_) => SendMessageInterface.cancelMultipartMessage(tempGuid)).catchError((error, stack) {
+          Logger.warn('Failed to relay multipart cancellation for $tempGuid', error: error, trace: stack, tag: _tag);
+        }),
+      );
+    }
 
     return _sendWithRace(
       tempGuid: tempGuid,
       chat: c,
       httpCall: () async {
+        if (attachments.isNotEmpty && !SettingsSvc.canSendAttachmentsTogether) {
+          throw StateError(
+            'Sending several attachments as one message needs server v1.7.0 or newer and Private API attachment sending',
+          );
+        }
         final t = await SendTargetResolver.resolve(c, anchorGuid: m.threadOriginatorGuid);
+        if (cancellation?.isCancelled == true) throw cancellation!.cancelError!;
         return SendMessageInterface.sendMultipartMessage(
           chatGuid: t.guid,
           tempGuid: tempGuid,
           parts: parts,
+          attachments: attachmentDescriptors,
           subject: m.subject,
           selectedMessageGuid: m.threadOriginatorGuid,
           effectId: m.expressiveSendStyleId,
@@ -1177,7 +1278,7 @@ class OutgoingMessageHandler {
         );
       },
       onSuccess: (data) async {
-        await _finalizeOutgoingSuccess(c, tempGuid, data);
+        await _finalizeMultipartSuccess(c, tempGuid, attachments.map((a) => a.guid!).toList(), data);
       },
       onError: (error, stack) => _finalizeOutgoingFailure(
         c,
@@ -1186,7 +1287,20 @@ class OutgoingMessageHandler {
         logMessage: 'Failed to send multipart message',
         error: error,
         stack: stack,
+        onExtra: (failed) async {
+          if (Get.isRegistered<MessagesService>(tag: c.guid)) {
+            for (final attachment in attachments) {
+              MessagesSvc(c.guid).notifyAttachmentTransferError(failed.guid!, attachment.guid!);
+            }
+          }
+          attachmentProgress.removeWhere((entry) => attachments.any((attachment) => attachment.guid == entry.guid));
+        },
       ),
+      onSettled: () {
+        if (identical(_multipartCancelTokens[tempGuid], cancellation)) {
+          _multipartCancelTokens.remove(tempGuid);
+        }
+      },
     );
   }
 
@@ -1239,6 +1353,65 @@ class OutgoingMessageHandler {
       onSuccess: (data) => _finalizeAttachmentSuccess(c, tempGuid, data),
       onError: (error, stack) => _finalizeAttachmentFailure(c, m, tempGuid, attachment, error, stack),
     );
+  }
+
+  @visibleForTesting
+  Future<void> debugFinalizeMultipartSuccess(
+    Chat chat,
+    String tempGuid,
+    List<String> attachmentGuids,
+    Map<String, dynamic> data,
+  ) => _finalizeMultipartSuccess(chat, tempGuid, attachmentGuids, data);
+
+  Future<void> _finalizeMultipartSuccess(
+    Chat chat,
+    String tempGuid,
+    List<String> attachmentGuids,
+    Map<String, dynamic> data,
+  ) async {
+    final newMessage = Message.fromMap(data['data']);
+    final responseAttachments = ((data['data']?['attachments'] as List?) ?? <dynamic>[])
+        .whereType<Map>()
+        .map((e) => Attachment.fromMap(e.cast<String, Object>()))
+        .toList();
+    if (responseAttachments.length != attachmentGuids.length) {
+      throw SendTransportFailure(
+        'Multipart confirmation contained ${responseAttachments.length} attachments; expected ${attachmentGuids.length}.',
+      );
+    }
+
+    final accepted = await reconcileAcceptedMultipart(chat, tempGuid, newMessage, attachmentGuids, responseAttachments);
+    for (int i = 0; i < responseAttachments.length; i++) {
+      final localGuid = attachmentGuids[i];
+      final confirmed = responseAttachments[i];
+      if (Get.isRegistered<MessagesService>(tag: chat.guid)) {
+        MessagesSvc(chat.guid).notifyAttachmentSendComplete(tempGuid, newMessage.guid!, localGuid, confirmed);
+      }
+      if (!kIsWeb && localGuid != confirmed.guid && localGuid.startsWith('temp')) {
+        try {
+          final oldDir = Directory('${Attachment.baseDirectory}/$localGuid');
+          final newDir = Directory(confirmed.directory);
+          if (oldDir.existsSync() && !newDir.existsSync()) oldDir.renameSync(newDir.path);
+        } catch (ex) {
+          Logger.warn('Failed to move multipart attachment directory $localGuid → ${confirmed.guid}',
+              error: ex, tag: _tag);
+        }
+      }
+      attachmentProgress.removeWhere((progress) => progress.guid == localGuid);
+    }
+    _projectAcceptedMessage(chat, tempGuid, accepted);
+    if (!kIsWeb && tempGuid != newMessage.guid && tempGuid.startsWith('temp')) {
+      try {
+        final oldMessageDir = Directory(join(FilesystemSvc.messagesPath, tempGuid));
+        final newMessageDir = Directory(join(FilesystemSvc.messagesPath, newMessage.guid!));
+        if (oldMessageDir.existsSync() && !newMessageDir.existsSync()) {
+          oldMessageDir.renameSync(newMessageDir.path);
+        }
+      } catch (ex) {
+        Logger.warn('Failed to move multipart message directory $tempGuid → ${newMessage.guid}',
+            error: ex, tag: _tag);
+      }
+    }
   }
 
   @visibleForTesting
@@ -1590,6 +1763,7 @@ class OutgoingMessageHandler {
           error: ex,
           tag: _tag,
         );
+        rethrow;
       }
     }
 
@@ -1628,8 +1802,10 @@ class OutgoingMessageHandler {
       );
     }
 
-    latestCancelToken?.cancel('OutgoingMessageHandler disposed');
-    latestCancelToken = null;
+    for (final token in _multipartCancelTokens.values) {
+      token.cancel('OutgoingMessageHandler disposed');
+    }
+    _multipartCancelTokens.clear();
     _sendProgressTrackers.clear();
 
     while (_queue.isNotEmpty) {

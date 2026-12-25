@@ -3,6 +3,7 @@
 // app's own pills ("Attach recent photo", "Jump to oldest unread") stay, so a
 // row holding one keeps its height and the target must keep it too, or the
 // bubble lands one row low and hops up.
+import 'package:bluebubbles/app/layouts/conversation_view/pages/messages_view.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/messages_view_components.dart';
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/helpers/helpers.dart';
@@ -25,6 +26,12 @@ void main() {
   tearDown(() {
     Get.delete<ConversationViewController>(tag: 'chat');
     GetIt.I.unregister<SettingsService>();
+  });
+
+  test('recent-photo pill is excluded only from the iMessage skin', () {
+    expect(shouldOfferAttachRecentPhoto(Skins.iOS), isFalse);
+    expect(shouldOfferAttachRecentPhoto(Skins.Material), isTrue);
+    expect(shouldOfferAttachRecentPhoto(Skins.Samsung), isTrue);
   });
 
   test('only a visible row that holds an app pill survives a send', () {

@@ -56,9 +56,7 @@ class DownloadProgressContent extends StatelessWidget {
             if (ms.error.value == 0)
               TextButton(
                 style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
-                onPressed: progressValue < 1
-                    ? () => OutgoingMsgHandler.latestCancelToken?.cancel("User cancelled send.")
-                    : null,
+                onPressed: progressValue < 1 ? () => OutgoingMsgHandler.cancelAttachmentSend(ms.guid.value) : null,
                 child: progressValue < 1
                     ? Text("Cancel",
                         style: context.theme.textTheme.bodyLarge!.copyWith(color: context.theme.colorScheme.primary))

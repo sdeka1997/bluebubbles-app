@@ -35,6 +35,9 @@ const olderPageLead = 12;
 /// Whether building the list item at [index] (0 = newest) should start loading the next older page.
 bool needsOlderPage({required int index, required int loaded}) => index >= loaded - olderPageLead;
 
+@visibleForTesting
+bool shouldOfferAttachRecentPhoto(Skins skin) => skin != Skins.iOS;
+
 class MessagesView extends StatefulWidget {
   final MessagesService? customService;
   final ConversationViewController controller;
@@ -125,7 +128,8 @@ class MessagesViewState extends State<MessagesView> with MessagesServiceMixin, T
         );
         if (!mounted) return;
         setState(() {});
-      } else if (e.type == "add-custom-smartreply") {
+      } else if (e.type == "add-custom-smartreply" &&
+          shouldOfferAttachRecentPhoto(SettingsSvc.settings.skin.value)) {
         if (!mounted) return;
         if (e.data != null && internalSmartReplies['attach-recent'] == null) {
           internalSmartReplies['attach-recent'] = _buildReply("Attach recent photo", onTap: () async {

@@ -87,6 +87,7 @@ class SendMessageInterface {
     required String chatGuid,
     required String tempGuid,
     required List<Map<String, dynamic>> parts,
+    List<Map<String, dynamic>> attachments = const [],
     String? effectId,
     String? subject,
     String? selectedMessageGuid,
@@ -98,6 +99,7 @@ class SendMessageInterface {
       'chatGuid': chatGuid,
       'tempGuid': tempGuid,
       'parts': parts,
+      'attachments': attachments,
       'effectId': effectId,
       'subject': subject,
       'selectedMessageGuid': selectedMessageGuid,
@@ -110,6 +112,15 @@ class SendMessageInterface {
     }
     return await GetIt.I<GlobalIsolate>()
         .send<Map<String, dynamic>>(IsolateRequestType.sendMultipartMessage, input: data);
+  }
+
+  static Future<void> cancelMultipartMessage(String tempGuid) async {
+    final data = {'tempGuid': tempGuid};
+    if (isIsolate) {
+      await SendMessageActions.cancelMultipartMessage(data);
+      return;
+    }
+    await GetIt.I<GlobalIsolate>().send<dynamic>(IsolateRequestType.cancelMultipartMessage, input: data);
   }
 
   /// Sends an attachment and returns the decoded server response body.

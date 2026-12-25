@@ -589,15 +589,13 @@ class IncomingMessageHandler {
     var applied = m;
     await applyUpdatedMessageEffects(
       message: m,
-      // Dispatch the state actually accepted by persistence, not a stale echo
-      // rejected by supersedes (which could reintroduce a failure in the UI).
-      persistMessage: () => _replaceMessage(c, existingGuid, existing!, m),
-      // Reload after attachment repairs too, so dispatch cannot restore stale
-      // temporary attachment GUIDs over the post-swap state.
-      persistAttachments: () async {
+      // Parent and every child identity commit together; UI publication waits
+      // until the shared transaction has returned successfully.
+      persistMessage: () async {
         await _replaceAttachments(c, existingGuid, existing!, m, replacementAttachments);
         applied = await MessagingStore.current.messageByGuid(m.guid!) ?? existing!;
       },
+      persistAttachments: () async {},
       refreshGroupPhotoIcon: () async => _updateGroupPhotoIcon(c, m),
       dispatchTranscript: () async {
         // Silent state never enters an active transcript. Visible updates keep
@@ -698,6 +696,15 @@ class IncomingMessageHandler {
   /// If the real attachment GUID is already in the DB (because two delivery
   /// paths raced — e.g. HTTP response and socket both arrived), the existing
   /// real record is updated in place and the stale temp record is deleted.
+  @visibleForTesting
+  Future<void> debugReplaceAttachments(
+    Chat chat,
+    String existingGuid,
+    Message existing,
+    Message replacement,
+    List<Attachment?> replacementAttachments,
+  ) => _replaceAttachments(chat, existingGuid, existing, replacement, replacementAttachments);
+
   Future<void> _replaceAttachments(
     Chat chat,
     String existingGuid,
@@ -705,76 +712,50 @@ class IncomingMessageHandler {
     Message replacement,
     List<Attachment?> replacementAttachments,
   ) async {
+    final oldGuids = <String>[];
+    final confirmed = <Attachment>[];
     for (int i = 0; i < replacementAttachments.length; i++) {
-      final newAttachment = replacementAttachments[i];
-      if (newAttachment == null) continue;
-
-      // Resolve which local GUID currently owns this attachment slot.
-      final String attachmentExistingGuid;
-      if (existingGuid.startsWith('temp-')) {
-        attachmentExistingGuid = existingGuid;
+      final attachment = replacementAttachments[i];
+      if (attachment == null) continue;
+      final String oldGuid;
+      if (existingGuid.startsWith('temp-') && existing.dbAttachments.length <= 1) {
+        oldGuid = existingGuid;
       } else if (existing.dbAttachments.isNotEmpty && i < existing.dbAttachments.length) {
-        attachmentExistingGuid = existing.dbAttachments[i].guid ?? existingGuid;
+        oldGuid = existing.dbAttachments[i].guid ?? existingGuid;
       } else {
-        attachmentExistingGuid = existingGuid;
+        oldGuid = existingGuid;
       }
-
-      try {
-        // Parallel-delivery check: if the real GUID is already in the DB
-        // (HTTP response saved it while socket event was in-flight), update
-        // that record and clean up the stale temp attachment.
-        final alreadyPresent = await Attachment.findOneAsync(newAttachment.guid!);
-        if (alreadyPresent != null) {
-          await Attachment.replaceAttachmentAsync(newAttachment.guid, newAttachment);
-
-          // Delete the stale temp record if it's distinct from the real one.
-          if (attachmentExistingGuid != newAttachment.guid) {
-            final staleTemp = await Attachment.findOneAsync(attachmentExistingGuid);
-            if (staleTemp != null) await Attachment.deleteAsync(staleTemp.guid!);
-          }
-        } else {
-          // Normal path: rename the temp attachment to the real GUID.
-          await Attachment.replaceAttachmentAsync(attachmentExistingGuid, newAttachment);
-
-          // Rename the AttachmentState so UI listeners get the real GUID.
-          if (attachmentExistingGuid != newAttachment.guid && Get.isRegistered<MessagesService>(tag: chat.guid)) {
-            // Complete the attachment state at the temp key WITHOUT renaming the
-            // map key.  The widget finds the state via part.attachments.first.guid
-            // (always the temp GUID) so it must remain discoverable while its Obx
-            // is live.  _syncAttachmentStates promotes the key to the real GUID
-            // once updateMessage updates the message struct.
-            MessagesSvc(
-              chat.guid,
-            ).notifyAttachmentSendComplete(existingGuid, replacement.guid!, attachmentExistingGuid, newAttachment);
-          }
-        }
-        // MessagesService is notified once by _dispatchUpdatedMessage after all
-        // attachments are processed — calling it per-attachment would cause N
-        // unnecessary intermediate redraws.
-      } catch (ex, st) {
-        Logger.warn(
-          '[_replaceAttachments] failed: $attachmentExistingGuid → ${newAttachment.guid}',
-          error: ex,
-          trace: st,
-          tag: _tag,
-        );
-      }
+      oldGuids.add(oldGuid);
+      confirmed.add(attachment);
     }
 
-    // After all DB swaps complete, notify MessagesService so the MessageState
-    // for this message gets the updated attachment list (real GUIDs replacing temp ones).
-    if (replacementAttachments.isNotEmpty && Get.isRegistered<MessagesService>(tag: chat.guid)) {
-      // Re-fetch from DB so the attachment relations reflect the post-swap state.
-      final freshMessage = await MessagingStore.current.messageByGuid(replacement.guid!);
-      if (freshMessage != null) {
-        MessagesSvc(
-          chat.guid,
-        ).updateMessage(freshMessage, oldGuid: existingGuid != freshMessage.guid ? existingGuid : null);
-      } else {
-        Logger.warn(
-          '[_replaceAttachments] could not reload message ${replacement.guid} from DB for MessagesService update',
-          tag: _tag,
-        );
+    final promotesParentIdentity = existingGuid != replacement.guid;
+    if (promotesParentIdentity &&
+        existing.dbAttachments.length > 1 &&
+        confirmed.length != existing.dbAttachments.length) {
+      throw StateError(
+        'Multipart confirmation contained ${confirmed.length} attachments; '
+        'expected ${existing.dbAttachments.length}.',
+      );
+    }
+    if (confirmed.isEmpty) {
+      await reconcileAcceptedMessage(chat, existingGuid, replacement);
+      return;
+    }
+    await reconcileAcceptedMultipart(chat, existingGuid, replacement, oldGuids, confirmed);
+
+    // Durable state is complete. Publish child completion only after commit;
+    // _processUpdatedMessage publishes the freshly reloaded parent exactly once.
+    if (confirmed.isNotEmpty && Get.isRegistered<MessagesService>(tag: chat.guid)) {
+      for (int i = 0; i < confirmed.length; i++) {
+        if (oldGuids[i] != confirmed[i].guid) {
+          MessagesSvc(chat.guid).notifyAttachmentSendComplete(
+            existingGuid,
+            replacement.guid!,
+            oldGuids[i],
+            confirmed[i],
+          );
+        }
       }
     }
   }

@@ -126,6 +126,7 @@ class IsolateActons {
     IsolateRequestType.sendTextMessage: SendMessageActions.sendTextMessage,
     IsolateRequestType.sendTapback: SendMessageActions.sendTapback,
     IsolateRequestType.sendMultipartMessage: SendMessageActions.sendMultipartMessage,
+    IsolateRequestType.cancelMultipartMessage: SendMessageActions.cancelMultipartMessage,
     IsolateRequestType.sendAttachmentMessage: SendMessageActions.sendAttachmentMessage,
 
     // CustomGroup

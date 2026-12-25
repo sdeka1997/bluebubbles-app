@@ -333,5 +333,220 @@ void main() {
       expect(callback!.sendStatus, MessageSendStatus.unknown);
       expect((await fixture().store.messageByGuid('real-ui'))!.isSent, isNull);
     });
+    test('multipart acceptance rolls back parent and first child when second child replacement fails', () async {
+      final chat = await fixture().chat('iMessage;-;multipart-rollback-child');
+      final parent = await fixture().message('temp-multipart-parent', chat, t0);
+      await fixture().attachment('temp-multipart-part-0', parent);
+      await fixture().attachment('temp-multipart-part-1', parent);
+      await fixture().db.write((tx) => tx.execute('''
+        CREATE TRIGGER fail_second_multipart_child BEFORE UPDATE OF guid ON attachments
+        WHEN OLD.guid = 'temp-multipart-part-1'
+        BEGIN SELECT RAISE(ABORT, 'forced second child failure'); END
+      '''));
+
+      await expectLater(
+        reconcileAcceptedMultipart(
+          chat,
+          'temp-multipart-parent',
+          Message(guid: 'real-multipart-parent', dateCreated: ms(t0), isFromMe: true),
+          const ['temp-multipart-part-0', 'temp-multipart-part-1'],
+          [Attachment(guid: 'real-multipart-part-0'), Attachment(guid: 'real-multipart-part-1')],
+        ),
+        throwsA(anything),
+      );
+
+      expect(await fixture().store.messageByGuid('temp-multipart-parent'), isNotNull);
+      expect(await fixture().store.messageByGuid('real-multipart-parent'), isNull);
+      expect(await fixture().store.findAttachmentId('temp-multipart-part-0'), isNotNull);
+      expect(await fixture().store.findAttachmentId('temp-multipart-part-1'), isNotNull);
+      expect(await fixture().store.findAttachmentId('real-multipart-part-0'), isNull);
+      expect(await fixture().store.findAttachmentId('real-multipart-part-1'), isNull);
+    });
+    test('multipart acceptance leaves every child temporary when parent replacement fails', () async {
+      final chat = await fixture().chat('iMessage;-;multipart-rollback-parent');
+      final parent = await fixture().message('temp-multipart-parent-fail', chat, t0);
+      await fixture().attachment('temp-multipart-parent-fail-part-0', parent);
+      await fixture().attachment('temp-multipart-parent-fail-part-1', parent);
+      await fixture().db.write((tx) => tx.execute('''
+        CREATE TRIGGER fail_multipart_parent BEFORE UPDATE OF guid ON messages
+        WHEN OLD.guid = 'temp-multipart-parent-fail'
+        BEGIN SELECT RAISE(ABORT, 'forced parent failure'); END
+      '''));
+
+      await expectLater(
+        reconcileAcceptedMultipart(
+          chat,
+          'temp-multipart-parent-fail',
+          Message(guid: 'real-multipart-parent-fail', dateCreated: ms(t0), isFromMe: true),
+          const ['temp-multipart-parent-fail-part-0', 'temp-multipart-parent-fail-part-1'],
+          [Attachment(guid: 'real-multipart-parent-fail-part-0'), Attachment(guid: 'real-multipart-parent-fail-part-1')],
+        ),
+        throwsA(anything),
+      );
+
+      expect(await fixture().store.messageByGuid('temp-multipart-parent-fail'), isNotNull);
+      expect(await fixture().store.messageByGuid('real-multipart-parent-fail'), isNull);
+      expect(await fixture().store.findAttachmentId('temp-multipart-parent-fail-part-0'), isNotNull);
+      expect(await fixture().store.findAttachmentId('temp-multipart-parent-fail-part-1'), isNotNull);
+      expect(await fixture().store.findAttachmentId('real-multipart-parent-fail-part-0'), isNull);
+      expect(await fixture().store.findAttachmentId('real-multipart-parent-fail-part-1'), isNull);
+    });
+    test('multipart acceptance rejects duplicate permanent child identities without mutation', () async {
+      final chat = await fixture().chat('iMessage;-;multipart-duplicate-child');
+      final parent = await fixture().message('temp-multipart-duplicate-parent', chat, t0);
+      await fixture().attachment('temp-multipart-duplicate-part-0', parent);
+      await fixture().attachment('temp-multipart-duplicate-part-1', parent);
+
+      await expectLater(
+        reconcileAcceptedMultipart(
+          chat,
+          'temp-multipart-duplicate-parent',
+          Message(guid: 'real-multipart-duplicate-parent', dateCreated: ms(t0), isFromMe: true),
+          const ['temp-multipart-duplicate-part-0', 'temp-multipart-duplicate-part-1'],
+          [Attachment(guid: 'real-duplicate-child'), Attachment(guid: 'real-duplicate-child')],
+        ),
+        throwsA(anything),
+      );
+
+      expect(await fixture().store.messageByGuid('temp-multipart-duplicate-parent'), isNotNull);
+      expect(await fixture().store.messageByGuid('real-multipart-duplicate-parent'), isNull);
+      expect(await fixture().store.findAttachmentId('temp-multipart-duplicate-part-0'), isNotNull);
+      expect(await fixture().store.findAttachmentId('temp-multipart-duplicate-part-1'), isNotNull);
+      expect(await fixture().store.findAttachmentId('real-duplicate-child'), isNull);
+    });
+    test('multipart acceptance rejects a permanent child identity owned by another message', () async {
+      final chat = await fixture().chat('iMessage;-;multipart-owner');
+      final tempParent = await fixture().message('temp-multipart-owner-parent', chat, t0);
+      await fixture().attachment('temp-multipart-owner-part', tempParent);
+      final unrelatedParent = await fixture().message('real-unrelated-parent', chat, t0 + 1);
+      final unrelated = await fixture().attachment('real-colliding-child', unrelatedParent);
+
+      await expectLater(
+        reconcileAcceptedMultipart(
+          chat,
+          tempParent.guid!,
+          Message(guid: 'real-multipart-owner-parent', dateCreated: ms(t0), isFromMe: true),
+          const ['temp-multipart-owner-part'],
+          [Attachment(guid: 'real-colliding-child')],
+        ),
+        throwsA(anything),
+      );
+
+      expect(await fixture().store.messageByGuid(tempParent.guid!), isNotNull);
+      expect(await fixture().store.messageByGuid('real-multipart-owner-parent'), isNull);
+      expect(await fixture().store.findAttachmentId('temp-multipart-owner-part'), isNotNull);
+      final untouched = await fixture().store.attachmentById(unrelated.id!);
+      expect(untouched?.guid, 'real-colliding-child');
+      expect(untouched?.message.targetId, unrelatedParent.id);
+    });
+    test('multipart acceptance allows a socket-won permanent child after temporary rows are gone', () async {
+      final chat = await fixture().chat('iMessage;-;multipart-owner-race');
+      final permanentParent = await fixture().message('real-multipart-owner-race-parent', chat, t0);
+      await fixture().attachment('real-owner-race-child', permanentParent);
+
+      final accepted = await reconcileAcceptedMultipart(
+        chat,
+        'temp-multipart-owner-race-parent',
+        Message(guid: permanentParent.guid, dateCreated: ms(t0), isFromMe: true, isSent: true),
+        const ['temp-multipart-owner-race-part'],
+        [Attachment(guid: 'real-owner-race-child')],
+      );
+
+      expect(accepted.guid, permanentParent.guid);
+      final childId = await fixture().store.findAttachmentId('real-owner-race-child');
+      expect(childId, isNotNull);
+      expect((await fixture().store.attachmentById(childId!))?.message.targetId, permanentParent.id);
+    });
+    for (final invalidGuid in [' ', 'temp-still-local']) {
+      test('multipart acceptance rejects invalid permanent parent identity "$invalidGuid"', () async {
+        final chat = await fixture().chat('iMessage;-;multipart-invalid-parent-$invalidGuid');
+        final parent = await fixture().message('temp-multipart-invalid-parent-$invalidGuid', chat, t0);
+        await fixture().attachment('temp-multipart-invalid-child-$invalidGuid', parent);
+
+        await expectLater(
+          reconcileAcceptedMultipart(
+            chat,
+            parent.guid!,
+            Message(guid: invalidGuid, dateCreated: ms(t0), isFromMe: true),
+            ['temp-multipart-invalid-child-$invalidGuid'],
+            [Attachment(guid: 'real-multipart-invalid-child-$invalidGuid')],
+          ),
+          throwsA(anything),
+        );
+
+        expect(await fixture().store.messageByGuid(parent.guid!), isNotNull);
+        expect(await fixture().store.findAttachmentId('temp-multipart-invalid-child-$invalidGuid'), isNotNull);
+      });
+    }
+    test('multipart acceptance rejects a colliding permanent parent row', () async {
+      final chat = await fixture().chat('iMessage;-;multipart-parent-collision');
+      final tempParent = await fixture().message('temp-multipart-parent-collision', chat, t0);
+      await fixture().attachment('temp-multipart-parent-collision-child', tempParent);
+      final unrelated = await fixture().message('real-multipart-parent-collision', chat, t0 + 1);
+
+      await expectLater(
+        reconcileAcceptedMultipart(
+          chat,
+          tempParent.guid!,
+          Message(guid: unrelated.guid, dateCreated: ms(t0), isFromMe: true),
+          const ['temp-multipart-parent-collision-child'],
+          [Attachment(guid: 'real-multipart-parent-collision-child')],
+        ),
+        throwsA(anything),
+      );
+
+      expect(await fixture().store.messageByGuid(tempParent.guid!), isNotNull);
+      expect((await fixture().store.messageByGuid(unrelated.guid!))?.dateCreated, unrelated.dateCreated);
+      expect(await fixture().store.findAttachmentId('temp-multipart-parent-collision-child'), isNotNull);
+    });
+    test('multipart acceptance rejects a source slot owned by another message', () async {
+      final chat = await fixture().chat('iMessage;-;multipart-source-owner');
+      final tempParent = await fixture().message('temp-multipart-source-owner', chat, t0);
+      final unrelated = await fixture().message('real-multipart-source-unrelated', chat, t0 + 1);
+      final source = await fixture().attachment('temp-multipart-source-slot', unrelated);
+
+      await expectLater(
+        reconcileAcceptedMultipart(
+          chat,
+          tempParent.guid!,
+          Message(guid: 'real-multipart-source-owner', dateCreated: ms(t0), isFromMe: true),
+          [source.guid!],
+          [Attachment(guid: 'real-multipart-source-child')],
+        ),
+        throwsA(anything),
+      );
+
+      expect(await fixture().store.messageByGuid(tempParent.guid!), isNotNull);
+      expect((await fixture().store.attachmentById(source.id!))?.message.targetId, unrelated.id);
+      expect(await fixture().store.findAttachmentId('real-multipart-source-child'), isNull);
+    });
+    test('multipart acceptance never treats a permanent source parent as a temporary alias', () async {
+      final chat = await fixture().chat('iMessage;-;multipart-permanent-source');
+      final source = await fixture().message('real-multipart-source-parent', chat, t0, edit: (message) {
+        message.isFromMe = true;
+        message.text = 'same outgoing body';
+      });
+      await fixture().attachment('real-multipart-source-parent-child', source);
+      final destination = await fixture().message('real-multipart-destination-parent', chat, t0, edit: (message) {
+        message.isFromMe = true;
+        message.text = 'same outgoing body';
+      });
+
+      await expectLater(
+        reconcileAcceptedMultipart(
+          chat,
+          source.guid!,
+          Message(guid: destination.guid, dateCreated: ms(t0), isFromMe: true),
+          const ['real-multipart-source-parent-child'],
+          [Attachment(guid: 'real-multipart-destination-child')],
+        ),
+        throwsA(anything),
+      );
+
+      expect(await fixture().store.messageByGuid(source.guid!), isNotNull);
+      expect(await fixture().store.messageByGuid(destination.guid!), isNotNull);
+      expect(await fixture().store.findAttachmentId('real-multipart-source-parent-child'), isNotNull);
+      expect(await fixture().store.findAttachmentId('real-multipart-destination-child'), isNull);
+    });
   });
 }
