@@ -1,5 +1,6 @@
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/database/store/messaging_store.dart';
+import 'package:bluebubbles/helpers/types/classes/chat_service_type.dart';
 import 'package:bluebubbles/utils/logger/logger.dart';
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
@@ -33,15 +34,32 @@ class SendTargetResolver {
     }
   }
 
-  /// The 1:1 iMessage chat for [address], before the Mac has made it.
-  @visibleForTesting
-  static Chat newIMessageChat(String address) => Chat.fromMap({
-    'guid': 'iMessage;-;$address',
-    'chatIdentifier': address,
-    'serviceName': 'iMessage',
-    'style': 45,
-    'participants': [
-      {'address': address},
-    ],
-  });
+  /// A provisional 1:1 chat for [address], before the Mac has made it.
+  static Chat newDirectChat(String address, ChatServiceType service) {
+    final method = service.method;
+    return Chat.fromMap({
+      'guid': '$method;-;$address',
+      'chatIdentifier': address,
+      'serviceName': method,
+      'style': 45,
+      'participants': [
+        {'address': address, 'service': method},
+      ],
+    });
+  }
+
+  /// A provisional group for an intentional attachment-only first send.
+  static Chat newGroupChat(List<String> addresses, ChatServiceType service) {
+    if (addresses.length < 2) throw ArgumentError.value(addresses, 'addresses', 'A group needs at least two recipients');
+    final method = service.method;
+    return Chat.fromMap({
+      'guid': 'new-group;-;${addresses.join('|')}',
+      'chatIdentifier': addresses.join('|'),
+      'serviceName': method,
+      'style': 43,
+      'participants': [
+        for (final address in addresses) {'address': address, 'service': method},
+      ],
+    });
+  }
 }

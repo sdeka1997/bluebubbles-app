@@ -1,5 +1,7 @@
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/services/backend/interfaces/send_message_interface.dart';
+import 'package:bluebubbles/services/backend/send_target_resolver.dart';
+import 'package:bluebubbles/helpers/types/classes/chat_service_type.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 Map<String, dynamic> handle(String address) => {'address': address};
@@ -27,6 +29,19 @@ void main() {
     });
 
     expect(SendMessageInterface.chatLookup(chat), {'groupId': 'A1B2C3', 'service': 'iMessage'});
+  });
+
+  test('an intentional provisional group sends recipients and an explicit creation flag', () {
+    final chat = SendTargetResolver.newGroupChat(
+      ['+155****1111', 'a@example.com'],
+      ChatServiceType.iMessage,
+    );
+
+    expect(SendMessageInterface.chatLookup(chat), {
+      'participants': ['+155****1111', 'a@example.com'],
+      'service': 'iMessage',
+      'createGroup': true,
+    });
   });
 
   test('a merged iMessage/SMS DM sends its one participant once', () {

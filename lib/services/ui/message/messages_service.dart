@@ -1135,141 +1135,78 @@ class MessagesService extends GetxController {
 
   // ========== End Delivered Indicator Recomputation ==========
 
-  /// Generates new temp GUID, clears error state, and updates both DB and MessageState
+  /// Creates a new logical send attempt without mutating the failed Apple row.
+  @visibleForTesting
+  static Message newRetryAttempt(Message failed, {DateTime? now}) {
+    final retry = Message.fromMap(failed.toMap());
+    retry.id = null;
+    retry.originalROWID = null;
+    retry.guid = null;
+    retry.generateTempGuid();
+    retry.error = 0;
+    retry.errorMessage = null;
+    final metadata = Map<String, dynamic>.from(retry.metadata ?? const {});
+    metadata.remove('attachmentBatch');
+    retry.metadata = metadata.isEmpty ? null : metadata;
+    retry.isSent = false;
+    retry.dateCreated = now ?? DateTime.now();
+    retry.dateDelivered = null;
+    retry.dateRead = null;
+    return retry;
+  }
+
+  /// Preserves the failed Apple-correlated row and queues a distinct retry attempt.
   Future<void> retryFailedMessage(Message message, {String? oldGuid}) async {
-    final guidToDelete = oldGuid ?? message.guid!;
-
-    // Generate new temp GUID for retry
-    message.generateTempGuid();
-
-    // Clear error and delivery status
-    message.error = 0;
-    message.errorMessage = null;
-    message.dateCreated = DateTime.now();
-    message.dateDelivered = null;
-    message.dateRead = null;
-
-    // Delete old errored message from DB and save with new temp GUID
-    await Message.delete(guidToDelete);
-    message.id = null;
-    await message.saveAsync(chat: chat);
-
-    // Update struct using the proper map API (struct.messages returns a copy, not the backing map)
-    struct.removeMessage(guidToDelete);
-    struct.addMessages([message]);
-
-    // Always update the UI entry in-place first so error decorations are
-    // immediately cleared, regardless of position.  updateFunc swaps the old
-    // guid entry in _messages for the new temp message object at the same
-    // list index.
-    updateFunc(message, oldGuid: guidToDelete);
-
-    // For non-last messages the date is now newer than the surrounding entries,
-    // so remove the freshly-placed entry and re-insert it at the sorted
-    // position.  removeFunc works correctly after updateFunc because the new
-    // guid is now present in _messages.
-    if (messagesRef.isNotEmpty && messagesRef.last.guid != guidToDelete) {
-      removeFunc(message);
-      newFunc(message);
+    final retry = newRetryAttempt(message);
+    final originalAttachments = message.dbAttachments.whereType<Attachment>().toList(growable: false);
+    final retryAttachments = <Attachment>[];
+    for (final original in originalAttachments) {
+      final bytes = await File(original.path).readAsBytes();
+      final attachment = Attachment.fromMap(original.toMap());
+      attachment.id = null;
+      attachment.originalROWID = null;
+      attachment.guid = retry.guid;
+      attachment.bytes = bytes;
+      final metadata = Map<String, dynamic>.from(attachment.metadata ?? const {});
+      metadata.remove('source_path');
+      attachment.metadata = metadata.isEmpty ? null : metadata;
+      retryAttachments.add(attachment);
     }
 
-    // Re-key the existing MessageState under the new temp GUID instead of
-    // discarding it.  Attachment widgets capture a direct reference to their
-    // MessageState in initState() via MessageStateScope.readStateOnce() and
-    // never re-resolve it; keeping the same object in memory means that
-    // existing Obx subscriptions on AttachmentState react to the in-place
-    // resetForRetryInternal() call below and immediately show upload progress.
-    // If no prior state exists (e.g. user navigated away during error), fall
-    // back to creating a fresh one as before.
-    final existingState = messageStates.remove(guidToDelete);
-    final MessageState messageState;
-    if (existingState != null) {
-      messageStates[message.guid!] = existingState;
-      messageState = existingState;
-    } else {
-      messageState = getOrCreateMessageState(message.guid!);
-    }
-    messageState.updateErrorInternal(0);
-    messageState.updateErrorMessageInternal(null);
-    messageState.updateDateCreatedInternal(message.dateCreated);
-    messageState.updateDateDeliveredInternal(null);
-    messageState.updateDateReadInternal(null);
+    await retry.saveAsync(chat: chat);
+    struct.addMessages([retry]);
+    final retryState = getOrCreateMessageState(retry.guid!);
+    newFunc(retry);
 
-    // Clear notification
     await NotificationsSvc.clearFailedToSend(chat.id!);
 
-    // Reload attachment bytes and synchronise the attachment GUID with the
-    // new message GUID so that:
-    //   (a) the server's socket echo carries a tempGuid that exists in the DB
-    //       (preventing a spurious duplicate message in the list), and
-    //   (b) the attachment progress / state map keys stay consistent across
-    //       prepAttachment → sendAttachment → onSuccess/onError.
-    // The attachment.guid == message.guid invariant is established in
-    // send_animation.dart for initial sends; we must restore it on retry.
-    for (Attachment? a in message.dbAttachments) {
-      if (a == null) continue;
-      final oldAttGuid = a.guid!;
+    for (final attachment in retryAttachments) {
+      retry.dbAttachments.add(attachment);
+      await attachment.saveAsync(retry);
 
-      // Read bytes while the file is still at the old (pre-rename) path.
-      a.bytes = await File(a.path).readAsBytes();
-
-      // Move the attachment directory so the file is immediately accessible
-      // at the new guid-based path.  This lets _restoreInFlightAttachmentStates
-      // populate uploadPreviewFile even before prepAttachment runs.
-      if (!kIsWeb) {
-        final oldDir = Directory("${Attachment.baseDirectory}/$oldAttGuid");
-        final newDir = Directory("${Attachment.baseDirectory}/${message.guid}");
-        if (oldDir.existsSync() && !newDir.existsSync()) {
-          oldDir.renameSync(newDir.path);
-        }
-      }
-
-      // Sync attachment GUID with the new temp message GUID.
-      a.guid = message.guid;
-
-      // Persist the updated GUID to DB immediately (in-place update via
-      // existing ObjectBox ID).  Without this there is a window between
-      // retryFailedMessage returning and prepAttachment's c.addMessage call
-      // where message.dbAttachments is empty, causing _restoreInFlightAttachmentStates
-      // to skip the message on re-entry and the progress overlay to never show.
-      await a.saveAsync(message);
-
-      // Pre-register in attachmentProgress so _restoreInFlightAttachmentStates
-      // finds the entry the moment the user re-enters, even before prepAttachment
-      // runs its own add.  prepAttachment will add a second entry for the same
-      // guid; both are cleaned up together by the removeWhere in onSuccess/onError.
-      if (!OutgoingMsgHandler.attachmentProgress.any((e) => e.guid == message.guid)) {
-        OutgoingMsgHandler.attachmentProgress.add(AttachmentUploadProgress(message.guid!, 0.0.obs));
-      }
-
-      // Reset the existing AttachmentState in-place (re-key + uploading transition)
-      // so the widget's Obx sees isSending=true without needing a full rebuild.
-      final attState = messageState.attachmentStates.remove(oldAttGuid);
-      if (attState != null) {
-        attState.resetForRetryInternal(message.guid!);
-        messageState.attachmentStates[message.guid!] = attState;
+      if (!OutgoingMsgHandler.attachmentProgress.any((entry) => entry.guid == retry.guid)) {
+        OutgoingMsgHandler.attachmentProgress.add(AttachmentUploadProgress(retry.guid!, 0.0.obs));
       }
     }
 
-    // Queue for sending (message already in UI, just updated)
-    if (message.dbAttachments.isNotEmpty) {
+    if (retryAttachments.isNotEmpty) {
       OutgoingMsgHandler.queue(
         OutgoingAttachment(
           chat: chat,
-          message: message,
-          attachment: message.dbAttachments.first,
-          isAudioMessage: message.itemType == 5,
+          message: retry,
+          attachment: retryAttachments.first,
+          isAudioMessage: retry.itemType == 5,
           isRetry: true,
         ),
       );
     } else {
-      OutgoingMsgHandler.queue(OutgoingMessage(chat: chat, message: message, isRetry: true));
+      OutgoingMsgHandler.queue(OutgoingMessage(chat: chat, message: retry, isRetry: true));
     }
 
-    // The retried message always gets dateCreated = now, making it the newest
-    // message in the chat regardless of what was previously the latest.
-    // Always update the chat's latest message, subtitle, and sort position.
-    ChatsSvc.updateChatLatestMessage(tag, message);
+    // Keep both MessageStates: the failed attempt remains truthful, while the
+    // new temporary attempt owns its own progress and eventual confirmation.
+    messageStates[retry.guid!] = retryState;
+    ChatsSvc.updateChatLatestMessage(tag, retry);
   }
 
   bool canRemoveLocalOrphan(String guid) {

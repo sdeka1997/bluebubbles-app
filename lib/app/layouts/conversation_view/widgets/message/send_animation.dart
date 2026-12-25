@@ -97,6 +97,7 @@ class _SendAnimationState extends CustomState<SendAnimation, SendData, Conversat
       }
     }
 
+    final attachmentBatchId = attachments.length > 1 ? 'batch-${randomString(12)}' : null;
     for (int i = 0; i < attachments.length; i++) {
       final file = attachments[i];
       final attachment = Attachment(
@@ -122,6 +123,15 @@ class _SendAnimationState extends CustomState<SendAnimation, SendData, Conversat
         threadOriginatorGuid: i == 0 ? data.replyGuid : null,
         threadOriginatorPart: i == 0 ? "${data.replyPart ?? 0}:0:0" : null,
         expressiveSendStyleId: data.effectId,
+        metadata: attachmentBatchId == null
+            ? null
+            : {
+                'attachmentBatch': {
+                  'id': attachmentBatchId,
+                  'index': i,
+                  'count': attachments.length,
+                },
+              },
       );
       message.generateTempGuid();
       attachment.guid = message.guid;

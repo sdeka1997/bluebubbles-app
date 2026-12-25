@@ -10,6 +10,7 @@ import 'package:bluebubbles/database/store/messaging_store.dart';
 import 'package:bluebubbles/helpers/helpers.dart';
 import 'package:bluebubbles/services/services.dart';
 import 'package:bluebubbles/services/backend/interfaces/sync_interface.dart';
+import 'package:bluebubbles/services/backend/send_target_resolver.dart';
 import 'package:bluebubbles/services/ui/chat/send_data.dart';
 import 'package:bluebubbles/utils/logger/logger.dart';
 import 'package:bluebubbles/utils/string_utils.dart';
@@ -65,6 +66,42 @@ class ChatCreatorController extends StatefulController {
   /// first match — a folded service twin can be the only thread left.
   static Chat? preferredMatch(Iterable<Chat> matches, ChatServiceType service) =>
       matches.where((c) => c.isIMessage == service.isIMessageService).firstOrNull ?? matches.firstOrNull;
+
+  static bool hasNewChatContent({required String text, required int attachmentCount}) =>
+      text.trim().isNotEmpty || attachmentCount > 0;
+
+  static bool shouldUseProvisionalTarget({
+    required String text,
+    required int attachmentCount,
+    required int recipientCount,
+  }) =>
+      text.trim().isEmpty && attachmentCount > 0 && recipientCount > 0;
+
+  static bool canCreateProvisionalGroup({
+    required int recipientCount,
+    required bool privateApiEnabled,
+  }) =>
+      recipientCount <= 1 || privateApiEnabled;
+
+  static SendData? pendingSendAfterNewChat({
+    required String text,
+    required List<PlatformFile> attachments,
+    required bool textSentWithCreation,
+    String? replyGuid,
+    int? replyPart,
+    String? effectId,
+  }) {
+    final pendingText = textSentWithCreation ? '' : text;
+    if (pendingText.isEmpty && attachments.isEmpty) return null;
+    return SendData(
+      attachments: attachments,
+      text: pendingText,
+      subject: '',
+      replyGuid: replyGuid,
+      replyPart: replyPart,
+      effectId: effectId,
+    );
+  }
 
   @override
   void onInit() {
@@ -477,6 +514,39 @@ class ChatCreatorController extends StatefulController {
     // fast path fires and avoids an HTTP round-trip for the very first message.
     List<Message> syncedMessages = [];
 
+    if (resolvedChat == null) {
+      final draftText = textController.text.trim();
+      final draftAttachmentCount = activeController.value?.pickedAttachments.length ?? initialAttachments.length;
+      if (!hasNewChatContent(text: draftText, attachmentCount: draftAttachmentCount)) {
+        showSnackbar('Error', 'A message or attachment is required to start a new conversation',
+            type: SnackbarType.error);
+        return;
+      }
+      if (shouldUseProvisionalTarget(
+        text: draftText,
+        attachmentCount: draftAttachmentCount,
+        recipientCount: selectedContacts.length,
+      )) {
+        final addresses = selectedContacts
+            .map((contact) => contact.address.isEmail ? contact.address : cleansePhoneNumber(contact.address))
+            .toList();
+        if (!canCreateProvisionalGroup(
+          recipientCount: addresses.length,
+          privateApiEnabled: SettingsSvc.settings.enablePrivateAPI.value,
+        )) {
+          showSnackbar(
+            'Private API required',
+            'Private API must be enabled to start a group with an attachment only',
+            type: SnackbarType.error,
+          );
+          return;
+        }
+        resolvedChat = addresses.length == 1
+            ? SendTargetResolver.newDirectChat(addresses.single, selectedService.value)
+            : SendTargetResolver.newGroupChat(addresses, selectedService.value);
+      }
+    }
+
     // ------------------------------------------------------------------
     // Step 1: If we have a local chat, use it directly — no server check.
     // ------------------------------------------------------------------
@@ -636,24 +706,16 @@ class ChatCreatorController extends StatefulController {
     final activeCVC = activeController.value!;
     final chat = resolvedChat;
 
-    // Only send a message when there is actual content to send. When the user
-    // taps the send button from the chat creator with an existing chat but no
-    // text/attachments (i.e. "open conversation" intent), skip the send step.
-    final hasContent = capturedText.isNotEmpty || capturedAttachments.isNotEmpty;
-
-    // Pre-queue the send so _SendAnimationState fires it as soon as it wires up
-    // sendFunc — after the ConversationView frame builds and MessagesView has
-    // initialized its handlers. Only set when there is actual content to send,
-    // and when the message was not already sent as part of new chat creation.
-    if (hasContent && !messageSentWithChat) {
-      activeCVC.pendingSend = SendData(
-        attachments: capturedAttachments,
-        text: capturedText,
-        subject: '',
-        replyGuid: activeCVC.replyToMessage?.message.threadOriginatorGuid ?? activeCVC.replyToMessage?.message.guid,
-        replyPart: activeCVC.replyToMessage?.partIndex,
-        effectId: effectId,
-      );
+    final pendingSend = pendingSendAfterNewChat(
+      text: capturedText,
+      attachments: capturedAttachments,
+      textSentWithCreation: messageSentWithChat,
+      replyGuid: activeCVC.replyToMessage?.message.threadOriginatorGuid ?? activeCVC.replyToMessage?.message.guid,
+      replyPart: activeCVC.replyToMessage?.partIndex,
+      effectId: effectId,
+    );
+    if (pendingSend != null) {
+      activeCVC.pendingSend = pendingSend;
       activeCVC.replyToMessage = null;
     }
 

@@ -42,6 +42,7 @@ class MessageHolder extends StatefulWidget {
     this.olderTransportMessage,
     this.startsHistory = false,
     this.replyPart,
+    this.attachmentBatch = const [],
   }) : ms = MessagesSvc(cvController.chat.guid).getOrCreateState(message);
 
   final MessageState ms;
@@ -54,6 +55,27 @@ class MessageHolder extends StatefulWidget {
   final Message? olderTransportMessage;
   final bool startsHistory;
   final int? replyPart;
+  final List<Attachment> attachmentBatch;
+
+  @visibleForTesting
+  static List<MessagePart> applyAttachmentBatch(List<MessagePart> parts, List<Attachment> attachments) {
+    if (attachments.length < 2) return parts;
+    final media = parts.where((part) => part.isMediaOnlyPart).toList();
+    if (media.isEmpty) return parts;
+    final source = media.last;
+    return [
+      MessagePart(
+        attachments: List<Attachment>.unmodifiable(attachments),
+        part: source.part,
+        shouldRedact: source.shouldRedact,
+        mentions: const [],
+        edits: const [],
+        isUnsent: source.isUnsent,
+        attachmentPartIndices: List<int>.generate(attachments.length, (index) => index),
+      ),
+      ...parts.where((part) => !part.isMediaOnlyPart),
+    ]..sort((a, b) => a.part.compareTo(b.part));
+  }
 
   @override
   State<StatefulWidget> createState() => _MessageHolderState();
@@ -233,7 +255,8 @@ class _MessageHolderState extends State<MessageHolder> with ThemeHelpers {
         final rawMessageParts = widget.isReplyThread && widget.replyPart != null
             ? [controller.parts[widget.replyPart!]]
             : controller.parts.toList();
-        final messageParts = _collapseImageGalleryParts(rawMessageParts);
+        final presentedParts = MessageHolder.applyAttachmentBatch(rawMessageParts, widget.attachmentBatch);
+        final messageParts = _collapseImageGalleryParts(presentedParts);
 
         // Grow per-part arrays so replyOffsets[index] and keys[index] are
         // always safe to access, even when parts are added after initState.

@@ -174,4 +174,25 @@ void main() {
 
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets('selected attachments keep one ordered batch identity', (tester) async {
+    final c = makeController();
+    await tester.pumpWidget(app(c));
+    final files = [
+      PlatformFile(name: 'one.jpg', size: 1, path: '/one.jpg'),
+      PlatformFile(name: 'two.jpg', size: 1, path: '/two.jpg'),
+      PlatformFile(name: 'three.jpg', size: 1, path: '/three.jpg'),
+    ];
+
+    await c.send(SendData(attachments: files, text: '', subject: ''));
+
+    final queued = outgoing.queued.cast<OutgoingAttachment>();
+    expect(queued.map((item) => item.attachment.transferName), ['one.jpg', 'two.jpg', 'three.jpg']);
+    final batches = queued.map((item) => item.message.metadata!['attachmentBatch'] as Map).toList();
+    expect(batches.map((batch) => batch['id']).toSet(), hasLength(1));
+    expect(batches.map((batch) => batch['index']), [0, 1, 2]);
+    expect(batches.map((batch) => batch['count']), [3, 3, 3]);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 }

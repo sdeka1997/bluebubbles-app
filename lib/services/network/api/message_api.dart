@@ -255,11 +255,8 @@ class MessageApi {
 
       final privateSends =
           SettingsSvc.settings.enablePrivateAPI.value && SettingsSvc.settings.privateAPIAttachmentSend.value;
-      if (!privateSends && method == 'private-api' && selectedMessageGuid != null) {
-        formData.fields.add(MapEntry("selectedMessageGuid", selectedMessageGuid));
-        if (partIndex != null) formData.fields.add(MapEntry("partIndex", partIndex.toString()));
-      }
-      if (privateSends) {
+      final usesPrivateApi = privateSends || method == 'private-api';
+      if (usesPrivateApi) {
         Map<String, dynamic> papiData = {
           "effectId": effectId,
           "subject": subject,
@@ -268,6 +265,7 @@ class MessageApi {
           "isAudioMessage": isAudioMessage,
           "groupId": chatLookup?["groupId"],
           "service": chatLookup?["service"],
+          "createGroup": chatLookup?["createGroup"] == true ? true : null,
         };
 
         papiData.removeWhere((key, value) => value == null);

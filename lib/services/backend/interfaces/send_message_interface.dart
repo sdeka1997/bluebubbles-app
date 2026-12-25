@@ -11,15 +11,17 @@ import 'package:get_it/get_it.dart';
 /// in-flight sends survive the app being backgrounded.  When already running
 /// inside the isolate, calls the action directly.
 class SendMessageInterface {
-  /// Hints that let the server find [chat] when the Mac doesn't know its GUID (e.g. after
-  /// a new Mac or a chat.db reset): the Messages group id, the service and, for 1:1 chats
-  /// only, the participant's address.
+  /// Hints that let the server find [chat] when the Mac doesn't know its GUID.
+  /// An intentional provisional group is the only multi-participant target that
+  /// may ask the helper to create a group.
   static Map<String, dynamic> chatLookup(Chat chat) {
     final addresses = Chat.peopleIn(chat.handles.isEmpty ? chat.participants : chat.handles).map((h) => h.address).toList();
+    final createGroup = chat.guid.startsWith('new-group;-;') && addresses.length > 1;
     return {
       if (chat.groupId?.isNotEmpty ?? false) 'groupId': chat.groupId,
-      if (chat.guid.contains(';-;') && addresses.length == 1) 'participants': addresses,
+      if ((chat.guid.contains(';-;') && addresses.length == 1) || createGroup) 'participants': addresses,
       'service': chat.service.method,
+      if (createGroup) 'createGroup': true,
     };
   }
 

@@ -947,12 +947,18 @@ class OutgoingMessageHandler {
   /// - the user has it globally enabled AND the per-type setting is on, OR
   /// - the message uses a feature only pAPI supports (subject, thread
   ///   originator, or expressive effect).
-  String _resolveMethod(Message m, {bool forAttachment = false}) {
+  String _resolveMethod(Message m, {bool forAttachment = false, Chat? chat}) {
     final papiEnabled = SettingsSvc.settings.enablePrivateAPI.value;
+    final provisionalGroupAttachment =
+        forAttachment && chat != null && chat.guid.startsWith('new-group;-;');
+    if (provisionalGroupAttachment && !papiEnabled) {
+      throw StateError('Private API is required to send the first attachment to a new group');
+    }
     final papiSend = forAttachment
         ? SettingsSvc.settings.privateAPIAttachmentSend.value
         : SettingsSvc.settings.privateAPISend.value;
-    if ((papiEnabled && papiSend) ||
+    if (provisionalGroupAttachment ||
+        (papiEnabled && papiSend) ||
         (m.subject?.isNotEmpty ?? false) ||
         m.threadOriginatorGuid != null ||
         m.expressiveSendStyleId != null) {
@@ -960,6 +966,10 @@ class OutgoingMessageHandler {
     }
     return 'apple-script';
   }
+
+  @visibleForTesting
+  String debugResolveMethod(Message message, {bool forAttachment = false, Chat? chat}) =>
+      _resolveMethod(message, forAttachment: forAttachment, chat: chat);
 
   /// Sends a text message (or a reaction/tapback) to [c].
   Future<void> sendMessage(Chat c, Message m, Message? selected, String? r) => _sendMessage(c, m, selected, r);
@@ -1218,7 +1228,7 @@ class OutgoingMessageHandler {
           filePath: attachment.path,
           fileName: attachment.transferName!,
           fileSize: attachment.totalBytes ?? 0,
-          method: _resolveMethod(m, forAttachment: true),
+          method: _resolveMethod(m, forAttachment: true, chat: t),
           selectedMessageGuid: m.threadOriginatorGuid,
           effectId: m.expressiveSendStyleId,
           partIndex: int.tryParse(m.threadOriginatorPart?.split(':').firstOrNull ?? ''),
