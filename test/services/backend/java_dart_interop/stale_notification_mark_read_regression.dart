@@ -84,7 +84,7 @@ Future<bool> _guardedReadProbe(StoreFixture f, String chatGuid, String? messageG
   return true; // Probe convention: terminal skip; not a verified native acknowledgment policy.
 });
 
-Future<bool> tap(StoreFixture f, Chat chat, String? guid, {bool headless = false}) {
+Future<Object?> tap(StoreFixture f, Chat chat, String? guid, {bool headless = false}) async {
   if (_atomicProbe) return _guardedReadProbe(f, chat.guid, guid);
   return MethodChannelHandlers(_Delegate(headless)).handle(const MethodCall('MarkChatRead'), {
     'chatGuid': chat.guid,

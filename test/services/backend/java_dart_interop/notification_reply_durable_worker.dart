@@ -135,7 +135,7 @@ void main() {
       final channel = MethodChannelHandlers(_Delegate(), replyProcessEpoch: processEpoch);
       Future<Object> reply(Map<String, dynamic> envelope) async {
         try {
-          return await channel.handle(call, envelope);
+          return (await channel.handle(call, envelope)) as Object;
         } on PlatformException catch (error) {
           return {'error': error.code};
         }
