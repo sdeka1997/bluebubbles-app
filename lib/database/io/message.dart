@@ -899,8 +899,24 @@ class Message {
     }
   }
 
+  /// Preserves creation time for ordinary sparse copies, but when a local
+  /// temporary send acquires its permanent Apple identity, adopts Apple's
+  /// authored chronology before the GUID is replaced.
+  static void reconcileCreationDate(Message stored, Message incoming) {
+    final promotesTemporaryIdentity =
+        (stored.guid?.startsWith('temp-') ?? false) &&
+        (incoming.guid?.isNotEmpty ?? false) &&
+        !(incoming.guid?.startsWith('temp-') ?? true);
+    if (promotesTemporaryIdentity && incoming.dateCreated != null) {
+      stored.dateCreated = incoming.dateCreated;
+    } else {
+      stored.dateCreated ??= incoming.dateCreated;
+    }
+  }
+
   static Message merge(Message existing, Message newMessage) {
     reconcileFields(existing, newMessage);
+    reconcileCreationDate(existing, newMessage);
     existing.guid = newMessage.guid ?? existing.guid;
     existing.isSent = newMessage.isSent;
     existing.error = newMessage.error;
@@ -918,7 +934,6 @@ class Message {
     existing.service ??= newMessage.service;
     existing.appleChatGuid ??= newMessage.appleChatGuid;
 
-    existing.dateCreated ??= newMessage.dateCreated;
 
     // Update date played
     if ((existing.datePlayed == null && newMessage.datePlayed != null) ||

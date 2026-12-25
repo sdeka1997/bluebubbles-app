@@ -159,6 +159,54 @@ void main() {
         await tester.pumpWidget(const SizedBox());
       });
     }
+    test('temporary URL promotion adopts authoritative Apple chronology', () {
+      final appleDate = DateTime.utc(2026, 12, 25, 14, 30, 1, 304);
+      final localPendingDate = appleDate.add(const Duration(seconds: 2));
+      final followingTextDate = appleDate.add(const Duration(milliseconds: 372));
+      final pending = Message(
+        guid: 'temp-preview-chronology',
+        text: urls.first,
+        isFromMe: true,
+        dateCreated: localPendingDate,
+      );
+      final accepted = Message(
+        guid: 'real-preview-chronology',
+        text: urls.first,
+        isFromMe: true,
+        dateCreated: appleDate,
+      );
+
+      final promoted = Message.merge(pending, accepted);
+      final followingText = Message(
+        guid: 'real-text-chronology',
+        text: 'Merry Christmas!',
+        isFromMe: true,
+        dateCreated: followingTextDate,
+      );
+
+      expect(promoted.guid, 'real-preview-chronology');
+      expect(promoted.dateCreated, appleDate);
+      final sorted = [promoted, followingText]..sort(Message.sort);
+      expect(sorted.map((message) => message.guid), ['real-text-chronology', 'real-preview-chronology']);
+    });
+
+    test('authoritative chronology replacement is limited to complete temp promotion', () {
+      final retainedDate = DateTime.utc(2026, 12, 25, 14, 30, 3, 304);
+      final olderDate = retainedDate.subtract(const Duration(seconds: 2));
+
+      final permanent = Message(guid: 'real-existing', dateCreated: retainedDate);
+      Message.merge(permanent, Message(guid: 'real-existing', dateCreated: olderDate));
+      expect(permanent.dateCreated, retainedDate);
+
+      final stillTemporary = Message(guid: 'temp-existing', dateCreated: retainedDate);
+      Message.merge(stillTemporary, Message(guid: 'temp-replacement', dateCreated: olderDate));
+      expect(stillTemporary.dateCreated, retainedDate);
+
+      final promotionWithoutDate = Message(guid: 'temp-no-date', dateCreated: retainedDate);
+      Message.merge(promotionWithoutDate, Message(guid: 'real-no-date'));
+      expect(promotionWithoutDate.dateCreated, retainedDate);
+    });
+
     test('incoming needs detection; Apple payload and balloon survive sparse copies', () {
       final message = Message(guid: 'incoming', text: urls.first, isFromMe: false);
       expect(message.isLegacyUrlPreview, isFalse);

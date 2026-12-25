@@ -214,6 +214,8 @@ void main() {
                 (await fixture().store.messageByGuid('real-promotion'))!]) {
               expect(m.sendStatus, expected);
               expect(m.isSent, copy(after, 'real-promotion', t0).isSent);
+              expect(m.dateCreated, ms(t0 + delta),
+                  reason: 'temp promotion must adopt Apple chronology');
             }
           });
         }

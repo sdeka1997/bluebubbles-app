@@ -482,6 +482,7 @@ class MessageRepo {
     final existing = await MessageRepo(tx).byGuid(oldGuid);
     if (existing == null) return null;
     Message.reconcileFields(existing, incoming);
+    Message.reconcileCreationDate(existing, incoming);
     existing.guid = incoming.guid ?? existing.guid;
     existing.text = incoming.text;
     existing.subject = incoming.subject;
