@@ -370,6 +370,8 @@ abstract interface class ChatStatsReader {
 }
 
 /// Chat action reads and writes (ChatActions, ChatInterface).
+typedef LiveUnreadArrivalSnapshot = ({String shownChatGuid, String messageGuid, String generation});
+
 abstract interface class ChatStore {
   Future<List<Chat>> markChatsRead(List<int> chatIds);
 
@@ -486,6 +488,10 @@ abstract interface class ChatStore {
   /// Returns the shown chat GUID only while the exact live unread admission
   /// remains current. Does not consume the admission or clear unread.
   Future<String?> authorizeLiveUnreadArrival(String chatGuid, String messageGuid, String generation);
+
+  /// Snapshots the exact current live unread admission for [chatGuid]'s shown
+  /// conversation. The caller must consume this same immutable identity.
+  Future<LiveUnreadArrivalSnapshot?> currentLiveUnreadArrival(String chatGuid);
 
   /// Clears local unread and consumes the matching admission in one write.
   /// Returns the changed shown chat GUID, or null for a stale action.

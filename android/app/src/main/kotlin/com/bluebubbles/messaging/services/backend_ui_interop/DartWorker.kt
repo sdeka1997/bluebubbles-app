@@ -54,6 +54,7 @@ import org.unifiedpush.flutter.connector.Plugin as UnifiedPushConnectorPlugin
 class DartWorker(context: Context, workerParams: WorkerParameters): ListenableWorker(context, workerParams) {
     companion object {
         private const val MARK_READ_STALE = "mark-read-stale"
+        private const val ACTIVE_PRESENTATION_VALIDATED = "_activePresentationValidated"
         var workerEngine: FlutterEngine? = null
 
         // Single lock guarding all [workerEngine] state transitions (init, use-selection,
@@ -101,7 +102,7 @@ class DartWorker(context: Context, workerParams: WorkerParameters): ListenableWo
                     PersistentLog.w(applicationContext, Constants.logTag, "Ignoring unsupported notification reply work")
                     return@future Result.failure()
                 }
-                return@future runWork(method, payload)
+                return@future runWork(method, payload.toMutableMap())
             }
 
             // Payloads too large for WorkManager's 10 KB Data cap are spilled to a file by
@@ -152,31 +153,38 @@ class DartWorker(context: Context, workerParams: WorkerParameters): ListenableWo
         }
     }
 
-    // startWork runs on Main. Do not suspend between checking the active
-    // presentation and cancelling it: posting and legacy redraw also run on Main.
-    private fun dismissAcknowledgedNotification(method: String, payload: Map<String, Any?>) {
-        val rawId = payload["notificationId"] as? Long ?: return // Gson LONG_OR_DOUBLE
-        val notificationId = rawId.toInt().takeIf { it.toLong() == rawId } ?: return
-        val chatGuid = (payload["chatGuid"] as? String)?.takeIf { it.isNotEmpty() } ?: return
-        val messageGuid = (payload["messageGuid"] as? String)?.takeIf { it.isNotEmpty() } ?: return
+    private fun matchesActiveNotification(method: String, payload: Map<String, Any?>): Boolean {
+        val rawId = payload["notificationId"] as? Long ?: return false // Gson LONG_OR_DOUBLE
+        val notificationId = rawId.toInt().takeIf { it.toLong() == rawId } ?: return false
+        val chatGuid = (payload["chatGuid"] as? String)?.takeIf { it.isNotEmpty() } ?: return false
+        val messageGuid = (payload["messageGuid"] as? String)?.takeIf { it.isNotEmpty() } ?: return false
         val tag = payload["tag"] as? String
         val isRead = method == "MarkChatRead"
         val generation = payload["unreadGeneration"] as? String
         val presentation = payload["readPresentation"] as? String
-        if (isRead && (tag.isNullOrBlank() || generation.isNullOrBlank() || presentation.isNullOrBlank())) return
+        if (isRead && (tag.isNullOrBlank() || generation.isNullOrBlank() || presentation.isNullOrBlank())) return false
 
         val manager = applicationContext.getSystemService(NotificationManager::class.java)
-        val matching = manager.activeNotifications.any {
+        return manager.activeNotifications.any {
             val extras = it.notification.extras
             it.id == notificationId && it.tag == tag && extras.getString("chatGuid") == chatGuid &&
                 extras.getString("messageGuid") == messageGuid && (!isRead ||
                     (extras.getString("unreadGeneration") == generation &&
                         extras.getString("readPresentation") == presentation))
         }
-        if (matching) DeleteNotificationHandler().deleteNotification(applicationContext, notificationId, tag)
     }
 
-    private suspend fun runWork(method: String, payload: Map<String, Any?>): Result {
+    // startWork runs on Main. Do not suspend between rechecking the active
+    // presentation and cancelling it: posting and legacy redraw also run on Main.
+    private fun dismissAcknowledgedNotification(method: String, payload: Map<String, Any?>) {
+        if (!matchesActiveNotification(method, payload)) return
+        val rawId = payload["notificationId"] as? Long ?: return
+        val notificationId = rawId.toInt().takeIf { it.toLong() == rawId } ?: return
+        val tag = payload["tag"] as? String
+        DeleteNotificationHandler().deleteNotification(applicationContext, notificationId, tag)
+    }
+
+    private suspend fun runWork(method: String, payload: MutableMap<String, Any?>): Result {
         val isReply = method == ReplyHandoff.METHOD
         var replyPin: Any? = null
         fun callbackFinished() {
@@ -226,6 +234,19 @@ class DartWorker(context: Context, workerParams: WorkerParameters): ListenableWo
             if (engineToUse == null) {
                 PersistentLog.d(applicationContext, Constants.logTag, "Engine is null, cannot send method $method to Dart")
                 return retryOrFail(method, "engine was null after init")
+            }
+
+            // Never trust a marker serialized into WorkManager input. Mint it only
+            // after engine selection/readiness, as late as possible before dispatch.
+            payload.remove(ACTIVE_PRESENTATION_VALIDATED)
+            if (method == "MarkChatRead") {
+                if (!matchesActiveNotification("MarkChatRead", payload)) {
+                    PersistentLog.d(applicationContext, Constants.logTag,
+                        "MarkChatRead presentation is no longer active; completing without Dart dispatch")
+                    closeEngineIfNeeded()
+                    return Result.success(workDataOf("markReadConfirmed" to false))
+                }
+                payload[ACTIVE_PRESENTATION_VALIDATED] = true
             }
 
             PersistentLog.d(applicationContext, Constants.logTag, "Invoking method channel...")

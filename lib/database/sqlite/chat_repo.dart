@@ -289,6 +289,34 @@ class ChatRepo {
     String generation,
   ) async => (await _liveUnreadAuthority(tx, chatGuid, messageGuid, generation))?.guid;
 
+  /// Snapshots the current unread frontier for the shown conversation named by
+  /// either its owner or the frontier message's live Apple origin.
+  Future<({String shownChatGuid, String messageGuid, String generation})?> currentLiveUnreadArrival(
+    WriteTx tx,
+    String chatGuid,
+  ) async {
+    await regroupIfPending(tx);
+    final rows = await tx.select(
+      'SELECT owner.guid AS shown_chat_guid, m.guid AS message_guid, a.generation '
+      'FROM live_unread_arrivals a '
+      'JOIN chats owner ON owner.id = a.chat_id '
+      'JOIN messages m ON m.id = a.message_id AND m.chat_id = a.chat_id AND m.guid = a.message_guid '
+      'JOIN chats origin ON origin.guid = m.apple_chat_guid '
+      'WHERE (owner.guid = ? OR origin.guid = ?) '
+      'AND owner.has_unread_message = 1 AND owner.date_deleted_us IS NULL '
+      'AND m.date_deleted_us IS NULL AND origin.date_deleted_us IS NULL '
+      'AND owner.id = ${shownChatIdSql('origin.id')}',
+      [chatGuid, chatGuid],
+    );
+    if (rows.isEmpty) return null;
+    final row = rows.single;
+    return (
+      shownChatGuid: row['shown_chat_guid'] as String,
+      messageGuid: row['message_guid'] as String,
+      generation: row['generation'] as String,
+    );
+  }
+
   /// Consumes the same authority rechecked after the server confirms the read.
   Future<String?> consumeLiveUnreadArrival(WriteTx tx, String chatGuid, String messageGuid, String generation) async {
     final owner = await _liveUnreadAuthority(tx, chatGuid, messageGuid, generation);

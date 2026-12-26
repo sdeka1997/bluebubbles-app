@@ -37,6 +37,7 @@ abstract class MethodChannelServiceDelegate {
 
 class MethodChannelHandlers {
   static const markReadStale = 'mark-read-stale';
+  static const activePresentationValidated = '_activePresentationValidated';
   MethodChannelHandlers(
     this.service, {
     this.replyProcessEpoch,
@@ -350,13 +351,30 @@ class MethodChannelHandlers {
 
     await Database.waitForInit();
     final authorizedGuid = await MessagingStore.current.authorizeLiveUnreadArrival(chatGuid, messageGuid, generation);
-    if (authorizedGuid == null) return markReadStale;
+    final usedActivePresentationFallback = authorizedGuid == null;
+    final LiveUnreadArrivalSnapshot snapshot;
+    final String consumeChatGuid;
+    if (authorizedGuid != null) {
+      snapshot = (shownChatGuid: authorizedGuid, messageGuid: messageGuid, generation: generation);
+      consumeChatGuid = chatGuid;
+    } else {
+      if (arguments?[activePresentationValidated] != true) return markReadStale;
+      final current = await MessagingStore.current.currentLiveUnreadArrival(chatGuid);
+      if (current == null) return markReadStale;
+      snapshot = current;
+      consumeChatGuid = current.shownChatGuid;
+    }
 
-    final serverConfirmed = await (markNotificationChatRead ?? _markNotificationChatRead)(authorizedGuid);
+    final serverConfirmed = await (markNotificationChatRead ?? _markNotificationChatRead)(snapshot.shownChatGuid);
     if (!serverConfirmed) return _retry();
-    final changedGuid = await MessagingStore.current.consumeLiveUnreadArrival(chatGuid, messageGuid, generation);
+    final changedGuid = await MessagingStore.current.consumeLiveUnreadArrival(
+      consumeChatGuid,
+      snapshot.messageGuid,
+      snapshot.generation,
+    );
     // A newer arrival can supersede the action while the server request is in flight.
     // Project only the exact generation that is still authorized after confirmation.
+    if (usedActivePresentationFallback && changedGuid == null) return markReadStale;
     if (changedGuid != null && GetIt.I.isRegistered<ChatsService>()) {
       await ChatsSvc.refreshMountedUnread(changedGuid);
     }

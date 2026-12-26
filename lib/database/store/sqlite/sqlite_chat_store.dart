@@ -27,6 +27,10 @@ mixin SqliteChatStore implements ChatStore, MessageStore, SqliteStorePart {
       db.write((tx) => ChatRepo(tx).authorizeLiveUnreadArrival(tx, chatGuid, messageGuid, generation));
 
   @override
+  Future<LiveUnreadArrivalSnapshot?> currentLiveUnreadArrival(String chatGuid) =>
+      db.write((tx) => ChatRepo(tx).currentLiveUnreadArrival(tx, chatGuid));
+
+  @override
   Future<String?> consumeLiveUnreadArrival(String chatGuid, String messageGuid, String generation) =>
       db.write((tx) => ChatRepo(tx).consumeLiveUnreadArrival(tx, chatGuid, messageGuid, generation));
 

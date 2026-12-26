@@ -189,7 +189,11 @@ void main() {
 
   test('Android worker requires matching tag, ID, chat and message, not just the same slot', () {
     final worker = File('$nativeServices/backend_ui_interop/DartWorker.kt').readAsStringSync();
-    final matcher = RegExp(r'val matching = manager.activeNotifications.any \{([^}]+)}').firstMatch(worker)!.group(1)!;
+    final matcher = worker
+        .split('private fun matchesActiveNotification')
+        .last
+        .split('private fun dismissAcknowledgedNotification')
+        .first;
     expect(matcher, contains('it.id == notificationId && it.tag == tag &&'));
     expect(matcher, contains('extras.getString("chatGuid") == chatGuid &&'));
     expect(matcher, contains('extras.getString("messageGuid") == messageGuid'));
@@ -201,8 +205,73 @@ void main() {
     );
     expect(matcher, contains('extras.getString("unreadGeneration") == generation'));
     expect(matcher, contains('extras.getString("readPresentation") == presentation'));
-    expect(worker, contains('if (matching) DeleteNotificationHandler().deleteNotification'));
+    final dismissal = worker
+        .split('private fun dismissAcknowledgedNotification')
+        .last
+        .split('private suspend fun runWork')
+        .first;
+    expect(dismissal, contains('if (!matchesActiveNotification(method, payload)) return'));
+    expect(dismissal, contains('DeleteNotificationHandler().deleteNotification'));
   });
+
+  test(
+    'Android worker validates and mints MarkChatRead trust only after engine readiness immediately before dispatch',
+    () {
+      final worker = File('$nativeServices/backend_ui_interop/DartWorker.kt').readAsStringSync();
+      expect(worker, contains('private const val ACTIVE_PRESENTATION_VALIDATED'));
+      final startWork = worker
+          .split('override fun startWork()')
+          .last
+          .split('private fun matchesActiveNotification')
+          .first;
+      expect(startWork, isNot(contains('payload.remove(ACTIVE_PRESENTATION_VALIDATED)')));
+      expect(startWork, isNot(contains('payload[ACTIVE_PRESENTATION_VALIDATED] = true')));
+      expect(startWork, isNot(contains('matchesActiveNotification("MarkChatRead", payload)')));
+
+      final runWork = worker.split('private suspend fun runWork').last.split('private suspend fun initNewEngine').first;
+      final engineReadyAt = runWork.indexOf('if (engineToUse == null)');
+      final removeAt = runWork.indexOf('payload.remove(ACTIVE_PRESENTATION_VALIDATED)');
+      final validateAt = runWork.indexOf('matchesActiveNotification("MarkChatRead", payload)');
+      final mintAt = runWork.indexOf('payload[ACTIVE_PRESENTATION_VALIDATED] = true');
+      final invokeAt = runWork.indexOf('.invokeMethod(method, payload,');
+      expect(engineReadyAt, greaterThanOrEqualTo(0));
+      expect(
+        removeAt,
+        greaterThan(engineReadyAt),
+        reason: 'serialized trust is stripped only after an engine is ready',
+      );
+      expect(validateAt, greaterThan(removeAt), reason: 'spoofed trust must be stripped before native validation');
+      expect(mintAt, greaterThan(validateAt));
+      expect(invokeAt, greaterThan(mintAt));
+      final staleBranch = runWork.substring(validateAt, mintAt);
+      expect(staleBranch, contains('closeEngineIfNeeded()'));
+      final dispatchGap = runWork.substring(mintAt, invokeAt);
+      expect(dispatchGap, isNot(contains('withContext(')));
+      expect(dispatchGap, isNot(contains('delay(')));
+
+      final matcher = worker
+          .split('private fun matchesActiveNotification')
+          .last
+          .split('private fun dismissAcknowledgedNotification')
+          .first;
+      for (final identity in [
+        'it.id == notificationId',
+        'it.tag == tag',
+        'extras.getString("chatGuid") == chatGuid',
+        'extras.getString("messageGuid") == messageGuid',
+        'extras.getString("unreadGeneration") == generation',
+        'extras.getString("readPresentation") == presentation',
+      ]) {
+        expect(matcher, contains(identity));
+      }
+      final dismissal = worker
+          .split('private fun dismissAcknowledgedNotification')
+          .last
+          .split('private suspend fun runWork')
+          .first;
+      expect(dismissal, contains('matchesActiveNotification(method, payload)'));
+    },
+  );
 
   storeTests((fixture) {
     MethodChannelHandlers handler(bool headless, {Future<bool> Function(String chatGuid)? markNotificationChatRead}) =>
@@ -438,6 +507,124 @@ void main() {
       expect(serverCalls, 0);
       expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isTrue);
       expect(await tokens(), isNotEmpty);
+    });
+
+    test('trusted active presentation authorizes the current frontier after a suppressed arrival', () async {
+      GetIt.I.registerSingleton<LifecycleService>(_Lifecycle(isAlive: false, isForeground: false));
+      final target = await fixture().chat('iMessage;+;active-presentation-fallback', unread: true);
+      final visibleAction = await admit(target, 'visible-old-message');
+      final current = await admit(target, 'suppressed-new-message');
+      var serverCalls = 0;
+      final dispatcher = handler(
+        true,
+        markNotificationChatRead: (guid) async {
+          serverCalls++;
+          expect(guid, target.guid);
+          return true;
+        },
+      );
+
+      expect(
+        await dispatcher.handle(const MethodCall('MarkChatRead'), {
+          ...visibleAction,
+          MethodChannelHandlers.activePresentationValidated: true,
+        }),
+        isTrue,
+      );
+      expect(serverCalls, 1);
+      expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isFalse);
+      expect(await tokens(), isEmpty);
+      expect(current['messageGuid'], 'suppressed-new-message');
+    });
+
+    test('trusted fallback snapshots and consumes a folded service twin through the shown owner', () async {
+      GetIt.I.registerSingleton<LifecycleService>(_Lifecycle(isAlive: false, isForeground: false));
+      final shown = await fixture().chat('iMessage;+;folded-fallback-owner', unread: true);
+      final visibleAction = await admit(shown, 'shown-visible-old');
+      final copy = await fixture().chat('SMS;+;folded-fallback-copy', identifier: 'folded-fallback-copy');
+      final keys = await fixture().db.select('SELECT id, thread_key FROM chats');
+      final shownKey = keys.singleWhere((row) => row['id'] == shown.id)['thread_key'];
+      expect(shownKey, isNotNull);
+      await fixture().db.write((tx) => tx.execute('UPDATE chats SET thread_key = ? WHERE id = ?', [shownKey, copy.id]));
+      final current = await admit(copy, 'folded-current');
+      final snapshot = await fixture().store.currentLiveUnreadArrival(shown.guid);
+      expect(snapshot?.shownChatGuid, shown.guid);
+      expect(snapshot?.messageGuid, current['messageGuid']);
+      expect(snapshot?.generation, current['unreadGeneration']);
+      expect((await fixture().store.messageByGuid('folded-current'))!.appleChatGuid, copy.guid);
+
+      String? serverGuid;
+      final dispatcher = handler(
+        true,
+        markNotificationChatRead: (guid) async {
+          serverGuid = guid;
+          return true;
+        },
+      );
+      expect(
+        await dispatcher.handle(const MethodCall('MarkChatRead'), {
+          ...visibleAction,
+          MethodChannelHandlers.activePresentationValidated: true,
+        }),
+        isTrue,
+      );
+      expect(serverGuid, shown.guid);
+      expect((await fixture().store.chatByGuid(shown.guid))!.hasUnreadMessage, isFalse);
+      expect((await fixture().store.chatByGuid(copy.guid))!.hasUnreadMessage, isFalse);
+      expect(await tokens(), isEmpty);
+    });
+
+    test('stale visible action without trusted active presentation remains terminal', () async {
+      GetIt.I.registerSingleton<LifecycleService>(_Lifecycle(isAlive: false, isForeground: false));
+      final target = await fixture().chat('iMessage;+;untrusted-stale-presentation', unread: true);
+      final visibleAction = await admit(target, 'visible-old-message');
+      final current = await admit(target, 'suppressed-new-message');
+      var serverCalls = 0;
+      final dispatcher = handler(
+        true,
+        markNotificationChatRead: (_) async {
+          serverCalls++;
+          return true;
+        },
+      );
+
+      expect(await dispatcher.handle(const MethodCall('MarkChatRead'), visibleAction), 'mark-read-stale');
+      expect(serverCalls, 0);
+      expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isTrue);
+      final remaining = await tokens();
+      expect(remaining.single['message_guid'], current['messageGuid']);
+      expect(remaining.single['generation'], current['unreadGeneration']);
+    });
+
+    test('trusted fallback does not confirm when a newer frontier arrives during the server call', () async {
+      GetIt.I.registerSingleton<LifecycleService>(_Lifecycle(isAlive: false, isForeground: false));
+      final target = await fixture().chat('iMessage;+;fallback-in-flight-arrival', unread: true);
+      final visibleAction = await admit(target, 'visible-old-message');
+      await admit(target, 'suppressed-current-message');
+      final serverStarted = Completer<void>();
+      final serverConfirmed = Completer<void>();
+      final dispatcher = handler(
+        true,
+        markNotificationChatRead: (_) async {
+          serverStarted.complete();
+          await serverConfirmed.future;
+          return true;
+        },
+      );
+
+      final action = dispatcher.handle(const MethodCall('MarkChatRead'), {
+        ...visibleAction,
+        MethodChannelHandlers.activePresentationValidated: true,
+      });
+      await serverStarted.future;
+      final newer = await admit(target, 'newer-during-fallback-server');
+      serverConfirmed.complete();
+
+      expect(await action, 'mark-read-stale');
+      expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isTrue);
+      final remaining = await tokens();
+      expect(remaining.single['message_guid'], newer['messageGuid']);
+      expect(remaining.single['generation'], newer['unreadGeneration']);
     });
 
     for (final (label, trigger) in [
