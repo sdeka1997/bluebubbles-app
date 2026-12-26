@@ -1,4 +1,7 @@
 import 'package:flutter/foundation.dart';
+import 'package:get/get.dart';
+import 'package:get_it/get_it.dart';
+import 'package:bluebubbles/database/sqlite/native_chat_presence.dart';
 import 'package:bluebubbles/database/store/messaging_store.dart';
 
 import 'package:bluebubbles/database/models.dart';
@@ -178,17 +181,44 @@ class AppleStateCatchUp {
   static Future<void> run() async {
     if (kIsWeb) return;
     try {
+      final presence = NativeChatPresenceRepo(MessagingStore.current.db);
+      final beforeRequest = await presence.capture();
       final chatState = await HttpSvc.server.chatStateSnapshot();
       final recentlyDeleted = await HttpSvc.server.getRecoverableMessageSnapshot().then<dynamic>(
             (response) => response.data['data'],
             // Recently Deleted needs Ventura; older servers still catch up read state.
             onError: (_) => null,
           );
+      final retired = await presence.retire(beforeRequest, completeNativeChatGuids(chatState.data['data']),
+          mayRetire: _mayRetireCachedCopies);
+      if (retired.isNotEmpty) {
+        final activeGuid = ChatsSvc.activeChat?.chat.guid;
+        if (activeGuid != null && retired.contains(activeGuid) && Get.context != null) {
+          NavigationSvc.closeAllConversationView(Get.context!);
+          await ChatsSvc.setAllInactive();
+        }
+        // Reuse the normal local chat-list loader once per changed batch.
+        await ChatsSvc.init(force: true);
+        if (activeGuid != null && !retired.contains(activeGuid)) {
+          EventDispatcherSvc.emit('refresh-messagebloc', activeGuid);
+        }
+      }
       await apply(parseAppleStateSnapshot(chatState: chatState.data['data'], recentlyDeleted: recentlyDeleted));
     } catch (error, trace) {
       // A correction pass, not a sync: an older server without the endpoint is normal.
       Logger.warn('Could not catch up with Apple', error: error, trace: trace, tag: 'AppleStateCatchUp');
     }
+  }
+
+  static bool _mayRetireCachedCopies() {
+    if (GetIt.I.isRegistered<OutgoingMessageHandler>() && OutgoingMsgHandler.hasAnyActiveSend) return false;
+    final active = ChatsSvc.activeChat?.chat;
+    if (active != null && Get.isRegistered<ConversationViewController>(tag: active.guid)) {
+      final controller = Get.find<ConversationViewController>(tag: active.guid);
+      if (controller.textController.text.isNotEmpty || controller.subjectTextController.text.isNotEmpty ||
+          controller.pickedAttachments.isNotEmpty) return false;
+    }
+    return true;
   }
 
   static Future<void> apply(AppleStateSnapshot snapshot) async {

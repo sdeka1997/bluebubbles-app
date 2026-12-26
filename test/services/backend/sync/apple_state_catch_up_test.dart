@@ -1,8 +1,23 @@
 import 'package:bluebubbles/database/models.dart';
+import 'package:bluebubbles/database/sqlite/native_chat_presence.dart';
 import 'package:bluebubbles/services/backend/sync/apple_state_catch_up.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('only a whole valid chat snapshot authorizes absence reconciliation', () {
+    expect(completeNativeChatGuids({'chats': [
+      {'guid': 'native-a', 'read': true}, {'guid': 'native-b', 'read': false},
+    ]}), {'native-a', 'native-b'});
+    expect(completeNativeChatGuids(null), isNull);
+    expect(completeNativeChatGuids({'chats': [
+      {'guid': 'native-a', 'read': true}, {'guid': 'broken'},
+    ]}), isNull);
+    expect(completeNativeChatGuids({'chats': [
+      {'guid': 'native-a', 'read': true}, {'guid': 'native-a', 'read': true},
+    ]}), isNull);
+    expect(completeNativeChatGuids({'chats': []}), isEmpty);
+  });
+
   group('parseRecoverableMessageEvent', () {
     test('a message-deleted payload yields the chat and message GUIDs', () {
       final event = parseRecoverableMessageEvent({'chatGuid': 'chat-a', 'messageGuid': 'm1'}, deleted: true);

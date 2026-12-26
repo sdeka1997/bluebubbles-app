@@ -155,6 +155,15 @@ class Db implements DbReader {
     return _writeWithRetry(fn);
   }
 
+  /// Runs a synchronous preservation check after all async finalization and
+  /// immediately before COMMIT is dispatched. A thrown check rolls back.
+  Future<T> writeWithCommitGuard<T>(Future<T> Function(WriteTx tx) fn, {
+    required void Function() beforeCommit,
+  }) {
+    if (_currentTx != null) throw StateError('Commit guard requires its own transaction');
+    return _writeWithRetry(fn, beforeCommit: beforeCommit);
+  }
+
   /// A status-only write must neither run nor clear queued thread regrouping.
   /// Hold the writer lock for both checks; a trigger could queue it mid-write.
   /// Returns null if regrouping is pending; the whole write is rolled back.
@@ -177,9 +186,10 @@ class Db implements DbReader {
   Future<T> _writeWithRetry<T>(Future<T> Function(WriteTx tx) fn, {
     bool rejectPendingRegroup = false,
     bool leaveRegroupPending = false,
+    void Function()? beforeCommit,
   }) async {
     Future<T> attempt() => _writeOnce(fn, rejectPendingRegroup: rejectPendingRegroup,
-        leaveRegroupPending: leaveRegroupPending);
+        leaveRegroupPending: leaveRegroupPending, beforeCommit: beforeCommit);
     try {
       return await attempt();
     } on SqliteException catch (e) {
@@ -197,6 +207,7 @@ class Db implements DbReader {
     File? recoveryBackup,
     bool rejectPendingRegroup = false,
     bool leaveRegroupPending = false,
+    void Function()? beforeCommit,
   }) {
     return database.exclusively(() async {
       if (recoveryBackup != null) {
@@ -225,6 +236,7 @@ class Db implements DbReader {
             }
             return result;
           }, zoneValues: {_zoneKey: tx});
+          beforeCommit?.call();
           await database.customStatement('COMMIT');
           final changes = _collector.commit(tx._marked);
           if (!changes.isEmpty) _changes.add(changes);

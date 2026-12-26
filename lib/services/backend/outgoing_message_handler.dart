@@ -206,6 +206,9 @@ class OutgoingMessageHandler {
     }
   }
 
+  bool get hasAnyActiveSend => _queue.isNotEmpty || _activePreparationCounts.isNotEmpty ||
+      _activeDispatchCounts.isNotEmpty || _unsettledReplyEntries.isNotEmpty;
+
   bool hasActiveSend(String tempGuid) =>
       _queue.any((entry) => entry.item.message.guid == tempGuid) ||
       (_activePreparationCounts[tempGuid] ?? 0) > 0 ||

@@ -559,12 +559,14 @@ mixin SqliteChatStore implements ChatStore, MessageStore, SqliteStorePart {
   @override
   Future<void> clearTranscript(int chatId) {
     return db.write((tx) async {
-      final rows = await tx.select('SELECT id FROM messages WHERE chat_id = ?', [chatId]);
-      final messages = await MessageRepo(tx).byIds(rows.map((row) => row['id'] as int));
-      for (final message in messages.values) {
-        message.dateDeleted = DateTime.now().toUtc();
-      }
-      await MessageRepo(tx).upsert(tx, messages.values.toList());
+      final rows = await tx.select('SELECT guid FROM chats WHERE id = ?', [chatId]);
+      if (rows.isEmpty) return;
+      // chat_id is the current display filing and can change when a copy is
+      // retired. Clear only this native origin, without hydrating its history.
+      await tx.execute(
+        'UPDATE messages SET date_deleted_us = ? WHERE apple_chat_guid = ? AND date_deleted_us IS NULL',
+        [DateTime.now().toUtc().microsecondsSinceEpoch, rows.single['guid']],
+      );
     });
   }
 

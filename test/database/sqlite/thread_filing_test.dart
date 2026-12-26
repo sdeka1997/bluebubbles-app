@@ -9,7 +9,9 @@ import 'package:bluebubbles/database/sqlite/chat_repo.dart';
 import 'package:bluebubbles/database/sqlite/contact_repo.dart';
 import 'package:bluebubbles/database/sqlite/db.dart';
 import 'package:bluebubbles/database/sqlite/message_repo.dart';
+import 'package:bluebubbles/database/sqlite/native_chat_presence.dart';
 import 'package:bluebubbles/database/sqlite/sync_batch_writer.dart';
+import 'package:bluebubbles/database/store/messaging_store.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqlite3/sqlite3.dart' as raw;
 
@@ -110,6 +112,148 @@ void main() {
       });
       expect(await filed('s1'), (await idOf(sms['guid']), sms['guid']));
       expect((await filed('i1')).$1, await idOf(imessage['guid']));
+    });
+
+    test('clearing a retired native copy hides its origin after thread refiling', () async {
+      await seedThread();
+      final originId = await idOf(imessage['guid']);
+      await db.write((tx) => tx.execute('UPDATE chats SET date_deleted_us = 1 WHERE id = ?', [originId]));
+      expect((await filed('i1')).$1, await idOf(sms['guid']));
+      await MessagingStore(db).clearTranscript(originId);
+      expect((await messages.byGuid('i1'))!.dateDeleted, isNotNull,
+        reason: 'native-origin history must be hidden even after its display chat changes');
+      expect((await messages.byGuid('s1'))!.dateDeleted, isNull,
+        reason: 'another live native copy must not lose its messages');
+      expect((await messages.byGuid('o1'))!.dateDeleted, isNull);
+    });
+
+    test('origin clearing does not hydrate history during retirement', () async {
+      await seedThread();
+      const count = int.fromEnvironment('ORIGIN_BENCH_ROWS', defaultValue: 1000);
+      final originId = await idOf(imessage['guid']);
+      final columns = (await db.select('PRAGMA table_info(messages)'))
+          .map((r) => r['name'] as String).where((name) => name != 'id').toList();
+      final names = columns.map((name) => '"$name"').join(', ');
+      final values = columns.map((name) => name == 'guid'
+          ? "'bench-origin-' || sequence.n" : 'template."$name"').join(', ');
+      await db.database.customStatement('''
+        WITH RECURSIVE sequence(n) AS (
+          SELECT 1 UNION ALL SELECT n + 1 FROM sequence WHERE n < ?
+        )
+        INSERT INTO messages ($names)
+        SELECT $values FROM sequence CROSS JOIN messages template WHERE template.guid = 'i1'
+      ''', [count]);
+      await db.database.customStatement("DELETE FROM storage_meta WHERE key = 'regroup_pending'");
+      final before = ProcessInfo.currentRss;
+      final watch = Stopwatch()..start();
+      final statements = await db.recordStatements(() async {
+        final store = MessagingStore(db);
+        await store.softDeleteChat(imessage['guid']);
+        await store.clearTranscript(originId);
+      });
+      watch.stop();
+      final after = ProcessInfo.currentRss;
+      final live = await db.select('SELECT count(*) AS n FROM messages '
+          'WHERE apple_chat_guid = ? AND date_deleted_us IS NULL', [imessage['guid']]);
+      expect(live.single['n'], 0);
+      expect((await messages.byGuid('s1'))!.dateDeleted, isNull);
+      final messageReads = statements.where((s) => s.$1.startsWith('SELECT * FROM messages WHERE id IN'));
+      expect(messageReads.every((s) => s.$2.length <= 1), isTrue,
+        reason: 'only the existing latest-pointer read may hydrate, never the history batch');
+      final attachmentReads = statements.where((s) => s.$1.contains('FROM attachments'));
+      expect(attachmentReads.every((s) => s.$2.length <= 1), isTrue,
+        reason: 'any latest-pointer attachment lookup must remain independent of history size');
+      // Synthetic Flutter/Drift cost including real filing/update-hook triggers,
+      // not a claim about Android UI frame latency or production payload sizes.
+      print('ORIGIN_RETIRE_BENCH rows=$count elapsedUs=${watch.elapsedMicroseconds} '
+          'rssBefore=$before rssAfter=$after peakRss=${ProcessInfo.maxRss}');
+    });
+
+    test('complete native presence retires only an absent confirmed origin', () async {
+      await seedThread();
+      await db.write((tx) => tx.execute(
+        'UPDATE messages SET original_rowid = id WHERE guid IN (?, ?)', ['i1', 's1']));
+      final presence = NativeChatPresenceRepo(db);
+      final capture = await presence.capture();
+      final retired = await presence.retire(capture, {imessage['guid'], other['guid']}, mayRetire: () => true);
+      expect(retired, {sms['guid']});
+      expect((await chats.byGuid(sms['guid']))!.dateDeleted, isNotNull);
+      expect((await messages.byGuid('s1'))!.dateDeleted, isNotNull);
+      expect((await chats.byGuid(imessage['guid']))!.dateDeleted, isNull);
+      expect((await messages.byGuid('i1'))!.dateDeleted, isNull);
+      expect((await messages.byGuid('o1'))!.dateDeleted, isNull);
+      expect((await db.select('SELECT count(*) AS n FROM messages')).single['n'], 3,
+        reason: 'cache retirement preserves records instead of physically deleting them');
+    });
+
+    test('missing origin retirement skips stale capture and active work', () async {
+      await seedThread();
+      await db.write((tx) => tx.execute('UPDATE messages SET original_rowid = id'));
+      final presence = NativeChatPresenceRepo(db);
+      var capture = await presence.capture();
+      expect(await presence.retire(capture, null, mayRetire: () => true), isEmpty);
+      expect(await presence.retire(capture, {imessage['guid'], other['guid']}, mayRetire: () => false), isEmpty);
+      await db.write((tx) => tx.execute('UPDATE chats SET text_field_text = ? WHERE guid = ?',
+          ['new draft', sms['guid']]));
+      expect(await presence.retire(capture, {imessage['guid'], other['guid']}, mayRetire: () => true), isEmpty);
+      capture = await presence.capture();
+      expect(await presence.retire(capture, {imessage['guid'], other['guid']}, mayRetire: () => true), isEmpty);
+      expect((await chats.byGuid(sms['guid']))!.dateDeleted, isNull);
+      expect((await messages.byGuid('s1'))!.dateDeleted, isNull);
+    });
+
+    test('older temporary attempt protects its native origin without a history scan', () async {
+      await seedThread();
+      await db.write((tx) => tx.execute('UPDATE messages SET original_rowid = id'));
+      final pending = Message(guid: 'temp-presence-pending', appleChatGuid: sms['guid'],
+        dateCreated: at(baseMs - 1000), text: 'queued', isFromMe: true, isSent: false);
+      pending.chat.targetId = await idOf(sms['guid']);
+      await db.write((tx) => messages.upsert(tx, [pending]));
+      final presence = NativeChatPresenceRepo(db);
+      final capture = await presence.capture();
+      expect(await presence.retire(capture, {imessage['guid'], other['guid']}, mayRetire: () => true), isEmpty);
+      expect((await messages.byGuid('s1'))!.dateDeleted, isNull);
+      expect((await messages.byGuid(pending.guid!))!.dateDeleted, isNull);
+    });
+
+    test('repeated complete presence makes no repeated retirement write', () async {
+      await seedThread();
+      await db.write((tx) => tx.execute('UPDATE messages SET original_rowid = id'));
+      final presence = NativeChatPresenceRepo(db);
+      final present = <String>{imessage['guid'], other['guid']};
+      expect(await presence.retire(await presence.capture(), present, mayRetire: () => true), {sms['guid']});
+      final capture = await presence.capture();
+      final statements = await db.recordStatements(() async {
+        expect(await presence.retire(capture, present, mayRetire: () => true), isEmpty);
+      });
+      expect(statements.where((s) => s.$1.startsWith('UPDATE') || s.$1.startsWith('DELETE')), isEmpty);
+    });
+
+    test('new active work before commit rolls back the entire retirement', () async {
+      await seedThread();
+      await db.write((tx) => tx.execute('UPDATE messages SET original_rowid = id'));
+      final smsId = await idOf(sms['guid']);
+      final messageId = (await messages.byGuid('s1'))!.id!;
+      await db.database.customStatement(
+        'INSERT INTO live_unread_arrivals (chat_id, message_id, message_guid, generation) VALUES (?, ?, ?, ?)',
+        [smsId, messageId, 's1', 'preserve-authority']);
+      final presence = NativeChatPresenceRepo(db);
+      final capture = await presence.capture();
+      var checks = 0;
+      late Set<String> retired;
+      final statements = await db.recordStatements(() async {
+        retired = await presence.retire(capture, {imessage['guid'], other['guid']},
+          mayRetire: () => ++checks == 1);
+      });
+      expect(statements.any((s) => s.$1.startsWith('UPDATE messages SET date_deleted_us')), isTrue,
+        reason: 'exercise rollback after retirement SQL was actually attempted');
+      expect(retired, isEmpty);
+      expect(checks, 2);
+      expect((await messages.byGuid('s1'))!.dateDeleted, isNull);
+      expect((await chats.byGuid(sms['guid']))!.dateDeleted, isNull);
+      expect((await db.select('SELECT generation FROM live_unread_arrivals WHERE chat_id = ?', [smsId]))
+          .single['generation'], 'preserve-authority');
+      expect((await messages.byGuid('i1'))!.dateDeleted, isNull);
     });
 
     test('deleting the shown chat files the thread under the next copy', () async {
