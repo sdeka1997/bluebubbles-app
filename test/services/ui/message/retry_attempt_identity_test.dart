@@ -145,6 +145,7 @@ void main() {
         'real-failed-attachment',
         chat,
         t0,
+        text: '\uFFFC', // Attachment-only native text is not an authored caption.
         edit: (message) {
           message.error = 4;
           message.isSent = false;
@@ -196,6 +197,7 @@ void main() {
         'real-failed-multipart',
         chat,
         t0,
+        text: '',
         edit: (message) {
           message.error = 4;
           message.isSent = false;
@@ -248,8 +250,118 @@ void main() {
       final persistedRetry = await fixture().store.messageByGuid(queued.message.guid!);
       expect(persistedRetry, isNotNull);
       expect(persistedRetry!.dbAttachments, hasLength(2));
-      expect(persistedRetry.dbAttachments.map((attachment) => attachment.guid),
-          queued.attachments.map((attachment) => attachment.guid));
+      expect(
+        persistedRetry.dbAttachments.map((attachment) => attachment.guid),
+        queued.attachments.map((attachment) => attachment.guid),
+      );
+    });
+
+    for (final count in [1, 2]) {
+      test('caption retry retains one operation and remaps $count native attachment references', () async {
+        final chat = await fixture().chat('iMessage;-;caption-retry-$count');
+        final body = '${'\uFFFC' * count}caption';
+        final seeded = await fixture().message(
+          'failed-caption-$count',
+          chat,
+          t0,
+          text: body,
+          edit: (m) {
+            m.error = 4;
+            m.isSent = false;
+            m.hasAttachments = true;
+            m.attributedBody = [
+              AttributedBody(
+                string: body,
+                runs: [
+                  for (var i = 0; i < count; i++)
+                    Run(
+                      range: [i, 1],
+                      attributes: Attributes(messagePart: i, attachmentGuid: 'original-$count-$i'),
+                    ),
+                  Run(
+                    range: [count, 7],
+                    attributes: Attributes(messagePart: count),
+                  ),
+                ],
+              ),
+            ];
+          },
+        );
+        for (var i = 0; i < count; i++) {
+          await fixture().attachment(
+            'original-$count-$i',
+            seeded,
+            edit: (a) {
+              a.isOutgoing = true;
+              a.transferName = '$i.bin';
+            },
+          );
+        }
+        final failed = (await fixture().store.messageByGuid(seeded.guid!))!;
+        for (final a in failed.dbAttachments) {
+          final source = File(a.path);
+          source.parent.createSync(recursive: true);
+          source.writeAsBytesSync([1]);
+        }
+        final timeline = <Message>[failed];
+        final service = MessagesService(chat.guid);
+        service.init(chat, timeline.add, (_, {oldGuid}) {}, timeline.remove, (_) {}, timeline);
+        service.struct.addMessages([failed]);
+        service.messageStates[failed.guid!] = MessageState(failed);
+        await service.retryFailedMessage(failed, oldGuid: failed.guid);
+        expect(outgoing.items, hasLength(1));
+        expect(outgoing.items.single, isA<OutgoingMultiAttachment>());
+        final queued = outgoing.items.single as OutgoingMultiAttachment;
+        expect(queued.attachments, hasLength(count));
+        expect(
+          queued.message.attributedBody.single.runs
+              .where((r) => r.isAttachment)
+              .map((r) => r.attributes!.attachmentGuid),
+          queued.attachments.map((a) => a.guid),
+        );
+        final saved = (await fixture().store.messageByGuid(queued.message.guid!))!;
+        expect(
+          saved.attributedBody.single.runs.where((r) => r.isAttachment).map((r) => r.attributes!.attachmentGuid),
+          saved.dbAttachments.map((a) => a.guid),
+        );
+        final preserved = (await fixture().store.messageByGuid(failed.guid!))!;
+        expect(preserved.error, 4);
+        expect(
+          preserved.attributedBody.single.runs.where((r) => r.isAttachment).map((r) => r.attributes!.attachmentGuid),
+          [for (var i = 0; i < count; i++) 'original-$count-$i'],
+        );
+      });
+    }
+
+    test('URL preview retry resends its text, not Apple-generated preview images', () async {
+      final chat = await fixture().chat('iMessage;-;retry-generated-preview');
+      final seeded = await fixture().message(
+        'failed-generated-preview',
+        chat,
+        t0,
+        text: 'https://example.com/article',
+        edit: (m) {
+          m.error = 4;
+          m.isSent = false;
+          m.hasAttachments = true;
+          m.hasDdResults = true;
+          m.balloonBundleId = 'com.apple.messages.URLBalloonProvider';
+        },
+      );
+      for (var i = 0; i < 4; i++) {
+        await fixture().attachment('generated-$i', seeded);
+      }
+      final failed = (await fixture().store.messageByGuid(seeded.guid!))!;
+      final timeline = <Message>[failed];
+      final service = MessagesService(chat.guid);
+      service.init(chat, timeline.add, (_, {oldGuid}) {}, timeline.remove, (_) {}, timeline);
+      service.struct.addMessages([failed]);
+      service.messageStates[failed.guid!] = MessageState(failed);
+      await service.retryFailedMessage(failed, oldGuid: failed.guid);
+      expect(outgoing.items.single, isA<OutgoingMessage>());
+      expect(outgoing.items.single.message.text, 'https://example.com/article');
+      expect(outgoing.items.single.message.dbAttachments, isEmpty);
+      expect((await fixture().store.messageByGuid(failed.guid!))!.dbAttachments, hasLength(4));
     });
 
     test('missing attachment bytes do not publish or persist a retry attempt', () async {

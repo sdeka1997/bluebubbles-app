@@ -72,7 +72,12 @@ void main() {
   setUpAll(() => BitsdojoWindowPlatform.instance = _WindowPlatform());
   tearDownAll(() => BitsdojoWindowPlatform.instance = original);
 
-  for (final scenario in ['oldest moves newest', 'newest moves oldest', 'shared GUID promotion']) {
+  for (final scenario in [
+    'oldest moves newest',
+    'newest moves oldest',
+    'shared GUID promotion',
+    'retired batch tags',
+  ]) {
     testWidgets('$scenario follows finalized chronology without remounting its holder', (tester) async {
       Get.testMode = true;
       isIsolateOverride = true;
@@ -132,6 +137,23 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
+        if (scenario == 'retired batch tags') {
+          for (var i = 1; i <= 3; i++) {
+            final message = service.struct.getMessage('m$i')!;
+            message.metadata = {
+              'attachmentBatch': {'id': 'retired-local-tag', 'index': i - 1, 'count': 3},
+            };
+            await tester.runAsync(() => MessagingStore.current.replaceMessage(message.guid, message));
+            viewKey.currentState!.handleUpdatedMessage(message);
+          }
+          await tester.pumpAndSettle();
+          expect(
+            find.byType(MessageHolder),
+            findsNWidgets(3),
+            reason: 'local batch tags must never hide distinct server message rows',
+          );
+          return;
+        }
         final movesOlder = scenario == 'newest moves oldest';
         final guid = movesOlder ? 'm3' : 'm1';
         final otherGuid = movesOlder ? 'm1' : 'm3';

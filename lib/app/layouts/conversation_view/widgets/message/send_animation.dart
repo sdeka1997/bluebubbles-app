@@ -63,14 +63,14 @@ class _SendAnimationState extends CustomState<SendAnimation, SendData, Conversat
   }
 
   Attachment _outgoingAttachment(PlatformFile file) => Attachment(
-        isOutgoing: true,
-        mimeType: mime(file.path) ?? mime(file.name),
-        uti: "public.jpg",
-        transferName: file.name,
-        totalBytes: file.size,
-        metadata: file.path != null ? {'source_path': file.path} : null,
-        bytes: file.path == null ? file.bytes : null,
-      );
+    isOutgoing: true,
+    mimeType: mime(file.path) ?? mime(file.name),
+    uti: "public.jpg",
+    transferName: file.name,
+    totalBytes: file.size,
+    metadata: file.path != null ? {'source_path': file.path} : null,
+    bytes: file.path == null ? file.bytes : null,
+  );
 
   Future<void> send(SendData data) async {
     if (!_ownsSendCallback) return;
@@ -102,26 +102,95 @@ class _SendAnimationState extends CustomState<SendAnimation, SendData, Conversat
         PlayerController controller = PlayerController();
         controller
             .preparePlayer(
-                path: SettingsSvc.settings.sendSoundPath.value!, volume: SettingsSvc.settings.soundVolume.value / 100)
+              path: SettingsSvc.settings.sendSoundPath.value!,
+              volume: SettingsSvc.settings.soundVolume.value / 100,
+            )
             .then((_) => controller.startPlayer());
       }
     }
 
-    final sendTogether = attachments.length > 1 &&
+    Message? textMessage;
+    if (text.isNotEmpty || data.subject.isNotEmpty) {
+      final textSplit = MentionTextEditingController.splitText(text);
+      bool flag = false;
+      final newText = [];
+      if (textSplit.length > 1) {
+        for (String word in textSplit) {
+          if (word == MentionTextEditingController.escapingChar) flag = !flag;
+          int? index = flag ? int.tryParse(word) : null;
+          if (index != null) {
+            final mention = controller.textController.mentionables[index];
+            newText.add(mention);
+            continue;
+          }
+          if (word == MentionTextEditingController.escapingChar) {
+            continue;
+          }
+          newText.add(word.replaceAll(MentionTextEditingController.escapingChar, ""));
+        }
+        text = newText.join("");
+      }
+      int currentPos = 0;
+      textMessage = Message(
+        text: text.isEmpty && data.subject.isNotEmpty ? data.subject : text,
+        subject: text.isEmpty && data.subject.isNotEmpty ? null : data.subject,
+        threadOriginatorGuid: data.replyGuid,
+        threadOriginatorPart: "${data.replyPart ?? 0}:0:0",
+        expressiveSendStyleId: data.effectId,
+        dateCreated: DateTime.now(),
+        hasAttachments: false,
+        isFromMe: true,
+        handleId: 0,
+        hasDdResults: true,
+        attributedBody: [
+          if (textSplit.length > 1)
+            AttributedBody(
+              string: text,
+              runs: newText.whereType<Mentionable>().isEmpty
+                  ? []
+                  : newText.map((e) {
+                      if (e is Mentionable) {
+                        final run = Run(
+                          range: [currentPos, e.toString().length],
+                          attributes: Attributes(mention: e.address, messagePart: 0),
+                        );
+                        currentPos += e.toString().length;
+                        return run;
+                      } else {
+                        final run = Run(range: [currentPos, e.length], attributes: Attributes(messagePart: 0));
+                        currentPos += e.toString().length;
+                        return run;
+                      }
+                    }).toList(),
+            ),
+        ],
+      );
+    }
+
+    final sendTogether =
+        (attachments.length > 1 || (attachments.isNotEmpty && textMessage != null)) &&
         !data.isAudioMessage &&
         attachments.every((file) => file.balloonBundleId == null) &&
         SettingsSvc.canSendAttachmentsTogether;
     if (sendTogether) {
-      final message = Message(
-        text: "",
-        dateCreated: DateTime.now(),
-        hasAttachments: true,
-        isFromMe: true,
-        handleId: 0,
-        threadOriginatorGuid: data.replyGuid,
-        threadOriginatorPart: "${data.replyPart ?? 0}:0:0",
-        expressiveSendStyleId: data.effectId,
-      )..generateTempGuid();
+      final message =
+          textMessage ??
+          Message(
+            text: "",
+            dateCreated: DateTime.now(),
+            hasAttachments: true,
+            isFromMe: true,
+            handleId: 0,
+            threadOriginatorGuid: data.replyGuid,
+            threadOriginatorPart: "${data.replyPart ?? 0}:0:0",
+            expressiveSendStyleId: data.effectId,
+          );
+      if (textMessage != null) {
+        message.text = text;
+        message.subject = data.subject.isEmpty ? null : data.subject;
+      }
+      message.hasAttachments = true;
+      message.generateTempGuid();
       await OutgoingMsgHandler.queue(
         OutgoingMultiAttachment(
           chat: controller.chat,
@@ -155,80 +224,16 @@ class _SendAnimationState extends CustomState<SendAnimation, SendData, Conversat
       }
     }
 
-    if (text.isNotEmpty || data.subject.isNotEmpty) {
-      final textSplit = MentionTextEditingController.splitText(text);
-      bool flag = false;
-      final newText = [];
-      if (textSplit.length > 1) {
-        for (String word in textSplit) {
-          if (word == MentionTextEditingController.escapingChar) flag = !flag;
-          int? index = flag ? int.tryParse(word) : null;
-          if (index != null) {
-            final mention = controller.textController.mentionables[index];
-            newText.add(mention);
-            continue;
-          }
-          if (word == MentionTextEditingController.escapingChar) {
-            continue;
-          }
-          newText.add(word.replaceAll(MentionTextEditingController.escapingChar, ""));
-        }
-        text = newText.join("");
+    if (!sendTogether && textMessage != null) {
+      // In the separate-message fallback, only the first attachment owns the reply.
+      if (attachments.isNotEmpty) {
+        textMessage.threadOriginatorGuid = null;
+        textMessage.threadOriginatorPart = null;
       }
-      int currentPos = 0;
-      final _message = Message(
-        text: text.isEmpty && data.subject.isNotEmpty ? data.subject : text,
-        subject: text.isEmpty && data.subject.isNotEmpty ? null : data.subject,
-        threadOriginatorGuid: attachments.isEmpty ? data.replyGuid : null,
-        threadOriginatorPart: attachments.isEmpty ? "${data.replyPart ?? 0}:0:0" : null,
-        expressiveSendStyleId: data.effectId,
-        dateCreated: DateTime.now(),
-        hasAttachments: false,
-        isFromMe: true,
-        handleId: 0,
-        hasDdResults: true,
-        attributedBody: [
-          if (textSplit.length > 1)
-            AttributedBody(
-              string: text,
-              runs: newText.whereType<Mentionable>().isEmpty
-                  ? []
-                  : newText.map((e) {
-                      if (e is Mentionable) {
-                        final run = Run(
-                            range: [currentPos, e.toString().length],
-                            attributes: Attributes(
-                              mention: e.address,
-                              messagePart: 0,
-                            ));
-                        currentPos += e.toString().length;
-                        return run;
-                      } else {
-                        final run = Run(
-                          range: [currentPos, e.length],
-                          attributes: Attributes(
-                            messagePart: 0,
-                          ),
-                        );
-                        currentPos += e.toString().length;
-                        return run;
-                      }
-                    }).toList(),
-            ),
-        ],
-      );
-      // The persisted outgoing row owns the only visual transition. Queue it
-      // directly; there is no separate overlay or landing target to protect.
       OutgoingMsgHandler.queue(
-        (_message.attributedBody.isNotEmpty)
-            ? OutgoingMultipartMessage(
-                chat: controller.chat,
-                message: _message,
-              )
-            : OutgoingMessage(
-                chat: controller.chat,
-                message: _message,
-              ),
+        textMessage.attributedBody.isNotEmpty
+            ? OutgoingMultipartMessage(chat: controller.chat, message: textMessage)
+            : OutgoingMessage(chat: controller.chat, message: textMessage),
       );
     }
     if (_ownsSendCallback) super.updateWidget(data);
@@ -236,5 +241,4 @@ class _SendAnimationState extends CustomState<SendAnimation, SendData, Conversat
 
   @override
   Widget build(BuildContext context) => const SizedBox.shrink();
-
 }

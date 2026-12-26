@@ -171,10 +171,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  for (final authored in [
-    'https://example.com/article\norder test',
-    'order test\nhttps://example.com/article',
-  ]) {
+  for (final authored in ['https://example.com/article\norder test', 'order test\nhttps://example.com/article']) {
     testWidgets('text and URL preserve authored order in one queued send: $authored', (tester) async {
       final c = makeController();
       await tester.pumpWidget(app(c));
@@ -196,9 +193,7 @@ void main() {
 
     expect(find.byType(BackdropFilter), findsNothing);
     expect(find.byType(AnimatedPositioned), findsNothing);
-    final source = File(
-      'lib/app/layouts/conversation_view/widgets/message/send_animation.dart',
-    ).readAsStringSync();
+    final source = File('lib/app/layouts/conversation_view/widgets/message/send_animation.dart').readAsStringSync();
     expect(source, isNot(contains('messageListGate')));
 
     await tester.pumpWidget(const SizedBox.shrink());
@@ -240,10 +235,7 @@ void main() {
 
     expect(outgoing.queued, hasLength(2));
     expect(outgoing.queued, everyElement(isA<OutgoingAttachment>()));
-    expect(
-      outgoing.queued.map((item) => (item as OutgoingAttachment).attachment.transferName),
-      ['one.jpg', 'two.jpg'],
-    );
+    expect(outgoing.queued.map((item) => (item as OutgoingAttachment).attachment.transferName), ['one.jpg', 'two.jpg']);
     expect(outgoing.queued.every((item) => item.message.metadata == null), isTrue);
 
     await tester.pumpWidget(const SizedBox.shrink());
@@ -281,24 +273,50 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('multipart attachments and text remain two visual Apple components', (tester) async {
+  testWidgets('native attachment composition preserves subject-only content and reply/effect', (tester) async {
     SettingsSvc.settings.enablePrivateAPI.value = true;
     SettingsSvc.settings.privateAPIAttachmentSend.value = true;
     final c = makeController();
     await tester.pumpWidget(app(c));
-    final files = [
-      PlatformFile(name: 'one.jpg', size: 1, path: '/one.jpg'),
-      PlatformFile(name: 'two.jpg', size: 1, path: '/two.jpg'),
-    ];
-
-    await c.send(SendData(attachments: files, text: 'caption', subject: ''));
-
-    expect(outgoing.queued, hasLength(2));
-    expect(outgoing.queued.first, isA<OutgoingMultiAttachment>());
-    expect((outgoing.queued.first as OutgoingMultiAttachment).attachments, hasLength(2));
-    expect(outgoing.queued.last, isA<OutgoingMessage>());
-    expect(outgoing.queued.last.message.text, 'caption');
-
+    await c.send(
+      SendData(
+        attachments: [original],
+        text: '',
+        subject: 'Photo subject',
+        replyGuid: 'original-message',
+        replyPart: 2,
+        effectId: 'com.apple.MobileSMS.expressivesend.impact',
+      ),
+    );
+    expect(outgoing.queued, hasLength(1));
+    final queued = outgoing.queued.single as OutgoingMultiAttachment;
+    expect(queued.message.text, isEmpty);
+    expect(queued.message.subject, 'Photo subject');
+    expect(queued.message.threadOriginatorGuid, 'original-message');
+    expect(queued.message.threadOriginatorPart, '2:0:0');
+    expect(queued.message.expressiveSendStyleId, 'com.apple.MobileSMS.expressivesend.impact');
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  for (final count in [1, 2]) {
+    testWidgets('attachments and caption queue one native operation ($count files)', (tester) async {
+      SettingsSvc.settings.enablePrivateAPI.value = true;
+      SettingsSvc.settings.privateAPIAttachmentSend.value = true;
+      final c = makeController();
+      await tester.pumpWidget(app(c));
+      final files = [
+        PlatformFile(name: 'one.jpg', size: 1, path: '/one.jpg'),
+        PlatformFile(name: 'two.jpg', size: 1, path: '/two.jpg'),
+      ];
+
+      await c.send(SendData(attachments: files.take(count).toList(), text: 'caption', subject: ''));
+
+      expect(outgoing.queued, hasLength(1));
+      final operation = outgoing.queued.single as OutgoingMultiAttachment;
+      expect(operation.attachments, hasLength(count));
+      expect(operation.message.text, 'caption');
+
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
 }

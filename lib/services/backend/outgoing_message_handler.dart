@@ -970,8 +970,8 @@ class OutgoingMessageHandler {
 
   /// Validates and stages every attachment before publishing one multipart row.
   Future<Message> prepMultipartAttachments(Chat chat, Message message, List<Attachment> attachments) async {
-    if (attachments.length < 2) {
-      throw StateError('Multipart attachment prep requires at least two attachments');
+    if (attachments.isEmpty) {
+      throw StateError('Multipart attachment prep requires at least one attachment');
     }
     for (final attachment in attachments) {
       _validateOutgoingAttachmentSource(attachment);
@@ -1229,25 +1229,58 @@ class OutgoingMessageHandler {
     }
 
     final tempGuid = m.guid!;
-    final parts = m.attributedBody.isEmpty
-        ? <Map<String, dynamic>>[]
-        : m.attributedBody.first.runs
+    final runs = m.attributedBody.isEmpty ? <Run>[] : m.attributedBody.first.runs;
+    final nativeFileRuns = attachments.isEmpty ? <Run>[] : runs.where((run) => run.isAttachment).toList();
+    final nativeFileParts = {
+      for (final run in nativeFileRuns) run.attributes!.attachmentGuid!: run.attributes!.messagePart,
+    };
+    final nativeFilePositions = {for (final run in nativeFileRuns) run.attributes!.attachmentGuid!: run.range.first};
+    if (nativeFileRuns.isNotEmpty &&
+        (nativeFileParts.length != attachments.length ||
+            attachments.any((attachment) => nativeFileParts[attachment.guid] == null))) {
+      throw StateError('Native composition attachment identities do not match this send');
+    }
+    final bodyPartOffset = nativeFileRuns.isEmpty ? attachments.length : 0;
+    final parts = runs.isEmpty
+        ? <Map<String, dynamic>>[
+            if (m.text?.isNotEmpty ?? false)
+              {
+                'text': m.text,
+                'partIndex': bodyPartOffset,
+                if (attachments.isNotEmpty) 'compositionPosition': attachments.length,
+              },
+          ]
+        : runs
+              .where((run) => !run.isAttachment)
               .map(
-                (e) => {
-                  'text': m.attributedBody.first.string.substring(e.range.first, e.range.first + e.range.last),
-                  'mention': e.attributes!.mention,
-                  'partIndex': e.attributes!.messagePart,
+                (run) => {
+                  'text': m.attributedBody.first.string.substring(run.range.first, run.range.first + run.range.last),
+                  'mention': run.attributes?.mention,
+                  'partIndex': bodyPartOffset + (run.attributes?.messagePart ?? 0),
+                  if (attachments.isNotEmpty)
+                    'compositionPosition': (nativeFileRuns.isEmpty ? attachments.length : 0) + run.range.first,
                 },
               )
               .toList();
-    final attachmentDescriptors = attachments
-        .map((attachment) => {'path': attachment.path, 'name': attachment.transferName, 'guid': attachment.guid})
+    final attachmentDescriptors = attachments.indexed
+        .map(
+          (entry) => {
+            'path': entry.$2.path,
+            'name': entry.$2.transferName,
+            'guid': entry.$2.guid,
+            'partIndex': nativeFileParts[entry.$2.guid] ?? entry.$1,
+            'compositionPosition': nativeFilePositions[entry.$2.guid] ?? entry.$1,
+          },
+        )
         .toList();
     final cancellation = attachments.isEmpty ? null : CancelToken();
     if (cancellation != null) {
       _multipartCancelTokens[tempGuid] = cancellation;
       unawaited(
-        cancellation.whenCancel.then((_) => SendMessageInterface.cancelMultipartMessage(tempGuid)).catchError((error, stack) {
+        cancellation.whenCancel.then((_) => SendMessageInterface.cancelMultipartMessage(tempGuid)).catchError((
+          error,
+          stack,
+        ) {
           Logger.warn('Failed to relay multipart cancellation for $tempGuid', error: error, trace: stack, tag: _tag);
         }),
       );
@@ -1393,8 +1426,11 @@ class OutgoingMessageHandler {
           final newDir = Directory(confirmed.directory);
           if (oldDir.existsSync() && !newDir.existsSync()) oldDir.renameSync(newDir.path);
         } catch (ex) {
-          Logger.warn('Failed to move multipart attachment directory $localGuid → ${confirmed.guid}',
-              error: ex, tag: _tag);
+          Logger.warn(
+            'Failed to move multipart attachment directory $localGuid → ${confirmed.guid}',
+            error: ex,
+            tag: _tag,
+          );
         }
       }
       attachmentProgress.removeWhere((progress) => progress.guid == localGuid);
@@ -1408,8 +1444,7 @@ class OutgoingMessageHandler {
           oldMessageDir.renameSync(newMessageDir.path);
         }
       } catch (ex) {
-        Logger.warn('Failed to move multipart message directory $tempGuid → ${newMessage.guid}',
-            error: ex, tag: _tag);
+        Logger.warn('Failed to move multipart message directory $tempGuid → ${newMessage.guid}', error: ex, tag: _tag);
       }
     }
   }

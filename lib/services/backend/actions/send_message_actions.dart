@@ -142,11 +142,13 @@ class SendMessageActions {
     final parts = <Map<String, dynamic>>[];
     for (int i = 0; i < attachments.length; i++) {
       final attachment = attachments[i];
+      final partIndex = attachment['partIndex'] as int? ?? i;
       final serverPath = await upload(attachment);
       parts.add({
         'attachment': serverPath,
         'name': attachment['name'],
-        'partIndex': i,
+        'partIndex': partIndex,
+        if (attachment['compositionPosition'] != null) 'compositionPosition': attachment['compositionPosition'],
       });
     }
     return parts;
@@ -201,6 +203,20 @@ class SendMessageActions {
         ),
       );
 
+      if (attachments.isNotEmpty) {
+        // A part may contain both text and media. Preserve its actual source
+        // positions, not a content-type priority or the part number alone.
+        final indexed = parts.indexed.toList();
+        indexed.sort((a, b) {
+          final aPosition = (a.$2['compositionPosition'] ?? a.$2['partIndex']) as int;
+          final bPosition = (b.$2['compositionPosition'] ?? b.$2['partIndex']) as int;
+          final byPosition = aPosition.compareTo(bPosition);
+          return byPosition != 0 ? byPosition : a.$1.compareTo(b.$1);
+        });
+        parts
+          ..clear()
+          ..addAll(indexed.map((entry) => Map<String, dynamic>.from(entry.$2)..remove('compositionPosition')));
+      }
       return await _readConfirmation(
         () => HttpSvc.message.sendMultipart(
           chatGuid,

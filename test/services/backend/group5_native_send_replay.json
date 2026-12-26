@@ -1,0 +1,150 @@
+{
+  "provenance": "Anonymized relative-time metadata from the approved scanned-link control. No bodies, real identities, native row IDs, or absolute timestamps retained. Current expectation follows the actual server repository ordering after the explicit user decision; the original Mac Air reference is retained separately for backlog #36. Neither is a production type/direction rule.",
+  "snapshots": [
+    {
+      "role": "sent-body",
+      "nativeId": 1,
+      "createdUs": 0,
+      "deliveredUs": null,
+      "readUs": null,
+      "isFromMe": true,
+      "isSent": false,
+      "error": 0,
+      "balloon": null,
+      "attachmentCount": 0
+    },
+    {
+      "role": "sent-link",
+      "nativeId": 2,
+      "createdUs": 6369,
+      "deliveredUs": null,
+      "readUs": null,
+      "isFromMe": true,
+      "isSent": false,
+      "error": 0,
+      "balloon": "com.apple.messages.URLBalloonProvider",
+      "attachmentCount": 0
+    },
+    {
+      "role": "sent-body",
+      "nativeId": 1,
+      "createdUs": 390108,
+      "deliveredUs": null,
+      "readUs": null,
+      "isFromMe": true,
+      "isSent": true,
+      "error": 0,
+      "balloon": null,
+      "attachmentCount": 0
+    },
+    {
+      "role": "sent-body",
+      "nativeId": 1,
+      "createdUs": 390108,
+      "deliveredUs": 2577113,
+      "readUs": 2619957,
+      "isFromMe": true,
+      "isSent": true,
+      "error": 0,
+      "balloon": null,
+      "attachmentCount": 0
+    },
+    {
+      "role": "received-body",
+      "nativeId": 3,
+      "createdUs": 0,
+      "deliveredUs": null,
+      "readUs": null,
+      "isFromMe": false,
+      "isSent": false,
+      "error": 0,
+      "balloon": null,
+      "attachmentCount": 0
+    },
+    {
+      "role": "received-body",
+      "nativeId": 3,
+      "createdUs": 0,
+      "deliveredUs": null,
+      "readUs": 2968211,
+      "isFromMe": false,
+      "isSent": false,
+      "error": 0,
+      "balloon": null,
+      "attachmentCount": 0
+    },
+    {
+      "role": "sent-link",
+      "nativeId": 2,
+      "createdUs": 6369,
+      "deliveredUs": null,
+      "readUs": null,
+      "isFromMe": true,
+      "isSent": false,
+      "error": 0,
+      "balloon": "com.apple.messages.URLBalloonProvider",
+      "attachmentCount": 4
+    },
+    {
+      "role": "sent-link",
+      "nativeId": 2,
+      "createdUs": 4265108,
+      "deliveredUs": null,
+      "readUs": null,
+      "isFromMe": true,
+      "isSent": false,
+      "error": 0,
+      "balloon": "com.apple.messages.URLBalloonProvider",
+      "attachmentCount": 4
+    },
+    {
+      "role": "sent-link",
+      "nativeId": 2,
+      "createdUs": 4265108,
+      "deliveredUs": null,
+      "readUs": null,
+      "isFromMe": true,
+      "isSent": true,
+      "error": 0,
+      "balloon": "com.apple.messages.URLBalloonProvider",
+      "attachmentCount": 4
+    },
+    {
+      "role": "sent-link",
+      "nativeId": 2,
+      "createdUs": 4265108,
+      "deliveredUs": 6452555,
+      "readUs": 6510024,
+      "isFromMe": true,
+      "isSent": true,
+      "error": 0,
+      "balloon": "com.apple.messages.URLBalloonProvider",
+      "attachmentCount": 4
+    },
+    {
+      "role": "received-link",
+      "nativeId": 4,
+      "createdUs": 6369,
+      "deliveredUs": null,
+      "readUs": null,
+      "isFromMe": false,
+      "isSent": false,
+      "error": 0,
+      "balloon": "com.apple.messages.URLBalloonProvider",
+      "attachmentCount": 0
+    }
+  ],
+  "airReferenceOrder": [
+    "sent-body",
+    "received-body",
+    "sent-link",
+    "received-link"
+  ],
+  "expectedServerFinalOrder": [
+    "received-body",
+    "received-link",
+    "sent-body",
+    "sent-link"
+  ],
+  "acceptedPolicy": "User explicitly chose server-order parity for current work; Air/server discrepancy is deferred as backlog #36. Preserve Air reference as evidence, not current acceptance."
+}

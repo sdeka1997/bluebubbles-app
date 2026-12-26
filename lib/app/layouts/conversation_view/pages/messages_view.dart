@@ -12,7 +12,6 @@ import 'package:bluebubbles/database/store/messaging_store.dart';
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/helpers/helpers.dart';
 import 'package:bluebubbles/services/services.dart';
-import 'package:bluebubbles/services/ui/message/attachment_batch_presentation.dart';
 import 'package:bluebubbles/utils/logger/logger.dart';
 import 'package:collection/collection.dart';
 import 'package:defer_pointer/defer_pointer.dart';
@@ -699,15 +698,6 @@ class MessagesViewState extends State<MessagesView> with MessagesServiceMixin, T
                           ValueListenableBuilder<int>(
                             valueListenable: _listVersion,
                             builder: (context, version, child) {
-                              final attachmentBatches = AttachmentBatchPresentation.forTimeline(
-                                _messages,
-                                ownsReceipt: (message) {
-                                  if (message.guid == null) return false;
-                                  final state = messageService.getMessageStateIfExists(message.guid!);
-                                  return state?.showDeliveredIndicator.value == true ||
-                                      state?.showReadIndicator.value == true;
-                                },
-                              );
                               return SliverAnimatedList(
                                 key: _listKey,
                                 initialItemCount: _messages.length + 1,
@@ -737,10 +727,6 @@ class MessagesViewState extends State<MessagesView> with MessagesServiceMixin, T
                                     }
 
                                     final message = _messages[index];
-                                    final attachmentBatch = attachmentBatches[message];
-                                    if (attachmentBatch != null && !attachmentBatch.isLeader) {
-                                      return const SizedBox.shrink();
-                                    }
                                     final previousForTransport = message.isGroupEvent
                                         ? null
                                         : TransportSeparator.olderTimelineMessage(_messages, index);
@@ -763,7 +749,6 @@ class MessagesViewState extends State<MessagesView> with MessagesServiceMixin, T
                                             showTimelineTransport: true,
                                             olderTransportMessage: previousForTransport,
                                             startsHistory: noMoreMessages && previousForTransport == null,
-                                            attachmentBatch: attachmentBatch?.attachments ?? const [],
                                           ),
                                         ),
                                       ),
