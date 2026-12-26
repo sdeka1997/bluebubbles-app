@@ -899,24 +899,50 @@ class Message {
     }
   }
 
-  /// Preserves creation time for ordinary sparse copies, but when a local
-  /// temporary send acquires its permanent Apple identity, adopts Apple's
-  /// authored chronology before the GUID is replaced.
+  /// Whether this server copy names the same permanent Apple row.
+  bool hasSameAppleIdentityAs(Message other) =>
+      guid != null && guid == other.guid && !guid!.startsWith('temp-') &&
+      originalROWID != null && originalROWID! > 0 &&
+      (other.originalROWID == null || originalROWID == other.originalROWID);
+
+  /// Apple may finalize a row's creation date after data detection/sending.
+  /// A later exact-row timestamp is new chronology even with tied receipts.
+  bool hasNewerAppleCreationDateThan(Message other) =>
+      hasSameAppleIdentityAs(other) && dateCreated != null &&
+      (other.dateCreated == null || dateCreated!.isAfter(other.dateCreated!));
+
+  /// Adopt initial Apple chronology and later exact-row finalization. Sparse
+  /// status copies retain their old behavior; stale exact-row dates cannot
+  /// undo a finalized timestamp.
   static void reconcileCreationDate(Message stored, Message incoming) {
     final promotesTemporaryIdentity =
         (stored.guid?.startsWith('temp-') ?? false) &&
         (incoming.guid?.isNotEmpty ?? false) &&
         !(incoming.guid?.startsWith('temp-') ?? true);
-    if (promotesTemporaryIdentity && incoming.dateCreated != null) {
+    if (incoming.dateCreated != null &&
+        (promotesTemporaryIdentity || incoming.hasNewerAppleCreationDateThan(stored))) {
       stored.dateCreated = incoming.dateCreated;
     } else {
       stored.dateCreated ??= incoming.dateCreated;
     }
   }
 
+  /// Apple identity and preview availability survive sparse status receipts.
+  /// Share this rule with persistent replacement before publishing readback.
+  static void reconcileAppleFields(Message stored, Message incoming) {
+    stored.originalROWID = incoming.originalROWID ?? stored.originalROWID;
+    stored.balloonBundleId = incoming.balloonBundleId ?? stored.balloonBundleId;
+    if (stored.hasDdResults == null || incoming.hasDdResults == true) {
+      stored.hasDdResults = incoming.hasDdResults ?? stored.hasDdResults;
+    }
+    stored.hasApplePayloadData = stored.hasApplePayloadData || incoming.hasApplePayloadData;
+    stored.hasAttachments = stored.hasAttachments || incoming.hasAttachments;
+  }
+
   static Message merge(Message existing, Message newMessage) {
-    reconcileFields(existing, newMessage);
     reconcileCreationDate(existing, newMessage);
+    reconcileAppleFields(existing, newMessage);
+    reconcileFields(existing, newMessage);
     existing.guid = newMessage.guid ?? existing.guid;
     existing.isSent = newMessage.isSent;
     existing.error = newMessage.error;
@@ -951,22 +977,8 @@ class Message {
       existing.dateDeleted = newMessage.dateDeleted;
     }
 
-    // Update has Dd results
-    if ((existing.hasDdResults == null && newMessage.hasDdResults != null) ||
-        (!existing.hasDdResults! && newMessage.hasDdResults!)) {
-      existing.hasDdResults = newMessage.hasDdResults;
-    }
-
     // Update metadata
     existing.metadata = mergeTopLevelDicts(existing.metadata, newMessage.metadata);
-
-    // Update original ROWID
-    existing.originalROWID = newMessage.originalROWID ?? existing.originalROWID;
-
-    // Update attachments flag
-    if (!existing.hasAttachments && newMessage.hasAttachments) {
-      existing.hasAttachments = newMessage.hasAttachments;
-    }
 
     // Update chat
     if (!existing.chat.hasValue && newMessage.chat.hasValue) {
@@ -983,10 +995,7 @@ class Message {
       existing.dbAttachments.addAll(newMessage.dbAttachments);
     }
 
-    // Sparse receipts omit balloon identity/payload availability. Retain known
-    // values, while allowing a late Apple balloon to upgrade a plain message.
-    existing.balloonBundleId = newMessage.balloonBundleId ?? existing.balloonBundleId;
-    existing.hasApplePayloadData = existing.hasApplePayloadData || newMessage.hasApplePayloadData;
+    // Retain payload content independently of sparse preview availability.
     existing.payloadData = newMessage.payloadData ?? existing.payloadData;
 
     if (!existing.wasDeliveredQuietly && newMessage.wasDeliveredQuietly) {
@@ -1082,6 +1091,7 @@ class Message {
   /// the same error state, and fills a field [stored] lacks. A stale copy carrying formatting
   /// never reverts a later edit or clears a send error.
   bool supersedes(Message stored) =>
+      hasNewerAppleCreationDateThan(stored) ||
       hasNewerSendEvidenceThan(stored) ||
       isNewerThan(stored) ||
       (!stored.isNewerThan(this) && error == stored.error && fillsGapsIn(stored));

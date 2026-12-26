@@ -1,3 +1,4 @@
+import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/interactive/stable_preview_layout.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/interactive/cupertino_url_preview.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/interactive/expressive_url_preview.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/interactive/url_preview_controller.dart';
@@ -7,6 +8,7 @@ import 'package:bluebubbles/app/state/message_state_scope.dart';
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/helpers/helpers.dart';
 import 'package:flutter/material.dart';
+import 'package:get/get.dart';
 
 /// Link preview card.
 ///
@@ -25,18 +27,13 @@ class UrlPreview extends StatefulWidget {
   final UrlPreviewData data;
   final PlatformFile? file;
 
-  const UrlPreview({
-    super.key,
-    required this.data,
-    this.file,
-  });
+  const UrlPreview({super.key, required this.data, this.file});
 
   @override
   State<StatefulWidget> createState() => _UrlPreviewState();
 }
 
-class _UrlPreviewState extends State<UrlPreview>
-    with TickerProviderStateMixin, ThemeHelpers {
+class _UrlPreviewState extends State<UrlPreview> with TickerProviderStateMixin, ThemeHelpers {
   late final UrlPreviewController controller;
 
   @override
@@ -68,11 +65,36 @@ class _UrlPreviewState extends State<UrlPreview>
 
   @override
   Widget build(BuildContext context) {
-    final card = iOS ? CupertinoUrlPreview(controller: controller) : ExpressiveUrlPreview(controller: controller);
+    Widget card = iOS ? CupertinoUrlPreview(controller: controller) : ExpressiveUrlPreview(controller: controller);
 
     // Reply bubbles are laid out compactly and carry no image or affordance, so
     // they keep shrink-wrapping.
     if (controller.inReply) return card;
+
+    final state = context.getInheritedWidgetOfExactType<MessageStateScope>()?.messageState;
+    if (state != null && widget.file == null && !MessageCloneScope.of(context)) {
+      final previewCard = card;
+      final textScaler = MediaQuery.textScalerOf(context);
+      final theme = Theme.of(context);
+      final iosSkin = iOS;
+      card = Obx(
+        () => StablePreviewLayout(
+          memory: state.previewLayoutMemory,
+          identity: (
+            widget.data.originalUrl,
+            widget.data.url,
+            widget.data.title,
+            widget.data.summary,
+            state.dateEdited.value,
+            state.previewRefreshKey.value,
+            textScaler,
+            theme,
+            iosSkin,
+          ),
+          child: previewCard,
+        ),
+      );
+    }
 
     // Take the full width offered, rather than the width the current content
     // happens to want. Without this the card is sized by whatever it holds at

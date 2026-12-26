@@ -1,4 +1,6 @@
 import 'dart:io';
+import 'dart:typed_data';
+import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/interactive/stable_preview_layout.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:bluebubbles/helpers/helpers.dart';
@@ -65,6 +67,66 @@ void main() {
       await GetIt.I.unregister<FilesystemService>();
       dir.deleteSync(recursive: true);
     });
+    testWidgets('location preview parts do not share timeline URL height memory', (tester) async {
+      final state = MessageState(Message(guid: 'location-parts', isFromMe: true));
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(extensions: const [BubbleText(bubbleText: TextStyle())]),
+          home: Scaffold(
+            body: MessageStateScope(
+              messageState: state,
+              child: Column(
+                children: [
+                  for (final name in ['first.vcf', 'second.vcf'])
+                    UrlPreview(
+                      data: UrlPreviewData(title: 'Shared location'),
+                      file: PlatformFile(name: name, size: 0, bytes: Uint8List(0)),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.byType(UrlPreview), findsNWidgets(2));
+      expect(find.byType(StablePreviewLayout), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('production URL wrapper reacts to refresh and edit identities', (tester) async {
+      SettingsSvc.settings.linkPreviewPolicy.value = LinkPreviewPolicy.never;
+      MetadataHelper.fetcher = RecordingFetcher();
+      final state = MessageState(Message(guid: 'preview-identity', text: 'https://example.com/post', isFromMe: true));
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(extensions: const [BubbleText(bubbleText: TextStyle())]),
+          home: Scaffold(
+            body: MessageStateScope(
+              messageState: state,
+              child: UrlPreview(
+                data: UrlPreviewData(originalUrl: 'https://example.com/post', title: 'Preview'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      final original = tester.widget<StablePreviewLayout>(find.byType(StablePreviewLayout));
+      expect(original.memory, same(state.previewLayoutMemory));
+      state.dateEdited.value = ms(t0);
+      await tester.pump();
+      final edited = tester.widget<StablePreviewLayout>(find.byType(StablePreviewLayout));
+      expect(edited.identity, isNot(original.identity));
+      state.previewRefreshKey.value++;
+      await tester.pump();
+      final refreshed = tester.widget<StablePreviewLayout>(find.byType(StablePreviewLayout));
+      expect(refreshed.identity, isNot(edited.identity));
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    });
+
     // Host routing/privacy coverage only: metadata fetch returns a labeled failure,
     // so these assertions do not claim remote metadata or image availability.
     for (final incoming in [false, true]) {

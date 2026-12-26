@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:bluebubbles/services/ui/message/preview_layout_memory.dart';
 
 import 'package:bluebubbles/app/state/attachment_state.dart';
 import 'package:bluebubbles/app/state/handle_state.dart';
@@ -103,6 +104,9 @@ class MessageState extends StatefulController {
   /// re-fetch. The "refresh preview" popup action clears `message.metadata`
   /// and bumps this key - each widget owns how it re-fetches its own content.
   final RxInt previewRefreshKey = 0.obs;
+
+  /// One lightweight layout measurement; discarded with this message state.
+  final PreviewLayoutMemory previewLayoutMemory = PreviewLayoutMemory();
 
   // ========== Widget Controller Fields (merged from MessageWidgetController) ==========
 

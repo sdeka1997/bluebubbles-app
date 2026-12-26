@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:bluebubbles/database/sqlite/message_repo.dart';
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/app/state/message_state.dart';
 import 'package:bluebubbles/app/state/chat_state.dart';
@@ -21,6 +22,174 @@ void main() {
       await GetIt.I.unregister<FilesystemService>();
       dir.deleteSync(recursive: true);
     });
+    test('HTTP promotion preserves Apple preview identity through persistence and UI', () async {
+      final chat = await fixture().chat('iMessage;-;preview-contract');
+      await fixture().message('temp-preview-contract', chat, t0,
+          edit: (m) => m.text = 'order test https://example.com/article');
+      final pending = (await fixture().store.messageByGuid('temp-preview-contract'))!;
+      final state = MessageState(pending);
+      final service = MessagesService(chat.guid)..chat = chat;
+      service.struct.addMessages([pending]);
+      service.messageStates[pending.guid!] = state;
+      service.updateFunc = (Message message, {String? oldGuid}) {};
+      final accepted = await reconcileAcceptedMessage(chat, pending.guid!, Message(
+        guid: 'real-preview-contract',
+        text: 'https://example.com/article',
+        dateCreated: ms(t0),
+        isFromMe: true,
+        isSent: true,
+        originalROWID: 812360,
+        balloonBundleId: 'com.apple.messages.URLBalloonProvider',
+        hasDdResults: true,
+        hasApplePayloadData: true,
+      ));
+      service.updateMessage(accepted, oldGuid: 'temp-preview-contract');
+      for (final message in [accepted,
+        (await fixture().store.messageByGuid('real-preview-contract'))!,
+        service.struct.getMessage('real-preview-contract')!, state.message]) {
+        expect(message.originalROWID, 812360);
+        expect(message.balloonBundleId, 'com.apple.messages.URLBalloonProvider');
+        expect(message.hasDdResults, isTrue);
+        expect(message.hasApplePayloadData, isTrue);
+        expect(message.sendStatus, MessageSendStatus.sent);
+      }
+      expect(await fixture().store.messageByGuid('temp-preview-contract'), isNull);
+    });
+
+    for (final socketFirst in [false, true]) {
+      for (final confirmPreview in [false, true]) {
+        for (final textFirst in [false, true]) {
+          test('split Apple rows retain identity socket=$socketFirst preview=$confirmPreview textFirst=$textFirst', () async {
+            final chat = await fixture().chat('iMessage;-;split-contract');
+            const url = 'https://example.com/article';
+            const text = 'order test';
+            await fixture().message('temp-compound', chat, t0 + 100,
+                edit: (m) { m.text = textFirst ? '$text\n$url' : '$url\n$text'; m.isSent = false; });
+            final pending = (await fixture().store.messageByGuid('temp-compound'))!;
+            final service = MessagesService(chat.guid)..chat = chat;
+            service.updateFunc = (Message message, {String? oldGuid}) {};
+            service.struct.addMessages([pending]);
+            service.messageStates[pending.guid!] = MessageState(pending);
+            final selected = confirmPreview ? 'out-url' : 'out-text';
+            final dates = {'out-text': t0 + (textFirst ? 0 : 1), 'out-url': t0 + (textFirst ? 1 : 0)};
+            for (final guid in ['out-text', 'out-url', 'in-text', 'in-url']) {
+              if (!socketFirst && guid == selected) continue;
+              final isUrl = guid.endsWith('url');
+              await fixture().message(guid, chat, dates[isUrl ? 'out-url' : 'out-text']!, edit: (m) {
+                m.text = isUrl ? url : text;
+                m.isFromMe = guid.startsWith('out-');
+                m.isSent = guid.startsWith('out-') ? true : null;
+              });
+              final loaded = (await fixture().store.messageByGuid(guid))!;
+              service.struct.addMessages([loaded]);
+              service.messageStates[guid] = MessageState(loaded);
+            }
+            final accepted = await reconcileAcceptedMessage(chat, pending.guid!, Message(
+              guid: selected, text: confirmPreview ? url : text,
+              dateCreated: ms(dates[selected]!), isFromMe: true, isSent: true,
+            ));
+            service.updateMessage(accepted, oldGuid: 'temp-compound');
+            expect(await fixture().store.messageByGuid('temp-compound'), isNull);
+            for (final guid in ['out-text', 'out-url', 'in-text', 'in-url']) {
+              final stored = (await fixture().store.messageByGuid(guid))!;
+              final shown = service.struct.getMessage(guid)!;
+              expect(shown.guid, guid);
+              expect(shown.text, guid.endsWith('url') ? url : text);
+              expect(shown.isFromMe, guid.startsWith('out-'));
+              expect(shown.dateCreated, stored.dateCreated);
+            }
+            final receipt = await reconcileAcceptedMessage(chat, selected, Message(
+              guid: selected, isFromMe: true, dateRead: ms(t0 + 200),
+            ));
+            service.updateMessage(receipt);
+            expect(service.messageStates[selected]!.message.sendStatus, MessageSendStatus.read);
+            final sibling = confirmPreview ? 'out-text' : 'out-url';
+            expect(service.messageStates[sibling]!.message.sendStatus, MessageSendStatus.sent);
+            final outgoing = [service.struct.getMessage('out-text')!, service.struct.getMessage('out-url')!]..sort(Message.sort);
+            expect(outgoing.first.guid, textFirst ? 'out-url' : 'out-text');
+          });
+        }
+      }
+    }
+
+    test('finalized Apple timestamp corrects permanent URL order without stale replay', () async {
+      final chat = await fixture().chat('iMessage;-;finalized-chronology');
+      await fixture().message('real-finalized-url', chat, t0, edit: (m) {
+        m.originalROWID = 1002;
+        m.text = 'https://example.com/article';
+        m.isSent = false;
+      });
+      await fixture().message('real-first-text', chat, t0 + 100, edit: (m) {
+        m.originalROWID = 1001;
+        m.text = 'text before URL';
+        m.isSent = true;
+      });
+      final initial = (await fixture().store.messageByGuid('real-finalized-url'))!;
+      final text = (await fixture().store.messageByGuid('real-first-text'))!;
+      final state = MessageState(initial);
+      final service = MessagesService(chat.guid)..chat = chat;
+      service.updateFunc = (Message message, {String? oldGuid}) {};
+      service.struct.addMessages([initial, text]);
+      service.messageStates[initial.guid!] = state;
+      final finalized = Message(guid: initial.guid, originalROWID: 1002,
+        dateCreated: ms(t0 + 6000), dateRead: ms(t0 + 8000),
+        isFromMe: true, isSent: true, text: initial.text);
+      final accepted = await reconcileAcceptedMessage(chat, initial.guid!, finalized);
+      service.updateMessage(accepted);
+      for (final m in [accepted, state.message, service.struct.getMessage(initial.guid!)!,
+        (await fixture().store.messageByGuid(initial.guid!))!]) {
+        expect(m.dateCreated, ms(t0 + 6000));
+        expect(m.sendStatus, MessageSendStatus.read);
+      }
+      final ordered = [state.message, text]..sort(Message.sort);
+      expect(ordered.map((m) => m.guid), ['real-finalized-url', 'real-first-text']);
+      final replayed = await reconcileAcceptedMessage(chat, initial.guid!, Message(
+        guid: initial.guid, originalROWID: 1002, dateCreated: ms(t0), isFromMe: true, isSent: false));
+      service.updateMessage(replayed);
+      expect(replayed.dateCreated, ms(t0 + 6000));
+      expect(state.message.dateCreated, ms(t0 + 6000));
+      expect(state.message.sendStatus, MessageSendStatus.read);
+    });
+
+    test('finalized chronology passes sync gating with unchanged read evidence', () {
+      final stored = Message(guid: 'real-final-date', originalROWID: 1002,
+        dateCreated: ms(t0), dateRead: ms(t0 + 8000), isFromMe: true, isSent: true);
+      final updated = Message(guid: stored.guid, originalROWID: 1002,
+        dateCreated: ms(t0 + 6000), dateRead: stored.dateRead, isFromMe: true, isSent: true);
+      expect(updated.supersedes(stored), isTrue);
+      expect(stored.hasNewerAppleCreationDateThan(updated), isFalse);
+      expect(Message.merge(stored, updated).dateCreated, ms(t0 + 6000));
+    });
+
+    test('sync upsert preserves finalized chronology against older exact-row replay', () async {
+      final chat = await fixture().chat('iMessage;-;sync-final-date');
+      await fixture().message('real-sync-final-date', chat, t0,
+        edit: (m) { m.originalROWID = 1002; m.isSent = false; });
+      final update = Message(guid: 'real-sync-final-date', originalROWID: 1002,
+        dateCreated: ms(t0 + 6000), dateRead: ms(t0 + 8000), isFromMe: true, isSent: true);
+      await fixture().db.write((tx) => MessageRepo(tx).upsert(tx, [update]));
+      expect((await fixture().store.messageByGuid(update.guid!))!.dateCreated, ms(t0 + 6000));
+      final stale = Message(guid: update.guid, originalROWID: 1002,
+        dateCreated: ms(t0), isFromMe: true, isSent: false);
+      await fixture().db.write((tx) => MessageRepo(tx).upsert(tx, [stale]));
+      final saved = (await fixture().store.messageByGuid(update.guid!))!;
+      expect(saved.dateCreated, ms(t0 + 6000));
+      expect(saved.sendStatus, MessageSendStatus.read);
+    });
+
+    test('chronology correction requires corroborating permanent Apple identity', () {
+      for (final (guid, row) in <(String?, int?)>[
+        ('real-other', 1002), ('real-identity', 1003), ('real-identity', null),
+        ('real-identity', 0), ('temp-local', 1002), (null, 1002),
+      ]) {
+        final stored = Message(guid: 'real-identity', originalROWID: 1002, dateCreated: ms(t0));
+        final incoming = Message(guid: guid, originalROWID: row, dateCreated: ms(t0 + 6000));
+        expect(incoming.hasNewerAppleCreationDateThan(stored), isFalse);
+        Message.reconcileCreationDate(stored, incoming);
+        expect(stored.dateCreated, ms(t0));
+      }
+    });
+
     // All directed pairs, including identity, at equal/older/newer creation dates.
     // These are accepted-copy dispatches through the real service, not network ordering.
     const kinds = ['unknown', 'pending', 'sent', 'failed', 'deliveredFlag', 'deliveredDate', 'read'];

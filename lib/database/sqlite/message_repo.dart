@@ -430,7 +430,13 @@ class MessageRepo {
     }
     for (final message in messages) {
       final stored = known[message.guid];
-      if (stored != null) Message.reconcileFields(stored, message);
+      if (stored != null) {
+        if (message.hasSameAppleIdentityAs(stored)) {
+          Message.reconcileCreationDate(stored, message);
+          message.dateCreated = stored.dateCreated;
+        }
+        Message.reconcileFields(stored, message);
+      }
       if (message.guid != null) known[message.guid!] = message;
     }
     await saveByKey(
@@ -481,8 +487,9 @@ class MessageRepo {
   Future<Message?> replace(WriteTx tx, String oldGuid, Message incoming) async {
     final existing = await MessageRepo(tx).byGuid(oldGuid);
     if (existing == null) return null;
-    Message.reconcileFields(existing, incoming);
     Message.reconcileCreationDate(existing, incoming);
+    Message.reconcileAppleFields(existing, incoming);
+    Message.reconcileFields(existing, incoming);
     existing.guid = incoming.guid ?? existing.guid;
     existing.text = incoming.text;
     existing.subject = incoming.subject;

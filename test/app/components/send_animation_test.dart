@@ -171,6 +171,21 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  for (final authored in [
+    'https://example.com/article\norder test',
+    'order test\nhttps://example.com/article',
+  ]) {
+    testWidgets('text and URL preserve authored order in one queued send: $authored', (tester) async {
+      final c = makeController();
+      await tester.pumpWidget(app(c));
+      await c.send(SendData(attachments: [], text: authored, subject: ''));
+      expect(outgoing.queued, hasLength(1));
+      expect(outgoing.queued.single, isA<OutgoingMessage>());
+      expect(outgoing.queued.single.message.text, authored);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
   testWidgets('a text send uses only the persistent message-row transition', (tester) async {
     final c = makeController();
     await tester.pumpWidget(app(c));
