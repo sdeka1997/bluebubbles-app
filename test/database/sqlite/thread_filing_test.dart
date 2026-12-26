@@ -256,6 +256,49 @@ void main() {
       expect((await messages.byGuid('i1'))!.dateDeleted, isNull);
     });
 
+    test('confirmed missing native origin is reconciled even without its cached chat row', () async {
+      await seedThread();
+      await db.write((tx) async {
+        await tx.execute('UPDATE messages SET original_rowid = id');
+        await tx.execute('DELETE FROM chats WHERE guid = ?', [sms['guid']]);
+      });
+      expect(await chats.byGuid(sms['guid']), isNull);
+      expect((await messages.byGuid('s1'))!.appleChatGuid, sms['guid']);
+      final presence = NativeChatPresenceRepo(db);
+      final capture = await presence.capture();
+      await presence.retire(capture, {imessage['guid'], other['guid']}, mayRetire: () => true);
+      expect((await messages.byGuid('s1'))!.dateDeleted, isNotNull,
+        reason: 'native-origin membership belongs to the message, not a required surviving chat row');
+      expect((await messages.byGuid('i1'))!.dateDeleted, isNull);
+      expect((await messages.byGuid('o1'))!.dateDeleted, isNull);
+    });
+
+    test('already hidden cached copy cannot leave visible origin messages behind', () async {
+      await seedThread();
+      await db.write((tx) async {
+        await tx.execute('UPDATE messages SET original_rowid = id');
+        await tx.execute('UPDATE chats SET date_deleted_us = 1 WHERE guid = ?', [sms['guid']]);
+      });
+      final presence = NativeChatPresenceRepo(db);
+      await presence.retire(await presence.capture(), {imessage['guid'], other['guid']}, mayRetire: () => true);
+      expect((await messages.byGuid('s1'))!.dateDeleted, isNotNull);
+      expect((await chats.byGuid(sms['guid']))!.dateDeleted!.microsecondsSinceEpoch, 1);
+      expect((await messages.byGuid('i1'))!.dateDeleted, isNull);
+    });
+
+    test('native origin discovery seeks the origin index rather than scanning history', () async {
+      await seedThread();
+      await db.write((tx) => tx.execute('UPDATE messages SET original_rowid = id'));
+      final presence = NativeChatPresenceRepo(db);
+      final statements = await db.recordStatements(() async { await presence.capture(); });
+      final statement = statements.singleWhere((s) => s.$1.contains('WITH RECURSIVE origins'));
+      final plan = await db.select('EXPLAIN QUERY PLAN ${statement.$1}', statement.$2);
+      final details = plan.map((r) => r['detail'].toString()).join('\n');
+      expect(details, contains('messages_apple_chat'));
+      expect(RegExp(r'SCAN (?:m|messages)(?: |$)').hasMatch(details), isFalse,
+        reason: details);
+    });
+
     test('deleting the shown chat files the thread under the next copy', () async {
       await seedThread();
       await db.write((tx) => tx.execute('UPDATE chats SET date_deleted_us = 1 WHERE guid = ?', [imessage['guid']]));
