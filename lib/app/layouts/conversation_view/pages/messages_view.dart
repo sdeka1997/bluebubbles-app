@@ -515,9 +515,21 @@ class MessagesViewState extends State<MessagesView> with MessagesServiceMixin, T
     if (!mounted) return;
 
     Logger.debug("handleUpdatedMessage: Updating message ${oldGuid ?? message.guid}");
-    final index = _messages.indexWhere((e) => e.guid == (oldGuid ?? message.guid));
+    var index = _messages.indexWhere((e) => e.guid == (oldGuid ?? message.guid));
+    // Message models are shared with MessagesService and may already carry the
+    // accepted GUID before this callback receives the previous identity.
+    if (index == -1 && oldGuid != null) {
+      index = _messages.indexWhere((e) => e.guid == message.guid);
+    }
     if (index != -1) {
+      if (oldGuid != null && message.guid != null && oldGuid != message.guid) {
+        final existingKey = _messageKeys.remove(oldGuid);
+        if (existingKey != null) _messageKeys.putIfAbsent(message.guid!, () => existingKey);
+      }
       _messages[index] = message;
+      // Accepted Apple chronology can change after the row is already visible.
+      // Reuse the same ordering as initial load and insertion, retaining row keys.
+      _messages.sort(Message.sort);
       _listVersion.value++;
       Logger.debug("handleUpdatedMessage: Updated message at index $index");
     } else {
@@ -733,12 +745,13 @@ class MessagesViewState extends State<MessagesView> with MessagesServiceMixin, T
                                         ? null
                                         : TransportSeparator.olderTimelineMessage(_messages, index);
                                     final messageId = message.guid ?? 'unknown-$index';
+                                    final messageKey = _messageKeys.putIfAbsent(messageId, () => GlobalKey());
                                     final messageWidget = RepaintBoundary(
-                                      key: _messageKeys.putIfAbsent(messageId, () => GlobalKey()),
+                                      key: messageKey,
                                       child: Padding(
                                         padding: const EdgeInsets.only(left: 5.0, right: 5.0),
                                         child: AutoScrollTag(
-                                          key: ValueKey("$messageId-scrolling"),
+                                          key: ObjectKey(messageKey),
                                           index: index,
                                           controller: scrollController,
                                           highlightColor: context.theme.colorScheme.surface.withValues(alpha: 0.7),
