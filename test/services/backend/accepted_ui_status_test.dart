@@ -22,6 +22,152 @@ void main() {
       await GetIt.I.unregister<FilesystemService>();
       dir.deleteSync(recursive: true);
     });
+    test('Apple-generated URL attachments do not block delivered status after HTTP acceptance', () async {
+      final chat = await fixture().chat('iMessage;-;generated-preview');
+      await fixture().message('real-generated-preview', chat, t0, edit: (m) {
+        m.isSent = false;
+        m.text = 'https://example.com/article';
+        m.balloonBundleId = 'com.apple.messages.URLBalloonProvider';
+      });
+      final existing = (await fixture().store.messageByGuid('real-generated-preview'))!;
+      expect(existing.dbAttachments, isEmpty);
+      final service = MessagesService(chat.guid)..chat = chat;
+      final state = MessageState(existing);
+      service.struct.addMessages([existing]);
+      service.messageStates[existing.guid!] = state;
+      service.updateFunc = (Message message, {String? oldGuid}) {};
+      final generated = List.generate(4, (index) => Attachment(
+        guid: 'native-preview-part-$index', transferName: 'preview-$index.png',
+        mimeType: 'image/png', totalBytes: 32,
+      ));
+      final update = Message(guid: existing.guid, dateCreated: ms(t0), isFromMe: true,
+        isSent: true, dateDelivered: ms(t0 + 200), dateRead: ms(t0 + 300),
+        balloonBundleId: 'com.apple.messages.URLBalloonProvider', hasAttachments: true);
+      await IncomingMessageHandler().debugReplaceAttachments(chat, existing.guid!, existing, update, generated);
+      final persisted = (await fixture().store.messageByGuid(existing.guid!))!;
+      expect(persisted.dbAttachments.map((a) => a.guid), unorderedEquals(generated.map((a) => a.guid)));
+      service.updateMessage(persisted);
+      expect(persisted.sendStatus, MessageSendStatus.read);
+      expect(state.isSending.value, isFalse);
+      expect(state.message.sendStatus, MessageSendStatus.read);
+    });
+
+    for (final guids in <List<String?>>[[null], [''], ['temp-preview'], ['duplicate', 'duplicate']]) {
+      test('generated attachment snapshot rejects invalid identities $guids atomically', () async {
+        final chat = await fixture().chat('iMessage;-;invalid-snapshot');
+        final parent = await fixture().message('real-invalid-snapshot', chat, t0,
+          edit: (m) => m.isSent = false);
+        final parts = guids.map((g) => Attachment(guid: g, transferName: 'preview.png')).toList();
+        await expectLater(reconcileAcceptedAttachmentSnapshot(chat, parent.guid!,
+          Message(guid: parent.guid, isFromMe: true, isSent: true), parts), throwsStateError);
+        final saved = (await fixture().store.messageByGuid(parent.guid!))!;
+        expect(saved.isSent, isFalse);
+        expect(saved.dbAttachments, isEmpty);
+      });
+    }
+
+    test('generated attachment snapshot cannot take another parent attachment', () async {
+      final chat = await fixture().chat('iMessage;-;snapshot-ownership');
+      final parent = await fixture().message('real-snapshot-owner', chat, t0,
+        edit: (m) => m.isSent = false);
+      final other = await fixture().message('real-other-owner', chat, t0);
+      await fixture().attachment('foreign-preview', other);
+      await expectLater(reconcileAcceptedAttachmentSnapshot(chat, parent.guid!,
+        Message(guid: parent.guid, isFromMe: true, isSent: true),
+        [Attachment(guid: 'foreign-preview', transferName: 'preview.png')]), throwsStateError);
+      expect((await fixture().store.messageByGuid(parent.guid!))!.isSent, isFalse);
+      expect((await fixture().store.messageByGuid(other.guid!))!.dbAttachments.single.guid, 'foreign-preview');
+    });
+
+    test('generated attachment failure rolls back parent status and earlier children', () async {
+      final chat = await fixture().chat('iMessage;-;snapshot-rollback');
+      final parent = await fixture().message('real-snapshot-rollback', chat, t0,
+        edit: (m) => m.isSent = false);
+      await fixture().db.write((tx) => tx.execute('''
+        CREATE TRIGGER fail_generated_child BEFORE INSERT ON attachments
+        WHEN NEW.guid = 'generated-part-1'
+        BEGIN SELECT RAISE(ABORT, 'forced generated attachment failure'); END
+      '''));
+      await expectLater(reconcileAcceptedAttachmentSnapshot(chat, parent.guid!,
+        Message(guid: parent.guid, isFromMe: true, isSent: true),
+        [Attachment(guid: 'generated-part-0'), Attachment(guid: 'generated-part-1')]), throwsA(anything));
+      final saved = (await fixture().store.messageByGuid(parent.guid!))!;
+      expect(saved.isSent, isFalse);
+      expect(saved.dbAttachments, isEmpty);
+      expect(await fixture().store.findAttachmentId('generated-part-0'), isNull);
+    });
+
+    test('generated snapshot never bypasses outstanding local upload slots', () async {
+      final chat = await fixture().chat('iMessage;-;snapshot-upload-guard');
+      final parent = await fixture().message('real-upload-guard', chat, t0,
+        edit: (m) => m.isSent = false);
+      await fixture().attachment('temp-upload-slot', parent);
+      await expectLater(reconcileAcceptedAttachmentSnapshot(chat, parent.guid!,
+        Message(guid: parent.guid, isFromMe: true, isSent: true),
+        [Attachment(guid: 'generated-preview')]), throwsStateError);
+      final saved = (await fixture().store.messageByGuid(parent.guid!))!;
+      expect(saved.isSent, isFalse);
+      expect(saved.dbAttachments.single.guid, 'temp-upload-slot');
+    });
+
+    test('generated snapshot supports later native parts without index remapping', () async {
+      final chat = await fixture().chat('iMessage;-;snapshot-expansion');
+      final parent = await fixture().message('real-native-expansion', chat, t0);
+      final original = await fixture().attachment('native-existing-part', parent);
+      await reconcileAcceptedAttachmentSnapshot(chat, parent.guid!,
+        Message(guid: parent.guid, isFromMe: true, isSent: true),
+        [Attachment(guid: 'native-new-part'), Attachment(guid: original.guid)]);
+      final saved = (await fixture().store.messageByGuid(parent.guid!))!;
+      expect(saved.dbAttachments.map((a) => a.guid), unorderedEquals(['native-existing-part', 'native-new-part']));
+      expect(await fixture().store.findAttachmentId(original.guid!), original.id);
+      await IncomingMessageHandler().debugReplaceAttachments(chat, parent.guid!, saved,
+        Message(guid: parent.guid, isFromMe: true, dateRead: ms(t0 + 1)), []);
+      expect((await fixture().store.messageByGuid(parent.guid!))!.dbAttachments, hasLength(2));
+    });
+
+    test('new native attachment never adopts an unrelated local numeric ID', () async {
+      final chat = await fixture().chat('iMessage;-;snapshot-id-provenance');
+      final parent = await fixture().message('real-native-id-target', chat, t0);
+      final other = await fixture().message('real-protected-parent', chat, t0);
+      final protected = await fixture().attachment('protected-local-guid', other);
+      final incoming = Attachment.fromMap(<String, Object>{
+        'guid': 'new-native-guid', 'ROWID': protected.id!, 'transferName': 'native-preview.png',
+      });
+      await reconcileAcceptedAttachmentSnapshot(chat, parent.guid!,
+        Message(guid: parent.guid, isFromMe: true, isSent: true), [incoming]);
+      final unchanged = (await fixture().store.attachmentById(protected.id!))!;
+      expect(unchanged.guid, 'protected-local-guid');
+      expect(unchanged.message.targetId, other.id);
+      final inserted = (await fixture().store.messageByGuid(parent.guid!))!.dbAttachments.single;
+      expect(inserted.guid, 'new-native-guid');
+      expect(inserted.id, isNot(protected.id));
+      expect(inserted.message.targetId, parent.id);
+    });
+
+    test('sparse native snapshot retains downloaded attachment local fields', () async {
+      final chat = await fixture().chat('iMessage;-;snapshot-local-fields');
+      final parent = await fixture().message('real-native-local-fields', chat, t0);
+      final existing = await fixture().attachment('known-native-guid', parent, edit: (a) {
+        a.isDownloaded = true;
+        a.metadata = {'local': true};
+        a.exif = {'orientation': 1};
+        a.width = 640;
+        a.height = 480;
+        a.webUrl = 'https://example.com/cached-image';
+      });
+      await reconcileAcceptedAttachmentSnapshot(chat, parent.guid!,
+        Message(guid: parent.guid, isFromMe: true, isSent: true),
+        [Attachment(guid: existing.guid, metadata: {'server': true})]);
+      final saved = (await fixture().store.attachmentById(existing.id!))!;
+      expect(saved.isDownloaded, isTrue);
+      expect(saved.metadata, {'local': true, 'server': true});
+      expect(saved.exif, {'orientation': 1});
+      expect(saved.width, 640);
+      expect(saved.height, 480);
+      expect(saved.webUrl, 'https://example.com/cached-image');
+      expect(saved.message.targetId, parent.id);
+    });
+
     test('HTTP promotion preserves Apple preview identity through persistence and UI', () async {
       final chat = await fixture().chat('iMessage;-;preview-contract');
       await fixture().message('temp-preview-contract', chat, t0,

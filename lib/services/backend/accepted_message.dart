@@ -68,6 +68,47 @@ Future<Message> reconcileAcceptedMessage(Chat chat, String existingGuid, Message
   });
 }
 
+/// Hydrates server-owned attachment identities on an already-confirmed parent.
+/// Unlike uploaded-slot promotion, these children need no local upload aliases.
+Future<Message> reconcileAcceptedAttachmentSnapshot(
+  Chat chat, String parentGuid, Message replacement, List<Attachment> attachments,
+) {
+  final store = MessagingStore.current;
+  return store.db.write((tx) async {
+    final parent = await store.messageByGuid(parentGuid);
+    if (parent == null || parentGuid != replacement.guid || parentGuid.trim().isEmpty ||
+        parentGuid.startsWith('temp-') || parent.chat.targetId != chat.id ||
+        parent.dbAttachments.any((a) => a.guid?.startsWith('temp-') ?? false)) {
+      throw StateError('Attachment snapshot requires its exact permanent parent without upload slots');
+    }
+    final guids = <String>{};
+    final existingGuids = <String>{};
+    for (final attachment in attachments) {
+      final guid = attachment.guid;
+      if (guid == null || guid.trim().isEmpty || guid.startsWith('temp-') || !guids.add(guid)) {
+        throw StateError('Attachment snapshot contains invalid or duplicate permanent identities');
+      }
+      final id = await store.findAttachmentId(guid);
+      if (id != null && (await store.attachmentById(id))?.message.targetId != parent.id) {
+        throw StateError('Attachment snapshot identity belongs to another parent');
+      }
+      if (id != null) existingGuids.add(guid);
+    }
+    await reconcileAcceptedMessage(chat, parentGuid, replacement);
+    for (final attachment in attachments) {
+      if (existingGuids.contains(attachment.guid)) {
+        // Existing replacement merges server fields without erasing local state.
+        await store.replaceAttachment(attachment.guid!, attachment);
+      } else {
+        // Server ROWID/id is not a local primary key, even when it collides.
+        attachment.id = null;
+        await store.saveAttachment(attachment, message: parent);
+      }
+    }
+    return (await store.messageByGuid(parentGuid))!;
+  });
+}
+
 /// Promotes one multipart parent and all of its ordered attachment slots in a
 /// single SQLite transaction. Nested store writes join [Db.write]'s transaction
 /// zone, so any parent or child failure rolls the entire identity change back.

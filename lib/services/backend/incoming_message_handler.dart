@@ -742,6 +742,11 @@ class IncomingMessageHandler {
       await reconcileAcceptedMessage(chat, existingGuid, replacement);
       return;
     }
+    if (!promotesParentIdentity &&
+        !existing.dbAttachments.any((a) => a.guid?.startsWith('temp-') ?? false)) {
+      await reconcileAcceptedAttachmentSnapshot(chat, existingGuid, replacement, confirmed);
+      return;
+    }
     await reconcileAcceptedMultipart(chat, existingGuid, replacement, oldGuids, confirmed);
 
     // Durable state is complete. Publish child completion only after commit;
