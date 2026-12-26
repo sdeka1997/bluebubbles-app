@@ -22,6 +22,78 @@ void main() {
       await GetIt.I.unregister<FilesystemService>();
       dir.deleteSync(recursive: true);
     });
+    test('refreshed read receipt on shared timeline state becomes visible without reopening', () async {
+      final chat = await fixture().chat('iMessage;-;live-receipt');
+      final existing = await fixture().message('real-live-receipt', chat, t0,
+        appleChatGuid: chat.guid, edit: (m) { m.isFromMe = true; m.isSent = true; });
+      final service = MessagesService(chat.guid)..chat = chat;
+      final state = MessageState(existing);
+      service.struct.addMessages([existing]);
+      service.messageStates[existing.guid!] = state;
+      final refreshed = (await fixture().store.messageByGuid(existing.guid!))!;
+      refreshed.isSent = true;
+      refreshed.dateDelivered = ms(t0 + 100);
+      refreshed.dateRead = ms(t0 + 200);
+      expect(refreshed.id, existing.id);
+      expect(refreshed.chat.targetId, existing.chat.targetId);
+      expect(refreshed.appleChatGuid, existing.appleChatGuid);
+      service.applyRefreshedSendStatus(refreshed);
+      expect(state.dateRead.value, ms(t0 + 200));
+      expect(state.showReadIndicator.value, isTrue,
+        reason: 'A live read receipt must be visible without reloading the conversation');
+    });
+
+    test('state created after live read update inherits current receipt ownership', () async {
+      final chat = await fixture().chat('iMessage;-;late-receipt-state');
+      final message = await fixture().message('real-late-receipt-state', chat, t0,
+        appleChatGuid: chat.guid, edit: (m) => m.isSent = true);
+      final service = MessagesService(chat.guid)..chat = chat;
+      service.struct.addMessages([message]);
+      service.updateFunc = (Message message, {String? oldGuid}) {};
+      final update = (await fixture().store.messageByGuid(message.guid!))!;
+      update.dateDelivered = ms(t0 + 100);
+      update.dateRead = ms(t0 + 200);
+      service.updateMessage(update);
+      final state = service.getOrCreateState(service.struct.getMessage(message.guid!)!);
+      expect(state.dateRead.value, ms(t0 + 200));
+      expect(state.showReadIndicator.value, isTrue,
+        reason: 'A newly rendered row must inherit receipt ownership established before its state existed');
+    });
+
+    test('GUID lookup state created after delivery inherits delivered ownership', () async {
+      final chat = await fixture().chat('iMessage;-;late-delivered-state');
+      final message = await fixture().message('real-late-delivered-state', chat, t0,
+        appleChatGuid: chat.guid, edit: (m) => m.isSent = true);
+      final service = MessagesService(chat.guid)..chat = chat;
+      service.struct.addMessages([message]);
+      service.updateFunc = (Message message, {String? oldGuid}) {};
+      final update = (await fixture().store.messageByGuid(message.guid!))!;
+      update.dateDelivered = ms(t0 + 100);
+      service.updateMessage(update);
+      final state = service.getOrCreateMessageState(message.guid!);
+      expect(state.showDeliveredIndicator.value, isTrue);
+      expect(state.showReadIndicator.value, isFalse);
+    });
+
+    test('late-created delivered row stays suppressed by a newer read owner', () async {
+      final chat = await fixture().chat('iMessage;-;late-receipt-tiers');
+      final delivered = await fixture().message('real-older-delivered', chat, t0,
+        appleChatGuid: chat.guid, deliveredMs: t0 + 100, edit: (m) => m.isSent = true);
+      final read = await fixture().message('real-newer-read', chat, t0 + 200,
+        appleChatGuid: chat.guid, deliveredMs: t0 + 300,
+        edit: (m) { m.isSent = true; m.dateRead = ms(t0 + 400); });
+      final service = MessagesService(chat.guid)..chat = chat;
+      service.struct.addMessages([delivered, read]);
+      service.updateFunc = (Message message, {String? oldGuid}) {};
+      service.updateMessage(delivered);
+      service.updateMessage(read);
+      final olderState = service.getOrCreateState(delivered);
+      final newerState = service.getOrCreateState(read);
+      expect(olderState.showDeliveredIndicator.value, isFalse);
+      expect(olderState.showReadIndicator.value, isFalse);
+      expect(newerState.showReadIndicator.value, isTrue);
+    });
+
     test('Apple-generated URL attachments do not block delivered status after HTTP acceptance', () async {
       final chat = await fixture().chat('iMessage;-;generated-preview');
       await fixture().message('real-generated-preview', chat, t0, edit: (m) {

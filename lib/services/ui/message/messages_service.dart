@@ -135,6 +135,18 @@ class MessagesService extends GetxController {
 
   // ========== MessageState Management ==========
 
+  /// Every reactive projection starts with the receipt ownership already known
+  /// to this service, including receipts received before the row was rendered.
+  MessageState _createMessageState(Message message) {
+    final state = MessageState(message);
+    state.onInit();
+    messageStates[message.guid!] = state;
+    state.updateShowReadIndicatorInternal(_lastReadInfo?.guid == message.guid);
+    state.updateShowDeliveredIndicatorInternal(_lastDeliveredInfo?.guid == message.guid);
+    _normalizeDeliveredVsRead();
+    return state;
+  }
+
   /// Get or create a MessageState for a specific message GUID
   /// Creates the state if it doesn't exist
   /// Throws if message doesn't exist in struct
@@ -144,9 +156,7 @@ class MessagesService extends GetxController {
       if (message == null) {
         throw Exception('Cannot create MessageState: Message $guid not found in struct');
       }
-      final state = MessageState(message);
-      state.onInit();
-      messageStates[guid] = state;
+      _createMessageState(message);
       Logger.debug("Created MessageState for message $guid", tag: "MessageState");
     }
     return messageStates[guid]!;
@@ -157,9 +167,7 @@ class MessagesService extends GetxController {
   MessageState getOrCreateState(Message message) {
     final guid = message.guid!;
     if (!messageStates.containsKey(guid)) {
-      final state = MessageState(message);
-      state.onInit();
-      messageStates[guid] = state;
+      _createMessageState(message);
       Logger.debug("Created MessageState for message $guid", tag: "MessageState");
     }
     return messageStates[guid]!;
@@ -191,9 +199,7 @@ class MessagesService extends GetxController {
   void _ensureMessageStates(List<Message> messages) {
     for (final message in messages) {
       if (message.guid != null && !messageStates.containsKey(message.guid)) {
-        final state = MessageState(message);
-        state.onInit();
-        messageStates[message.guid!] = state;
+        _createMessageState(message);
       }
       // Re-apply uploading state for any attachment that is still actively
       // being sent.  When MessagesService is torn down (user navigates away)
@@ -284,9 +290,7 @@ class MessagesService extends GetxController {
 
     // Create MessageState if it doesn't exist yet.
     if (!messageStates.containsKey(message.guid!)) {
-      final state = MessageState(message);
-      state.onInit();
-      messageStates[message.guid!] = state;
+      _createMessageState(message);
       Logger.debug("Created MessageState for outgoing message ${message.guid}", tag: "AttachmentState");
     }
 
@@ -790,9 +794,7 @@ class MessagesService extends GetxController {
     // watch fired), update the metadata rather than overwriting transfer states.
     if (message.guid != null) {
       if (!messageStates.containsKey(message.guid!)) {
-        final state = MessageState(message);
-        state.onInit();
-        messageStates[message.guid!] = state;
+        _createMessageState(message);
         Logger.debug("Created MessageState for new message ${message.guid}", tag: "MessageState");
       } else {
         messageStates[message.guid!]!.updateFromMessage(message);

@@ -789,8 +789,11 @@ class MessagesViewState extends State<MessagesView> with MessagesServiceMixin, T
                               );
                             },
                           ),
-                          const SliverPadding(
-                            padding: EdgeInsets.all(70),
+                          // The reversed timeline ends behind the overlaid app bar.
+                          // Scaffold supplies its current occlusion in this inset;
+                          // a fixed spacer cannot track header size or system bars.
+                          SliverPadding(
+                            padding: EdgeInsets.only(top: MediaQuery.paddingOf(context).top),
                           ),
                         ],
                       ),

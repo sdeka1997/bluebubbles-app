@@ -77,6 +77,9 @@ void main() {
     'newest moves oldest',
     'shared GUID promotion',
     'retired batch tags',
+    'oldest clears expanded header',
+    'oldest clears compact header',
+    'oldest clears extra-tall header',
   ]) {
     testWidgets('$scenario follows finalized chronology without remounting its holder', (tester) async {
       Get.testMode = true;
@@ -102,7 +105,7 @@ void main() {
           "INSERT INTO chats (id, guid, chat_identifier) VALUES (10, 'shown', 'Fixture conversation')",
         );
         await db.database.customStatement("DELETE FROM storage_meta WHERE key = 'regroup_pending'");
-        for (var i = 1; i <= 3; i++) {
+        for (var i = 1; i <= (scenario.startsWith('oldest clears') ? 20 : 3); i++) {
           await seedMessage(db, i, {
             'apple_chat_guid': 'shown',
             'text': 'chronology fixture $i',
@@ -122,12 +125,20 @@ void main() {
       await tester.runAsync(() => service.loadOlderPage());
       service.messagesLoaded = true;
       final viewKey = GlobalKey<MessagesViewState>();
+      final headerHeight = scenario.contains('compact') ? 56.0 : (scenario.contains('extra-tall') ? 240.0 : 180.0);
       Finder row(String guid) => find.byWidgetPredicate((w) => w is MessageHolder && w.message.guid == guid);
       try {
         await tester.pumpWidget(
           GetMaterialApp(
             theme: ThemesService.whiteLightTheme,
             home: Scaffold(
+              extendBodyBehindAppBar: scenario.startsWith('oldest clears'),
+              appBar: scenario.startsWith('oldest clears')
+                  ? PreferredSize(
+                      preferredSize: Size.fromHeight(headerHeight),
+                      child: Container(key: const ValueKey('fixture-expanded-header'), height: headerHeight),
+                    )
+                  : null,
               body: ChatStateScope(
                 chatState: state,
                 child: MessagesView(key: viewKey, controller: controller, customService: service),
@@ -137,6 +148,17 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
+        if (scenario.startsWith('oldest clears')) {
+          for (var pass = 0; pass < 3; pass++) {
+            controller.scrollController.jumpTo(controller.scrollController.position.maxScrollExtent);
+            await tester.pumpAndSettle();
+          }
+          expect(row('m1'), findsOneWidget);
+          final headerBottom = tester.getBottomLeft(find.byKey(const ValueKey('fixture-expanded-header'))).dy;
+          expect(tester.getTopLeft(row('m1')).dy, greaterThanOrEqualTo(headerBottom),
+            reason: 'At the oldest scroll boundary the first row must clear the actual overlaid header');
+          return;
+        }
         if (scenario == 'retired batch tags') {
           for (var i = 1; i <= 3; i++) {
             final message = service.struct.getMessage('m$i')!;
