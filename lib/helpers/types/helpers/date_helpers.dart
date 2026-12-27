@@ -62,6 +62,16 @@ String buildChatListDateMaterial(DateTime? dateTime) {
   return date;
 }
 
+/// Conversation headers have a calendar date, unlike compact chat-list dates.
+String buildSeparatorDateIOS(DateTime dateTime, {DateTime? now}) {
+  final reference = now ?? DateTime.now();
+  final day = DateTime(dateTime.year, dateTime.month, dateTime.day);
+  final today = DateTime(reference.year, reference.month, reference.day);
+  if (day == today) return "Today";
+  if (day == DateTime(reference.year, reference.month, reference.day - 1)) return "Yesterday";
+  return (dateTime.year == reference.year ? DateFormat.MMMEd() : DateFormat.yMMMEd()).format(dateTime);
+}
+
 String buildSeparatorDateMaterial(DateTime dateTime) {
   return DateFormat.MMMEd().format(dateTime);
 }

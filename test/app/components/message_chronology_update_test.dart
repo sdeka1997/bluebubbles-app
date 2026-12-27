@@ -9,6 +9,7 @@ import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/messag
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/timestamp/timestamp_separator.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/timestamp/transport_separator.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/timestamp/separator_spacing.dart';
+import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/text/text_bubble.dart';
 import 'package:bluebubbles/app/state/chat_state.dart';
 import 'package:bluebubbles/app/state/chat_state_scope.dart';
 import 'package:bluebubbles/database/models.dart';
@@ -101,6 +102,8 @@ void main() {
     'transport/date same run',
     'transport/date no date gap',
     'transport/date typography',
+    'transport/date 12-hour',
+    'transport/date 24-hour',
   ]) {
     testWidgets('$scenario follows finalized chronology without remounting its holder', (tester) async {
       final pagingCase = scenario == 'cached history background paging';
@@ -125,6 +128,7 @@ void main() {
       prefs.theme = _Preferences(prefs);
       GetIt.I.registerSingleton<SharedPreferencesService>(prefs);
       SettingsSvc.settings.skin.value = Skins.iOS;
+      SettingsSvc.settings.use24HrFormat.value = scenario == 'transport/date 24-hour';
       GetIt.I.registerSingleton<FilesystemService>(FilesystemService()..appDocDir = dir);
       GetIt.I.registerSingleton<BaseLogger>(BaseLogger());
       final chats = _Chats();
@@ -150,7 +154,7 @@ void main() {
                     ? const Duration(hours: 1).inMicroseconds
                     : const Duration(days: 1).inMicroseconds);
           final created = headerCase
-              ? DateTime(2026, 1, 1, 10).microsecondsSinceEpoch +
+              ? DateTime(2026, 1, 1, scenario.endsWith('hour') ? 23 : 10).microsecondsSinceEpoch +
                     i * const Duration(minutes: 1).inMicroseconds +
                     (i > 1 ? headerGap : 0)
               : i * 100000000;
@@ -217,6 +221,17 @@ void main() {
           final date = find.descendant(of: target, matching: find.byType(TimestampSeparator));
           final transportText = find.descendant(of: transport, matching: find.byType(Text));
           final dateText = find.descendant(of: date, matching: find.byType(RichText));
+          if (scenario.endsWith('hour')) {
+            final text = tester.widget<RichText>(dateText).text.toPlainText();
+            expect(text, startsWith('Fri, Jan 2'));
+            expect(text, isNot(contains('1/2/2026')));
+            if (scenario == 'transport/date 24-hour') {
+              expect(text, endsWith('at 23:02'));
+              expect(text, isNot(contains('PM')));
+            } else {
+              expect(text, matches(RegExp(r'at 11:02\s*PM$')));
+            }
+          }
           if (scenario == 'transport/date same run') {
             expect(transportText, findsNothing);
             expect(dateText, findsOneWidget);
@@ -239,11 +254,19 @@ void main() {
             expect(transportStyle.fontSize, dateStyle.fontSize);
             expect(transportStyle.fontFamily, dateStyle.fontFamily);
             expect(transportStyle.fontWeight, dateStyle.fontWeight);
+            expect(
+              tester.getTopLeft(dateText).dy - tester.getBottomLeft(transportText).dy,
+              timelineSeparatorPadding.bottom,
+              reason: 'adjacent header labels share one gap, not two stacked paddings',
+            );
           }
           for (final separator in [transport, date]) {
             final padding = find.descendant(of: separator, matching: find.byType(Padding));
             if (padding.evaluate().isNotEmpty) {
-              expect(tester.widget<Padding>(padding.first).padding, timelineSeparatorPadding);
+              expect(
+                tester.widget<Padding>(padding.first).padding,
+                timelineSeparatorInsets(followsSeparator: separator == date && transportText.evaluate().isNotEmpty),
+              );
             }
           }
           return;
@@ -255,6 +278,14 @@ void main() {
           expect(chats.requests, 1, reason: 'the real older-page request continues in the background');
           expect(viewKey.currentState!.fetching, isTrue);
           expect(loader, findsNothing, reason: 'a usable cached chat must not flash an older-page loader');
+          expect(
+            find.text('iMessage'),
+            findsOneWidget,
+            reason: 'cached recorded transport must render before the pending history request completes',
+          );
+          final oldestBubble = find.descendant(of: row('m1'), matching: find.byType(TextBubble));
+          expect(oldestBubble, findsOneWidget);
+          final initialBubbleTop = tester.getTopLeft(oldestBubble).dy;
           final retainedState = service.getMessageStateIfExists('m3');
           tester.view.viewInsets = const FakeViewPadding(bottom: 720);
           await tester.pump();
@@ -262,8 +293,7 @@ void main() {
           controller.scrollController.jumpTo(controller.scrollController.position.maxScrollExtent);
           await tester.pump();
           expect(controller.scrollController.offset, greaterThan(0));
-          expect(loader, findsNothing,
-              reason: 'real programmatic positioning is not a user waiting for history');
+          expect(loader, findsNothing, reason: 'real programmatic positioning is not a user waiting for history');
           tester.view.viewInsets = const FakeViewPadding();
           await tester.pumpAndSettle();
           final retained = tester.element(row('m3'));
@@ -278,6 +308,12 @@ void main() {
           await tester.pumpAndSettle();
           expect(loader, findsNothing);
           expect(viewKey.currentState!.noMoreMessages, isTrue);
+          expect(find.text('iMessage'), findsOneWidget);
+          expect(
+            tester.getTopLeft(oldestBubble).dy,
+            initialBubbleTop,
+            reason: 'history completion must not insert a header and move cached bubbles',
+          );
           final app = tester.widget<MaterialApp>(find.byType(MaterialApp));
           await tester.pumpWidget(const SizedBox.shrink());
           chats.heldResponse = Completer<List<dynamic>>();
@@ -287,6 +323,12 @@ void main() {
           await tester.pump();
           expect(chats.requests, 2);
           expect(loader, findsNothing, reason: 'reopening a previously checked chat stays quiet too');
+          expect(find.text('iMessage'), findsOneWidget);
+          expect(
+            tester.getTopLeft(oldestBubble).dy,
+            initialBubbleTop,
+            reason: 'reopen starts with the same recorded header before its new network response',
+          );
           chats.heldResponse!.complete([]);
           await tester.pumpAndSettle();
           expect(viewKey.currentState!.noMoreMessages, isTrue);

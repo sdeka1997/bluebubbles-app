@@ -770,7 +770,7 @@ class MessagesViewState extends State<MessagesView> with MessagesServiceMixin, T
                                                 newMessage: newerMessage,
                                                 showTimelineTransport: true,
                                                 olderTransportMessage: previousForTransport,
-                                                startsHistory: noMoreMessages && previousForTransport == null,
+                                                startsLoadedHistory: previousForTransport == null,
                                               ),
                                             ),
                                           ),

@@ -40,7 +40,7 @@ class MessageHolder extends StatefulWidget {
     this.isReplyThread = false,
     this.showTimelineTransport = false,
     this.olderTransportMessage,
-    this.startsHistory = false,
+    this.startsLoadedHistory = false,
     this.replyPart,
   }) : ms = MessagesSvc(cvController.chat.guid).getOrCreateState(message);
 
@@ -52,7 +52,7 @@ class MessageHolder extends StatefulWidget {
   final bool isReplyThread;
   final bool showTimelineTransport;
   final Message? olderTransportMessage;
-  final bool startsHistory;
+  final bool startsLoadedHistory;
   final int? replyPart;
 
   @override
@@ -245,6 +245,14 @@ class _MessageHolderState extends State<MessageHolder> with ThemeHelpers {
 
         // Use MessageState observables for proper reactivity
         final isFromMe = controller.message.isFromMe!;
+        final transportSeparator = widget.showTimelineTransport && !message.isGroupEvent && !message.isSending &&
+                message.reactsToGuid == null && !controller.hasError.value
+            ? TransportSeparator(
+                service: controller.service,
+                olderService: _transportOf(widget.olderTransportMessage),
+                startsLoadedHistory: widget.startsLoadedHistory,
+              )
+            : null;
 
         return AnimatedPadding(
           duration: const Duration(milliseconds: 100),
@@ -256,14 +264,11 @@ class _MessageHolderState extends State<MessageHolder> with ThemeHelpers {
             mainAxisSize: MainAxisSize.min,
             children: [
               // Transport starts the section; its first message date follows.
-              if (widget.showTimelineTransport && !message.isGroupEvent && !message.isSending &&
-                  message.reactsToGuid == null && !controller.hasError.value)
-                TransportSeparator(
-                  service: controller.service,
-                  olderService: _transportOf(widget.olderTransportMessage),
-                  startsHistory: widget.startsHistory,
-                ),
-              TimestampSeparator(olderMessage: olderMessage),
+              ?transportSeparator,
+              TimestampSeparator(
+                olderMessage: olderMessage,
+                followsSeparator: transportSeparator?.resolvedLabel != null,
+              ),
               // use stack so avatar can be placed at bottom
               Row(
                 children: [

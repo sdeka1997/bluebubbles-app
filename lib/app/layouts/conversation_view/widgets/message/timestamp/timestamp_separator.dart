@@ -18,8 +18,10 @@ class TimestampSeparator extends StatelessWidget {
   const TimestampSeparator({
     super.key,
     required this.olderMessage,
+    this.followsSeparator = false,
   });
   final Message? olderMessage;
+  final bool followsSeparator;
 
   bool withinTimeThreshold(Message first, Message? second) {
     if (second == null) return false;
@@ -33,7 +35,7 @@ class TimestampSeparator extends StatelessWidget {
     } else if (SettingsSvc.settings.skin.value != Skins.Samsung && withinTimeThreshold(message, olderMessage)) {
       final time = message.dateCreated!;
       if (SettingsSvc.settings.skin.value == Skins.iOS) {
-        return _TimestampParts(date: time.isToday() ? "Today" : buildDate(time), time: buildTime(time));
+        return _TimestampParts(date: buildSeparatorDateIOS(time), time: "at ${buildTime(time)}");
       } else {
         return _TimestampParts(
             date: time.isToday() ? "Today" : buildSeparatorDateMaterial(time), time: buildTime(time));
@@ -68,7 +70,7 @@ class TimestampSeparator extends StatelessWidget {
     );
 
     return Padding(
-      padding: timelineSeparatorPadding,
+      padding: timelineSeparatorInsets(followsSeparator: followsSeparator),
       child: hasBackground
           ? Center(
               child: Container(

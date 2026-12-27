@@ -43,7 +43,8 @@ See `shared/message_clone_scope.dart`.
 `MessageHolder` has one header sequence: a recorded transport change, then the
 date/time separator, then message content. Keep that order in this existing
 column. Both labels use `timestamp/separator_spacing.dart` for their base text
-style and 14 logical pixel padding; date emphasis remains in the timestamp's
+style and a single 14 logical pixel gap; adjacent separators collapse the second
+leading padding using the actual transport label's resolved presence. Date emphasis remains in the timestamp's
 rich text. Unknown/transient/group-event transport guards still apply. The
 rendered order, typography and single-label spacing cases are covered by
 `message_chronology_update_test.dart`.

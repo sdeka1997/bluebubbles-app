@@ -32,10 +32,12 @@ void main() {
           children: [
             TransportSeparator(service: 'SMS', olderService: 'iMessage'),
             TransportSeparator(service: 'rcs', olderService: 'SMS'),
-            TransportSeparator(service: 'iMessage', olderService: null, startsHistory: true),
+            TransportSeparator(service: 'iMessage', olderService: null, startsLoadedHistory: true),
             TransportSeparator(service: 'RCS', olderService: 'rcs'),
             TransportSeparator(service: 'RCS', olderService: null),
             TransportSeparator(service: 'future', olderService: 'SMS'),
+            TransportSeparator(service: null, olderService: null, startsLoadedHistory: true),
+            TransportSeparator(service: 'future', olderService: null, startsLoadedHistory: true),
           ],
         ),
       ),

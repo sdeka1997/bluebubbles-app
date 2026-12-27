@@ -42,3 +42,13 @@ and nested media scrolls do not switch it on. A new view starts quiet again;
 there is no timer or persisted claim that server history is exhausted. Initial
 empty-history loading remains its existing separate state. Real cached rows, a
 held API response, a user drag and reopen are covered in the chronology tests.
+
+## Loaded-window transport labels
+
+The first recorded transport label belongs to the current loaded timeline
+window, independent of server-history exhaustion. `startsLoadedHistory` follows
+the absence of an older ordinary loaded message; it must not wait on the
+view-local `noMoreMessages` network result. Background paging and the server
+exhaustion flag retain their own behavior. Unknown real-message transport gaps
+remain unknown. The held-response/reopen test verifies the label is present
+with cached bubbles and that completion does not move them.
