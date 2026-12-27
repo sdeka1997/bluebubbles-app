@@ -223,7 +223,7 @@ void main() {
         old.dispose();
       }
       db = Db.file(file);
-      expect((await db.select('PRAGMA user_version')).single.values.single, 14);
+      expect((await db.select('PRAGMA user_version')).single.values.single, 15);
       expect(
         (await db.select(
           "SELECT count(*) AS n FROM sqlite_master WHERE type = 'trigger' AND name LIKE '%_native_origin_%'",

@@ -193,7 +193,7 @@ void main() {
       for (var open = 0; open < 2; open++) {
         final reopened = Db.file(file);
         try {
-          expect((await reopened.select('PRAGMA user_version')).single.values.single, 14);
+          expect((await reopened.select('PRAGMA user_version')).single.values.single, 15);
           expect(await reopened.select('SELECT * FROM notification_replies'), [expected]);
           expect(await reopened.select('SELECT * FROM live_unread_arrivals'), isEmpty);
           expect(await reopened.select('SELECT * FROM apple_read_cutoffs'), isEmpty);
@@ -661,7 +661,7 @@ void main() {
           });
           expect((await f.db.select('PRAGMA user_version')).single.values.single, 11);
           expect(await _replay(file.path, http.origin, args, epoch: 'fixture-after-upgrade'), isTrue);
-          expect((await f.db.select('PRAGMA user_version')).single.values.single, 14);
+          expect((await f.db.select('PRAGMA user_version')).single.values.single, 15);
           expect(await receipt(args), settled);
           expect(await f.db.select('SELECT * FROM live_unread_arrivals'), isEmpty);
           expect(await f.db.select('SELECT * FROM apple_read_cutoffs'), isEmpty);

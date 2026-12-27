@@ -83,3 +83,10 @@ non-deleted messages; it never imports messages/assets or changes their content,
 chronology, send/download state or deletion. The opaque versioned `storage_meta`
 checkpoint commits with each page, survives restart and uses compare-and-set to
 fence stale runners. No schema/table change is required.
+
+Schema15 compatibility adds metadata-only `unread_state_revisions`. SQLite chat
+insert/delete and unread/presence/thread transitions rotate epochs, and ChatRepo
+maintains explicit same-bit read/unread and live-arrival epochs. Messaging reset
+clears this metadata. This compatible recovery preserves Seq111 behavior and
+schema14 shared attachment writers; it does not include new UI or notification
+snapshot-consumption behavior.

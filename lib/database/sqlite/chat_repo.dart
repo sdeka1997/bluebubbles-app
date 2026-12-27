@@ -183,11 +183,24 @@ class ChatRepo {
         ...chunk,
       ]);
       if (supersedesAuthority) await retireUnreadAuthority(tx, chunk);
+      if (!supersedesAuthority) await _advanceUnreadState(tx, chunk);
     }
   }
 
-  Future<void> retireUnreadAuthority(WriteTx tx, List<int> chatIds) =>
-      tx.execute('DELETE FROM live_unread_arrivals WHERE chat_id IN (${sqlPlaceholders(chatIds.length)})', chatIds);
+  Future<void> retireUnreadAuthority(WriteTx tx, List<int> chatIds) async {
+    await _advanceUnreadState(tx, chatIds);
+    await tx.execute('DELETE FROM live_unread_arrivals WHERE chat_id IN (${sqlPlaceholders(chatIds.length)})', chatIds);
+  }
+
+  // An explicit same-bit read/unread intent and each live arrival still change
+  // authority. Ordinary metadata saves do not. The schema triggers cover actual
+  // bit/filing/presence changes, including writers on other connections.
+  Future<void> _advanceUnreadState(WriteTx tx, List<int> chatIds) => tx.execute(
+    'INSERT INTO unread_state_revisions (guid, generation) '
+    'SELECT guid, lower(hex(randomblob(16))) FROM chats WHERE id IN (${sqlPlaceholders(chatIds.length)}) '
+    'ON CONFLICT(guid) DO UPDATE SET generation = excluded.generation',
+    chatIds,
+  );
 
   /// Permanently retire authority that lost its filing in
   /// this write, before a later transaction can put the message back.
