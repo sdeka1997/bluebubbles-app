@@ -99,21 +99,35 @@ class OutgoingMessageHandler {
   @visibleForTesting
   Future<void> Function()? debugBeforePublishAttachments;
 
-  /// Active multipart cancellation tokens keyed by their parent temp message GUID.
-  final Map<String, CancelToken> _multipartCancelTokens = <String, CancelToken>{};
+  /// Active attachment cancellation tokens keyed by their parent temp message GUID.
+  final Map<String, CancelToken> _attachmentCancelTokens = <String, CancelToken>{};
 
   @visibleForTesting
-  void debugTrackMultipartCancellation(String tempGuid, CancelToken token) {
-    _multipartCancelTokens[tempGuid] = token;
+  void debugTrackAttachmentCancellation(String tempGuid, CancelToken token) {
+    _attachmentCancelTokens[tempGuid] = token;
+  }
+
+  CancelToken _trackAttachmentCancellation(String tempGuid) {
+    final token = CancelToken();
+    _attachmentCancelTokens[tempGuid] = token;
+    unawaited(
+      token.whenCancel.then((_) => SendMessageInterface.cancelAttachmentMessage(tempGuid)).catchError((
+        error,
+        stack,
+      ) {
+        Logger.warn('Failed to relay attachment cancellation for $tempGuid', error: error, trace: stack, tag: _tag);
+      }),
+    );
+    return token;
   }
 
   void cancelAttachmentSend(String? parentGuid) {
     if (parentGuid == null) return;
-    final active = _multipartCancelTokens[parentGuid];
+    final active = _attachmentCancelTokens[parentGuid];
     if (active != null) {
       active.cancel('User cancelled send.');
     } else {
-      // Prepared multipart bubbles are visible before their serial-queue turn.
+      // Prepared attachment bubbles are visible before their serial-queue turn.
       // cancelMessage removes that exact entry; after settlement it is a no-op.
       unawaited(cancelMessage(parentGuid));
     }
@@ -1276,18 +1290,7 @@ class OutgoingMessageHandler {
           },
         )
         .toList();
-    final cancellation = attachments.isEmpty ? null : CancelToken();
-    if (cancellation != null) {
-      _multipartCancelTokens[tempGuid] = cancellation;
-      unawaited(
-        cancellation.whenCancel.then((_) => SendMessageInterface.cancelMultipartMessage(tempGuid)).catchError((
-          error,
-          stack,
-        ) {
-          Logger.warn('Failed to relay multipart cancellation for $tempGuid', error: error, trace: stack, tag: _tag);
-        }),
-      );
-    }
+    final cancellation = attachments.isEmpty ? null : _trackAttachmentCancellation(tempGuid);
 
     return _sendWithRace(
       tempGuid: tempGuid,
@@ -1333,8 +1336,8 @@ class OutgoingMessageHandler {
         },
       ),
       onSettled: () {
-        if (identical(_multipartCancelTokens[tempGuid], cancellation)) {
-          _multipartCancelTokens.remove(tempGuid);
+        if (identical(_attachmentCancelTokens[tempGuid], cancellation)) {
+          _attachmentCancelTokens.remove(tempGuid);
         }
       },
     );
@@ -1367,11 +1370,13 @@ class OutgoingMessageHandler {
       return;
     }
 
+    final cancellation = _trackAttachmentCancellation(tempGuid);
     return _sendWithRace(
       tempGuid: tempGuid,
       chat: c,
       httpCall: () async {
         final t = await SendTargetResolver.resolve(c, anchorGuid: m.threadOriginatorGuid);
+        if (cancellation.isCancelled) throw cancellation.cancelError!;
         return SendMessageInterface.sendAttachmentMessage(
           chatGuid: t.guid,
           tempGuid: attachment.guid!,
@@ -1388,6 +1393,11 @@ class OutgoingMessageHandler {
       },
       onSuccess: (data) => _finalizeAttachmentSuccess(c, tempGuid, data),
       onError: (error, stack) => _finalizeAttachmentFailure(c, m, tempGuid, attachment, error, stack),
+      onSettled: () {
+        if (identical(_attachmentCancelTokens[tempGuid], cancellation)) {
+          _attachmentCancelTokens.remove(tempGuid);
+        }
+      },
     );
   }
 
@@ -1840,10 +1850,10 @@ class OutgoingMessageHandler {
       );
     }
 
-    for (final token in _multipartCancelTokens.values) {
+    for (final token in _attachmentCancelTokens.values) {
       token.cancel('OutgoingMessageHandler disposed');
     }
-    _multipartCancelTokens.clear();
+    _attachmentCancelTokens.clear();
     _sendProgressTrackers.clear();
 
     while (_queue.isNotEmpty) {

@@ -29,3 +29,13 @@ Each resource has an interface and a concrete action file → `interfaces/CLAUDE
 - `setup/` — first-run server connection orchestration → `setup/CLAUDE.md`
 - `web/listeners.dart` — web-platform socket listeners (exported from `services.dart`)
 - `descriptors/attachment_query_descriptor.dart` — typed query descriptor for attachment lookups
+
+## Attachment cancellation
+
+Single-file and multipart sends share exact-parent cancellation ownership in
+OutgoingMessageHandler and SendMessageActions. The interface dispatches
+`cancelAttachmentMessage` to the isolate. A cancellation never targets a global
+latest token. Remove tokens only for the settling operation; unknown or late
+cancellation is a no-op. Preserve queued-message cancellation before dispatch.
+`attachment_cancellation_contract_test.dart` exercises preparation through the
+actual HTTP request token, without live requests.

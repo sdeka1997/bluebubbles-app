@@ -6,6 +6,8 @@ import 'package:bluebubbles/services/services.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 
+import 'separator_spacing.dart';
+
 class _TimestampParts {
   final String? date;
   final String time;
@@ -66,7 +68,7 @@ class TimestampSeparator extends StatelessWidget {
     );
 
     return Padding(
-      padding: const EdgeInsets.all(14.0),
+      padding: timelineSeparatorPadding,
       child: hasBackground
           ? Center(
               child: Container(

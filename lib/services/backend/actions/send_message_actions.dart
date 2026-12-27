@@ -14,24 +14,24 @@ import 'package:bluebubbles/services/services.dart';
 /// hydrate a [Message] via `Message.fromMap(result['data'])`.
 ///
 class SendMessageActions {
-  static final Map<String, CancelToken> _multipartCancelTokens = <String, CancelToken>{};
+  static final Map<String, CancelToken> _attachmentCancelTokens = <String, CancelToken>{};
 
-  static void _trackMultipartCancellation(String tempGuid, CancelToken token) {
-    _multipartCancelTokens[tempGuid] = token;
+  static void _trackAttachmentCancellation(String tempGuid, CancelToken token) {
+    _attachmentCancelTokens[tempGuid] = token;
   }
 
-  static void debugTrackMultipartCancellation(String tempGuid, CancelToken token) {
-    _trackMultipartCancellation(tempGuid, token);
+  static void debugTrackAttachmentCancellation(String tempGuid, CancelToken token) {
+    _trackAttachmentCancellation(tempGuid, token);
   }
 
-  static Future<void> cancelMultipartMessage(dynamic data) async {
+  static Future<void> cancelAttachmentMessage(dynamic data) async {
     final map = data as Map<String, dynamic>;
     final tempGuid = map['tempGuid'] as String;
-    final token = _multipartCancelTokens.remove(tempGuid);
+    final token = _attachmentCancelTokens.remove(tempGuid);
     // Unknown means the action has not started or has already settled. Main-
     // isolate dispatch ordering handles pre-start cancellation; never retain
     // an unbounded cancellation that could poison a later GUID reuse.
-    token?.cancel('User cancelled multipart send.');
+    token?.cancel('User cancelled attachment send.');
   }
 
   static Future<Map<String, dynamic>> _readConfirmation(Future<Response> Function() send) async {
@@ -171,7 +171,7 @@ class SendMessageActions {
     final chatLookup = (map['chatLookup'] as Map?)?.cast<String, dynamic>();
 
     final cancelToken = attachments.isEmpty ? null : CancelToken();
-    if (cancelToken != null) _trackMultipartCancellation(tempGuid, cancelToken);
+    if (cancelToken != null) _trackAttachmentCancellation(tempGuid, cancelToken);
     try {
       parts.addAll(
         await uploadMultipartAttachmentParts(
@@ -232,8 +232,8 @@ class SendMessageActions {
         ),
       );
     } finally {
-      if (identical(_multipartCancelTokens[tempGuid], cancelToken)) {
-        _multipartCancelTokens.remove(tempGuid);
+      if (identical(_attachmentCancelTokens[tempGuid], cancelToken)) {
+        _attachmentCancelTokens.remove(tempGuid);
       }
     }
   }
@@ -257,28 +257,37 @@ class SendMessageActions {
     final isAudioMessage = map['isAudioMessage'] as bool? ?? false;
     final chatLookup = (map['chatLookup'] as Map?)?.cast<String, dynamic>();
 
-    return _readConfirmation(
-      () => HttpSvc.message.sendAttachment(
-        chatGuid,
-        tempGuid,
-        PlatformFile(name: fileName, path: filePath, size: fileSize),
-        method: method,
-        effectId: effectId,
-        subject: subject,
-        selectedMessageGuid: selectedMessageGuid,
-        partIndex: partIndex,
-        isAudioMessage: isAudioMessage,
-        chatLookup: chatLookup,
-        onSendProgress: (count, total) {
-          if (total <= 0) return;
-          IsolateEventEmitter.emit(IsolateEvent.attachmentUploadProgress, {
-            'chatGuid': chatGuid,
-            'messageGuid': tempGuid,
-            'progress': count / total,
-          });
-        },
-      ),
-    );
+    final cancelToken = CancelToken();
+    _trackAttachmentCancellation(tempGuid, cancelToken);
+    try {
+      return await _readConfirmation(
+        () => HttpSvc.message.sendAttachment(
+          chatGuid,
+          tempGuid,
+          PlatformFile(name: fileName, path: filePath, size: fileSize),
+          cancelToken: cancelToken,
+          method: method,
+          effectId: effectId,
+          subject: subject,
+          selectedMessageGuid: selectedMessageGuid,
+          partIndex: partIndex,
+          isAudioMessage: isAudioMessage,
+          chatLookup: chatLookup,
+          onSendProgress: (count, total) {
+            if (total <= 0) return;
+            IsolateEventEmitter.emit(IsolateEvent.attachmentUploadProgress, {
+              'chatGuid': chatGuid,
+              'messageGuid': tempGuid,
+              'progress': count / total,
+            });
+          },
+        ),
+      );
+    } finally {
+      if (identical(_attachmentCancelTokens[tempGuid], cancelToken)) {
+        _attachmentCancelTokens.remove(tempGuid);
+      }
+    }
   }
 }
 

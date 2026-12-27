@@ -86,7 +86,7 @@ Future<void> _expectUnifiedSchema(Db db) async {
     (await db.select('PRAGMA foreign_key_list($_cutoff)')).map((row) => (row['from'], row['table'], row['on_delete'])),
     [('chat_id', 'chats', 'CASCADE')],
   );
-  expect((await db.select('PRAGMA user_version')).single['user_version'], 12);
+  expect((await db.select('PRAGMA user_version')).single['user_version'], 13);
   expect(await db.select('PRAGMA foreign_key_check'), isEmpty);
   expect((await db.select('PRAGMA integrity_check')).single['integrity_check'], 'ok');
 }
@@ -191,9 +191,9 @@ Future<void> _expectConcurrentUpgrade(File file, int version) async {
     expect(from, version, reason: 'the contender already made a stale version decision');
     expect(sqliteCode, 5, reason: 'SQLITE_BUSY proves the first opener owns the writer lock');
     releaseFirst.complete();
-    expect(await firstDone.timeout(_wait), 12);
+    expect(await firstDone.timeout(_wait), 13);
     resume.send(null);
-    expect(await secondDone.timeout(_wait), 12);
+    expect(await secondDone.timeout(_wait), 13);
   } finally {
     if (!releaseFirst.isCompleted) releaseFirst.complete();
     releaseSecond?.send(null);

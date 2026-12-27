@@ -162,6 +162,9 @@ void main() {
       "UPDATE history_recovery_journal SET digest = 'corrupted'",
       "INSERT INTO attachments (guid, has_live_photo, is_downloaded) VALUES ('unexpected', 0, 0)",
       "INSERT INTO messages_fts(messages_fts) VALUES ('delete-all')",
+      "INSERT INTO native_origin_revisions VALUES ('unrelated', 1)",
+      "UPDATE native_origin_revisions SET revision = revision + 100 WHERE guid = 'shown'",
+      "DELETE FROM native_origin_revisions WHERE guid = 'shown'",
     ]) {
       if (event.contains('UPDATE') && effect.contains('UPDATE history_recovery_journal')) continue;
       test('mutation is audited: $event: $effect', () async {
@@ -182,10 +185,12 @@ void main() {
         final before = await db.select('SELECT * FROM messages ORDER BY id');
         final chats = await db.select('SELECT * FROM chats ORDER BY id');
         final attachments = await db.select('SELECT * FROM attachments');
+        final revisions = await db.select('SELECT * FROM native_origin_revisions ORDER BY guid');
         await expectLater(recovery.restore(plan, {1}, 'final'), throwsStateError);
         expect(await db.select('SELECT * FROM messages ORDER BY id'), before);
         expect(await db.select('SELECT * FROM chats ORDER BY id'), chats);
         expect(await db.select('SELECT * FROM attachments'), attachments);
+        expect(await db.select('SELECT * FROM native_origin_revisions ORDER BY guid'), revisions);
         expect(await db.select('SELECT * FROM history_recovery_journal'), isEmpty);
         expect(await db.select("SELECT * FROM storage_meta WHERE key = 'regroup_pending'"), isEmpty);
       });

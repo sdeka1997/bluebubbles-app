@@ -114,5 +114,4 @@ class OutgoingMultiAttachment extends OutgoingQueueItem {
     this.isRetry = false,
   }) : super(type: QueueType.sendMultiAttachment);
 
-  static String tempGuidFor(String messageGuid, int index) => '$messageGuid-part-$index';
 }

@@ -152,6 +152,49 @@ class HistoryRecoveryRestore {
           );
         });
 
+  /// Replay the revision effects of the only permitted message association
+  /// writes, including the latest-pointer updates they trigger on both chats.
+  /// Revisions are mutation witnesses, so ignoring the table would conceal an
+  /// unrelated write or an erased witness. Compare the complete expected state.
+  Future<void> _verifyNativeOriginRevisions(WriteTx tx, List<Map<String, Object?>> rows) async {
+    final values = List.filled(rows.length, '(?, ?)').join(', ');
+    final arguments = <Object?>[for (final row in rows) ...[row['id'], row['destination_id']]];
+    final expected = '''
+      WITH selected(id, destination_id) AS (VALUES $values),
+      writes(guid) AS (
+        SELECT coalesce(m.apple_chat_guid, c.guid)
+          FROM selected s JOIN recovery_before.messages m ON m.id = s.id
+          LEFT JOIN recovery_before.chats c ON c.id = m.chat_id
+        UNION ALL
+        SELECT coalesce(m.apple_chat_guid, c.guid)
+          FROM selected s JOIN recovery_before.messages m ON m.id = s.id
+          JOIN recovery_before.chats c ON c.id = s.destination_id
+        UNION ALL
+        SELECT c.guid
+          FROM selected s JOIN recovery_before.messages m ON m.id = s.id
+          JOIN recovery_before.chats c ON c.id = s.destination_id OR c.id = m.chat_id
+          CROSS JOIN (SELECT 0 UNION ALL SELECT 1)
+          WHERE m.chat_id IS NOT s.destination_id
+      ), advances AS (
+        SELECT guid, count(*) AS amount FROM writes WHERE guid IS NOT NULL GROUP BY guid
+      ), expected(guid, revision) AS (
+        SELECT b.guid, b.revision + coalesce(a.amount, 0)
+          FROM recovery_before.native_origin_revisions b LEFT JOIN advances a ON a.guid = b.guid
+        UNION ALL
+        SELECT a.guid, a.amount FROM advances a
+          WHERE NOT EXISTS (SELECT 1 FROM recovery_before.native_origin_revisions b WHERE b.guid = a.guid)
+      )
+    ''';
+    for (final difference in [
+      'SELECT guid, revision FROM main.native_origin_revisions EXCEPT SELECT * FROM expected',
+      'SELECT * FROM expected EXCEPT SELECT guid, revision FROM main.native_origin_revisions',
+    ]) {
+      if ((await tx.select('$expected SELECT 1 FROM ($difference) LIMIT 1', arguments)).isNotEmpty) {
+        throw StateError('Unexpected recovery change in native_origin_revisions; rolled back');
+      }
+    }
+  }
+
   // Compare in SQLite against the validated, read-only consistent backup.
   // Primary-key joins stream comparisons: no whole-message Dart maps/JSON or
   // body-sized SQL sort. Only a one-row mismatch flag crosses the SQL boundary.
@@ -163,6 +206,10 @@ class HistoryRecoveryRestore {
     for (final table in tables) {
       final name = table['name'] as String;
       if (name == 'history_recovery_clock' || name == 'history_recovery_journal') continue;
+      if (name == 'native_origin_revisions') {
+        await _verifyNativeOriginRevisions(tx, rows);
+        continue;
+      }
       final columns = await tx.select('PRAGMA main.table_xinfo(${q(name)})');
       final keys = columns.where((c) => (c['pk'] as int) > 0).map((c) => c['name'] as String).toList();
       // Ordinary rowid tables without a declared PK are still uniquely keyed.

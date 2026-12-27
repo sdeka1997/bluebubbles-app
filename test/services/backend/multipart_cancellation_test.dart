@@ -6,18 +6,18 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   test('multipart cancellation request cancels the tracked transport token', () async {
     final token = CancelToken();
-    SendMessageActions.debugTrackMultipartCancellation('temp-cancel-multipart', token);
+    SendMessageActions.debugTrackAttachmentCancellation('temp-cancel-multipart', token);
 
-    await SendMessageActions.cancelMultipartMessage({'tempGuid': 'temp-cancel-multipart'});
+    await SendMessageActions.cancelAttachmentMessage({'tempGuid': 'temp-cancel-multipart'});
 
     expect(token.isCancelled, isTrue);
   });
 
   test('late cancellation after settlement cannot poison a future operation', () async {
-    await SendMessageActions.cancelMultipartMessage({'tempGuid': 'temp-cancel-after-settlement'});
+    await SendMessageActions.cancelAttachmentMessage({'tempGuid': 'temp-cancel-after-settlement'});
     final token = CancelToken();
 
-    SendMessageActions.debugTrackMultipartCancellation('temp-cancel-after-settlement', token);
+    SendMessageActions.debugTrackAttachmentCancellation('temp-cancel-after-settlement', token);
 
     expect(token.isCancelled, isFalse);
   });
@@ -27,8 +27,8 @@ void main() {
     addTearDown(handler.dispose);
     final first = CancelToken();
     final second = CancelToken();
-    handler.debugTrackMultipartCancellation('temp-parent-a', first);
-    handler.debugTrackMultipartCancellation('temp-parent-b', second);
+    handler.debugTrackAttachmentCancellation('temp-parent-a', first);
+    handler.debugTrackAttachmentCancellation('temp-parent-b', second);
 
     handler.cancelAttachmentSend('temp-parent-a');
 

@@ -18,10 +18,8 @@ Set<String>? completeNativeChatGuids(dynamic data) {
 }
 
 class NativeChatPresenceCapture {
-  const NativeChatPresenceCapture(this.dataVersion, this.totalChanges, this.origins);
-  final int dataVersion;
-  final int totalChanges;
-  final Map<String, int?> origins;
+  const NativeChatPresenceCapture(this.origins);
+  final Map<String, ({int? chatId, int revision})> origins;
 }
 
 class _PresenceChanged implements Exception {
@@ -36,14 +34,7 @@ class NativeChatPresenceRepo {
 
   static void _note(String reason, [int count = 0]) => debugPrint('NativeChatPresence: $reason count=$count');
 
-  static Future<(int, int)> _version(DbReader reader) async {
-    final external = await reader.select('PRAGMA data_version');
-    final local = await reader.select('SELECT total_changes() AS n');
-    return (external.single['data_version'] as int, local.single['n'] as int);
-  }
-
   Future<NativeChatPresenceCapture> capture() => db.snapshot((reader) async {
-    final version = await _version(reader);
     final pending = (await reader.select(
       "SELECT DISTINCT apple_chat_guid FROM messages WHERE guid GLOB 'temp*' AND date_deleted_us IS NULL",
     )).map((r) => r['apple_chat_guid']).whereType<String>().toSet();
@@ -58,7 +49,9 @@ class NativeChatPresenceRepo {
                 WHERE m.apple_chat_guid > origins.guid)
           FROM origins WHERE guid IS NOT NULL
       )
-      SELECT o.guid, c.id FROM origins o LEFT JOIN chats c ON c.guid = o.guid
+      SELECT o.guid, c.id, coalesce(r.revision, 0) AS revision
+      FROM origins o LEFT JOIN chats c ON c.guid = o.guid
+      LEFT JOIN native_origin_revisions r ON r.guid = o.guid
       WHERE o.guid IS NOT NULL AND o.guid NOT GLOB 'temp*' AND o.guid NOT GLOB 'new-group*'
         AND coalesce(c.text_field_text, '') = ''
         AND coalesce(c.text_field_attachments_json, '[]') = '[]'
@@ -68,12 +61,13 @@ class NativeChatPresenceRepo {
             AND m.date_deleted_us IS NULL AND m.guid NOT GLOB 'temp*' LIMIT 1
         )
     ''');
-    final origins = <String, int?>{
+    final origins = <String, ({int? chatId, int revision})>{
       for (final row in rows)
-        if (!pending.contains(row['guid'])) row['guid'] as String: row['id'] as int?,
+        if (!pending.contains(row['guid']))
+          row['guid'] as String: (chatId: row['id'] as int?, revision: row['revision'] as int),
     };
     _note('captured', origins.length);
-    return NativeChatPresenceCapture(version.$1, version.$2, Map.unmodifiable(origins));
+    return NativeChatPresenceCapture(Map.unmodifiable(origins));
   });
 
   Future<Set<String>> retire(
@@ -94,38 +88,43 @@ class NativeChatPresenceRepo {
       return await db
           .writeWithCommitGuard(
             (tx) async {
-              final version = await _version(tx);
-              if (version.$1 != capture.dataVersion) throw _PresenceChanged('external_write');
-              if (version.$2 != capture.totalChanges) throw _PresenceChanged('local_write');
               if (!mayRetire()) throw _PresenceChanged('active_work');
               if ((await tx.select("SELECT 1 FROM storage_meta WHERE key = 'regroup_pending'")).isNotEmpty) {
                 throw _PresenceChanged('pending_regroup');
               }
+              // Validate every candidate before our own filing/deletion triggers
+              // change any revision. BEGIN IMMEDIATE excludes other writers until
+              // COMMIT; unrelated origins cannot invalidate this comparison.
+              // Pending sends were excluded at capture; inserting one changes
+              // its origin revision, so revalidation needs no history scan.
+              final valid = <MapEntry<String, ({int? chatId, int revision})>>[];
+              for (final entry in missing) {
+                final rows = await tx.select(
+                  '''
+                  SELECT 1 WHERE coalesce((SELECT revision FROM native_origin_revisions WHERE guid = ?), 0) = ?
+                    AND (SELECT id FROM chats WHERE guid = ?) IS ?
+                    AND NOT EXISTS (SELECT 1 FROM chats WHERE guid = ? AND (
+                      coalesce(text_field_text, '') <> '' OR coalesce(text_field_attachments_json, '[]') <> '[]'))
+                  ''',
+                  [entry.key, entry.value.revision, entry.key, entry.value.chatId, entry.key],
+                );
+                if (rows.isNotEmpty) valid.add(entry);
+              }
+              if (valid.length != missing.length) _note('skip_changed_origins', missing.length - valid.length);
               final retired = <String>{};
               final now = DateTime.now().toUtc().microsecondsSinceEpoch;
-              for (final entry in missing) {
-                if (entry.value != null) {
-                  final rows = await tx.select(
-                    '''
-              SELECT id FROM chats WHERE id = ? AND guid = ?
-                AND coalesce(text_field_text, '') = ''
-                AND coalesce(text_field_attachments_json, '[]') = '[]'
-            ''',
-                    [entry.value, entry.key],
-                  );
-                  if (rows.isEmpty) continue;
-                }
+              for (final entry in valid) {
                 await tx.execute(
                   'UPDATE messages SET date_deleted_us = ? WHERE apple_chat_guid = ? AND date_deleted_us IS NULL',
                   [now, entry.key],
                 );
-                if (entry.value != null) {
+                if (entry.value.chatId != null) {
                   await tx.execute(
                     'UPDATE chats SET date_deleted_us = ?, has_unread_message = 0 '
                     'WHERE id = ? AND date_deleted_us IS NULL',
-                    [now, entry.value],
+                    [now, entry.value.chatId],
                   );
-                  await ChatRepo(tx).retireUnreadAuthority(tx, [entry.value!]);
+                  await ChatRepo(tx).retireUnreadAuthority(tx, [entry.value.chatId!]);
                 }
                 await tx.execute(
                   'DELETE FROM live_unread_arrivals WHERE message_id IN '

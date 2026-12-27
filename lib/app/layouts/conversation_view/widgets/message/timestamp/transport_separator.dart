@@ -1,6 +1,8 @@
 import 'package:bluebubbles/database/models.dart';
 import 'package:flutter/material.dart';
 
+import 'separator_spacing.dart';
+
 class TransportSeparator extends StatelessWidget {
   const TransportSeparator({super.key, required this.service, required this.olderService, this.startsHistory = false});
   final String? service;
@@ -33,7 +35,7 @@ class TransportSeparator extends StatelessWidget {
     }
     final theme = Theme.of(context);
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 6),
+      padding: timelineSeparatorPadding,
       child: Center(
         child: Text(label, style: theme.textTheme.labelSmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
       ),

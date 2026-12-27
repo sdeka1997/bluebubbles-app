@@ -8,6 +8,8 @@ Shows when a message was sent and its delivery/read status.
 |------|---------|
 | `message_timestamp.dart` | Timestamp label (iOS: slides in from right on tap; Samsung: always visible) |
 | `delivered_indicator.dart` | Delivery status checkmarks (sent / delivered / read) |
+| `separator_spacing.dart` | Shared 14 logical pixel padding for date/time and transport separators |
+| `transport_separator.dart` | Labels native transport runs, sharing date/time separator spacing |
 | `timestamp_separator.dart` | Full-width date header between messages from different days ("Today", "Yesterday", etc.) |
 
 ## Skin Behavior

@@ -80,8 +80,20 @@ void main() {
     'oldest clears expanded header',
     'oldest clears compact header',
     'oldest clears extra-tall header',
+    'short history keeps header gap with keyboard',
+    'long history stays lazy with keyboard',
   ]) {
     testWidgets('$scenario follows finalized chronology without remounting its holder', (tester) async {
+      final layoutCase = scenario.contains('history ');
+      final longLayout = scenario.startsWith('long history');
+      final withHeader = scenario.startsWith('oldest clears') || layoutCase;
+      if (layoutCase) {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(800, 1000);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetViewInsets);
+      }
       Get.testMode = true;
       isIsolateOverride = true;
       final dir = Directory.systemTemp.createTempSync('timeline-chronology-');
@@ -105,12 +117,14 @@ void main() {
           "INSERT INTO chats (id, guid, chat_identifier) VALUES (10, 'shown', 'Fixture conversation')",
         );
         await db.database.customStatement("DELETE FROM storage_meta WHERE key = 'regroup_pending'");
-        for (var i = 1; i <= (scenario.startsWith('oldest clears') ? 20 : 3); i++) {
+        for (var i = 1; i <= (longLayout ? 1000 : (scenario.startsWith('oldest clears') ? 20 : 3)); i++) {
           await seedMessage(db, i, {
             'apple_chat_guid': 'shown',
             'text': 'chronology fixture $i',
             'is_from_me': 1,
             'has_dd_results': 0,
+            if (layoutCase) 'service': 'iMessage',
+            if (layoutCase) 'chat_id': 10,
             'date_created_us': i * 100000000,
             'sort_at_us': i * 100000000,
           });
@@ -122,7 +136,7 @@ void main() {
       final controller = _Controller(chat);
       Get.put<ConversationViewController>(controller, tag: chat.guid);
       final service = registerMessagesSvc(MessagesService(chat.guid)..chat = chat);
-      await tester.runAsync(() => service.loadOlderPage());
+      await tester.runAsync(() => service.loadOlderPage(limit: longLayout ? 1000 : 25));
       service.messagesLoaded = true;
       final viewKey = GlobalKey<MessagesViewState>();
       final headerHeight = scenario.contains('compact') ? 56.0 : (scenario.contains('extra-tall') ? 240.0 : 180.0);
@@ -132,8 +146,8 @@ void main() {
           GetMaterialApp(
             theme: ThemesService.whiteLightTheme,
             home: Scaffold(
-              extendBodyBehindAppBar: scenario.startsWith('oldest clears'),
-              appBar: scenario.startsWith('oldest clears')
+              extendBodyBehindAppBar: withHeader,
+              appBar: withHeader
                   ? PreferredSize(
                       preferredSize: Size.fromHeight(headerHeight),
                       child: Container(key: const ValueKey('fixture-expanded-header'), height: headerHeight),
@@ -141,13 +155,69 @@ void main() {
                   : null,
               body: ChatStateScope(
                 chatState: state,
-                child: MessagesView(key: viewKey, controller: controller, customService: service),
+                child: Column(children: [
+                  Expanded(child: MessagesView(key: viewKey, controller: controller, customService: service)),
+                  if (layoutCase) const SizedBox(key: ValueKey('fixture-composer'), height: 64),
+                ]),
               ),
             ),
           ),
         );
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
+        if (layoutCase) {
+          final position = controller.scrollController.position;
+          final header = find.byKey(const ValueKey('fixture-expanded-header'));
+          final composer = find.byKey(const ValueKey('fixture-composer'));
+          if (!longLayout) {
+            final retained = tester.element(row('m1'));
+            double labelGap() => tester.getTopLeft(find.text('iMessage')).dy - tester.getBottomLeft(header).dy;
+            // Match the existing message-to-date-separator spacing requested by the user.
+            expect(labelGap(), closeTo(14, 0.01));
+            expect(tester.getBottomLeft(row('m3')).dy, lessThan(tester.getTopLeft(composer).dy));
+            tester.view.viewInsets = const FakeViewPadding(bottom: 720);
+            await tester.pumpAndSettle();
+            controller.scrollController.jumpTo(controller.scrollController.position.maxScrollExtent);
+            await tester.pumpAndSettle();
+            expect(labelGap(), closeTo(14, 0.01));
+            expect(tester.element(row('m1')), same(retained));
+            tester.view.viewInsets = const FakeViewPadding();
+            await tester.pumpAndSettle();
+            expect(labelGap(), closeTo(14, 0.01));
+            expect(tester.element(row('m1')), same(retained));
+            expect(controller.scrollController.position, same(position));
+            expect(tester.getBottomLeft(row('m3')).dy, lessThan(tester.getTopLeft(composer).dy));
+          } else {
+            expect(service.struct.messages, hasLength(1000));
+            final retained = tester.element(row('m1000'));
+            expect(find.byType(MessageHolder).evaluate().length, lessThan(100),
+                reason: 'a bounded viewport must not eagerly build the 1000-message history');
+            expect(position.maxScrollExtent, greaterThan(0));
+            tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+            await tester.pumpAndSettle();
+            expect(tester.element(row('m1000')), same(retained));
+            expect(controller.scrollController.position, same(position));
+            expect(controller.scrollController.offset, 0);
+            tester.view.viewInsets = const FakeViewPadding();
+            await tester.pumpAndSettle();
+            expect(tester.element(row('m1000')), same(retained));
+            expect(controller.scrollController.position, same(position));
+            expect(controller.scrollController.offset, 0);
+            expect(find.byType(MessageHolder).evaluate().length, lessThan(100));
+            controller.scrollController.jumpTo(150);
+            await tester.pumpAndSettle();
+            tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+            await tester.pumpAndSettle();
+            expect(controller.scrollController.position, same(position));
+            expect(controller.scrollController.offset, 150);
+            tester.view.viewInsets = const FakeViewPadding();
+            await tester.pumpAndSettle();
+            expect(controller.scrollController.position, same(position));
+            expect(controller.scrollController.offset, 150);
+          }
+          expect(tester.takeException(), isNull);
+          return;
+        }
         if (scenario.startsWith('oldest clears')) {
           for (var pass = 0; pass < 3; pass++) {
             controller.scrollController.jumpTo(controller.scrollController.position.maxScrollExtent);

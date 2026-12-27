@@ -660,142 +660,149 @@ class MessagesViewState extends State<MessagesView> with MessagesServiceMixin, T
                       reverse: true,
                       controller: scrollController,
                       showScrollbar: true,
-                      child: CustomScrollView(
-                        controller: scrollController,
-                        reverse: true,
-                        physics: ThemeSwitcher.getScrollPhysics(),
-                        // Rows are built as they come near the screen and released once they leave
-                        // it; nothing in a row keeps itself alive (chat_rows_not_kept_alive_test), so
-                        // memory follows what is on screen, not how far back you scrolled. A large
-                        // extent forces eager build/layout of everything within its window on every
-                        // layout pass (a 10k px extent visibly stuttered chat open), so this is just
-                        // a small bump over the 250px default to smooth local scroll gestures.
-                        scrollCacheExtent: const ScrollCacheExtent.pixels(500),
-                        slivers: <Widget>[
-                          SliverToBoxAdapter(
-                            child: SmartRepliesRow(
-                              controller: controller,
-                              smartReplies: smartRepliesManager.smartReplies,
-                              internalSmartReplies: internalSmartReplies,
-                            ),
-                          ),
-                          if (!chat.isGroup && chat.isIMessage)
+                      child: Align(
+                        alignment: Alignment.topCenter,
+                        child: CustomScrollView(
+                          controller: scrollController,
+                          reverse: true,
+                          // Align gives this viewport finite, loose constraints.
+                          // Fit short histories at the top; long histories still
+                          // use the bounded viewport and lazy sliver children.
+                          shrinkWrap: true,
+                          physics: ThemeSwitcher.getScrollPhysics(),
+                          // Rows are built as they come near the screen and released once they leave
+                          // it; nothing in a row keeps itself alive (chat_rows_not_kept_alive_test), so
+                          // memory follows what is on screen, not how far back you scrolled. A large
+                          // extent forces eager build/layout of everything within its window on every
+                          // layout pass (a 10k px extent visibly stuttered chat open), so this is just
+                          // a small bump over the 250px default to smooth local scroll gestures.
+                          scrollCacheExtent: const ScrollCacheExtent.pixels(500),
+                          slivers: <Widget>[
                             SliverToBoxAdapter(
-                              child: NotificationsSilencedBanner(
+                              child: SmartRepliesRow(
                                 controller: controller,
-                                latestMessage: _messages.firstOrNull,
+                                smartReplies: smartRepliesManager.smartReplies,
+                                internalSmartReplies: internalSmartReplies,
                               ),
                             ),
-                          SliverToBoxAdapter(
-                            child: TypingIndicatorRow(
-                              controller: controller,
+                            if (!chat.isGroup && chat.isIMessage)
+                              SliverToBoxAdapter(
+                                child: NotificationsSilencedBanner(
+                                  controller: controller,
+                                  latestMessage: _messages.firstOrNull,
+                                ),
+                              ),
+                            SliverToBoxAdapter(
+                              child: TypingIndicatorRow(
+                                controller: controller,
+                              ),
                             ),
-                          ),
-                          if (_messages.isEmpty)
-                            const SliverToBoxAdapter(
-                              child: Loader(text: "Loading surrounding message context..."),
-                            ),
-                          ValueListenableBuilder<int>(
-                            valueListenable: _listVersion,
-                            builder: (context, version, child) {
-                              return SliverAnimatedList(
-                                key: _listKey,
-                                initialItemCount: _messages.length + 1,
-                                itemBuilder: (BuildContext context, int index, Animation<double> animation) {
-                                  try {
-                                    // paginate: the next older page starts loading a few messages
-                                    // before the top, so it is usually there by the time you get there
-                                    if (!noMoreMessages && handlersInitialized && !fetching &&
-                                        needsOlderPage(index: index, loaded: _messages.length)) {
-                                      _loadMoreMessages();
-                                    }
-                                    if (index >= _messages.length) {
-                                      if (!noMoreMessages && handlersInitialized && index == _messages.length) {
-                                        return const Loader();
+                            if (_messages.isEmpty)
+                              const SliverToBoxAdapter(
+                                child: Loader(text: "Loading surrounding message context..."),
+                              ),
+                            ValueListenableBuilder<int>(
+                              valueListenable: _listVersion,
+                              builder: (context, version, child) {
+                                return SliverAnimatedList(
+                                  key: _listKey,
+                                  initialItemCount: _messages.length + 1,
+                                  itemBuilder: (BuildContext context, int index, Animation<double> animation) {
+                                    try {
+                                      // paginate: the next older page starts loading a few messages
+                                      // before the top, so it is usually there by the time you get there
+                                      if (!noMoreMessages && handlersInitialized && !fetching &&
+                                          needsOlderPage(index: index, loaded: _messages.length)) {
+                                        _loadMoreMessages();
+                                      }
+                                      if (index >= _messages.length) {
+                                        if (!noMoreMessages && handlersInitialized && index == _messages.length) {
+                                          return const Loader();
+                                        }
+
+                                        return const SizedBox.shrink();
                                       }
 
-                                      return const SizedBox.shrink();
-                                    }
+                                      Message? olderMessage;
+                                      Message? newerMessage;
+                                      if (index + 1 < _messages.length) {
+                                        olderMessage = _messages[index + 1];
+                                      }
+                                      if (index - 1 >= 0) {
+                                        newerMessage = _messages[index - 1];
+                                      }
 
-                                    Message? olderMessage;
-                                    Message? newerMessage;
-                                    if (index + 1 < _messages.length) {
-                                      olderMessage = _messages[index + 1];
-                                    }
-                                    if (index - 1 >= 0) {
-                                      newerMessage = _messages[index - 1];
-                                    }
-
-                                    final message = _messages[index];
-                                    final previousForTransport = message.isGroupEvent
-                                        ? null
-                                        : TransportSeparator.olderTimelineMessage(_messages, index);
-                                    final messageId = message.guid ?? 'unknown-$index';
-                                    final messageKey = _messageKeys.putIfAbsent(messageId, () => GlobalKey());
-                                    final messageWidget = RepaintBoundary(
-                                      key: messageKey,
-                                      child: Padding(
-                                        padding: const EdgeInsets.only(left: 5.0, right: 5.0),
-                                        child: AutoScrollTag(
-                                          key: ObjectKey(messageKey),
-                                          index: index,
-                                          controller: scrollController,
-                                          highlightColor: context.theme.colorScheme.surface.withValues(alpha: 0.7),
-                                          child: MessageHolder(
-                                            cvController: controller,
-                                            message: message,
-                                            oldMessage: olderMessage,
-                                            newMessage: newerMessage,
-                                            showTimelineTransport: true,
-                                            olderTransportMessage: previousForTransport,
-                                            startsHistory: noMoreMessages && previousForTransport == null,
+                                      final message = _messages[index];
+                                      final previousForTransport = message.isGroupEvent
+                                          ? null
+                                          : TransportSeparator.olderTimelineMessage(_messages, index);
+                                      final messageId = message.guid ?? 'unknown-$index';
+                                      final messageKey = _messageKeys.putIfAbsent(messageId, () => GlobalKey());
+                                      final messageWidget = RepaintBoundary(
+                                        key: messageKey,
+                                        child: Padding(
+                                          padding: const EdgeInsets.only(left: 5.0, right: 5.0),
+                                          child: AutoScrollTag(
+                                            key: ObjectKey(messageKey),
+                                            index: index,
+                                            controller: scrollController,
+                                            highlightColor: context.theme.colorScheme.surface.withValues(alpha: 0.7),
+                                            child: MessageHolder(
+                                              cvController: controller,
+                                              message: message,
+                                              oldMessage: olderMessage,
+                                              newMessage: newerMessage,
+                                              showTimelineTransport: true,
+                                              olderTransportMessage: previousForTransport,
+                                              startsHistory: noMoreMessages && previousForTransport == null,
+                                            ),
                                           ),
                                         ),
-                                      ),
-                                    );
+                                      );
 
-                                    // Animate sent messages with one size + slide transition on the persistent row
-                                    final isFromMe = message.isFromMe ?? false;
-                                    if (isFromMe &&
-                                        message.isSending &&
-                                        animationOrchestrator.isMessageAnimating(message)) {
-                                      return animationOrchestrator.buildSentMessageAnimation(
-                                        child: messageWidget,
-                                        animation: animation,
+                                      // Animate sent messages with one size + slide transition on the persistent row
+                                      final isFromMe = message.isFromMe ?? false;
+                                      if (isFromMe &&
+                                          message.isSending &&
+                                          animationOrchestrator.isMessageAnimating(message)) {
+                                        return animationOrchestrator.buildSentMessageAnimation(
+                                          child: messageWidget,
+                                          animation: animation,
+                                        );
+                                      }
+
+                                      // Animate other messages with size + slide only (received or from other devices)
+                                      if (animationOrchestrator.isMessageAnimating(message)) {
+                                        return animationOrchestrator.buildReceivedMessageAnimation(
+                                          child: messageWidget,
+                                          animation: animation,
+                                        );
+                                      }
+
+                                      return messageWidget;
+                                    } catch (e, stack) {
+                                      Logger.error("Error in SliverAnimatedList itemBuilder at index $index",
+                                          error: e, trace: stack);
+                                      return SizedBox(
+                                        key: ValueKey('error-$index'),
+                                        height: 50,
+                                        child: Center(
+                                          child: Text('Error loading message at index $index'),
+                                        ),
                                       );
                                     }
-
-                                    // Animate other messages with size + slide only (received or from other devices)
-                                    if (animationOrchestrator.isMessageAnimating(message)) {
-                                      return animationOrchestrator.buildReceivedMessageAnimation(
-                                        child: messageWidget,
-                                        animation: animation,
-                                      );
-                                    }
-
-                                    return messageWidget;
-                                  } catch (e, stack) {
-                                    Logger.error("Error in SliverAnimatedList itemBuilder at index $index",
-                                        error: e, trace: stack);
-                                    return SizedBox(
-                                      key: ValueKey('error-$index'),
-                                      height: 50,
-                                      child: Center(
-                                        child: Text('Error loading message at index $index'),
-                                      ),
-                                    );
-                                  }
-                                },
-                              );
-                            },
-                          ),
-                          // The reversed timeline ends behind the overlaid app bar.
-                          // Scaffold supplies its current occlusion in this inset;
-                          // a fixed spacer cannot track header size or system bars.
-                          SliverPadding(
-                            padding: EdgeInsets.only(top: MediaQuery.paddingOf(context).top),
-                          ),
-                        ],
+                                  },
+                                );
+                              },
+                            ),
+                            // The reversed timeline ends behind the overlaid app bar.
+                            // Scaffold supplies its current occlusion in this inset;
+                            // a fixed spacer cannot track header size or system bars.
+                            SliverPadding(
+                              padding: EdgeInsets.only(top: MediaQuery.paddingOf(context).top),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),

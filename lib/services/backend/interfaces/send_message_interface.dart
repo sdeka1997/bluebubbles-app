@@ -114,19 +114,19 @@ class SendMessageInterface {
         .send<Map<String, dynamic>>(IsolateRequestType.sendMultipartMessage, input: data);
   }
 
-  static Future<void> cancelMultipartMessage(String tempGuid) async {
+  static Future<void> cancelAttachmentMessage(String tempGuid) async {
     final data = {'tempGuid': tempGuid};
     if (isIsolate) {
-      await SendMessageActions.cancelMultipartMessage(data);
+      await SendMessageActions.cancelAttachmentMessage(data);
       return;
     }
-    await GetIt.I<GlobalIsolate>().send<dynamic>(IsolateRequestType.cancelMultipartMessage, input: data);
+    await GetIt.I<GlobalIsolate>().send<dynamic>(IsolateRequestType.cancelAttachmentMessage, input: data);
   }
 
   /// Sends an attachment and returns the decoded server response body.
   ///
   /// The isolate reads [filePath] from disk and constructs the multipart form
-  /// locally. Upload progress is not reported in v1.
+  /// locally. Upload progress and exact-parent cancellation use isolate events/actions.
   static Future<Map<String, dynamic>> sendAttachmentMessage({
     required String chatGuid,
     required String tempGuid,

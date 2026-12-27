@@ -39,3 +39,18 @@ for a rollback.
   returns the messages with attachments, linked messages and reactions.
 - `store/messaging_store.dart` — `MessagingStore`, everything the Actions and
   Interfaces read and write; its parts are the mixins in `store/sqlite/`.
+
+Native-origin presence reconciliation records per-origin revisions in the raw
+SQLite `native_origin_revisions` table (schema v13). SQLite triggers on chats,
+messages and attachments advance revisions across all connections, including
+refiling triggers. Capture reads revisions in its snapshot; retirement checks
+all missing candidates under `BEGIN IMMEDIATE` before changing any of them.
+Draft/pending-send, regrouping and the final synchronous active-work guard still
+apply. Internal revisions have no rowid and do not produce UI change events.
+
+HistoryRecoveryRestore verifies the exact native-origin revision effects of
+selected association repairs: old/new message origin witnesses plus both
+latest-pointer chat updates. It compares the full expected revision state
+against the consistent read-only backup in both directions. Do not ignore this
+table or permit arbitrary counter changes during recovery. Recovery tests cover
+unrelated witness insertion, excess increments and removal, with rollback.

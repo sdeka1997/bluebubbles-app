@@ -344,6 +344,32 @@ const appleReadCutoffsTable = 'CREATE TABLE IF NOT EXISTS apple_read_cutoffs ('
     'chat_id INTEGER NOT NULL PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE, '
     'read_at_us INTEGER NOT NULL)';
 
+// An origin's revision changes in the same SQLite transaction as its cached
+// state, including writes from other isolates. Keep deleted origins' revisions
+// so a delete/recreate cannot make an old capture valid again. WITHOUT ROWID
+// avoids emitting internal revision bookkeeping through Db's row update hook.
+const nativeOriginRevisionsTable = 'CREATE TABLE IF NOT EXISTS native_origin_revisions ('
+    'guid TEXT NOT NULL PRIMARY KEY, '
+    "revision INTEGER NOT NULL CHECK(typeof(revision) = 'integer' AND revision > 0)) WITHOUT ROWID";
+
+String _advanceNativeOrigin(String origin) =>
+    'INSERT INTO native_origin_revisions (guid, revision) SELECT $origin, 1 WHERE $origin IS NOT NULL '
+    'ON CONFLICT(guid) DO UPDATE SET revision = revision + 1;';
+
+String _nativeOriginForRow(String table, String row) => switch (table) {
+  'chats' => '$row.guid',
+  'messages' => 'coalesce($row.apple_chat_guid, (SELECT guid FROM chats WHERE id = $row.chat_id))',
+  _ => '(SELECT apple_chat_guid FROM messages WHERE id = $row.message_id)',
+};
+
+final nativeOriginRevisionTriggers = [
+  for (final table in ['chats', 'messages', 'attachments'])
+    for (final event in ['INSERT', 'UPDATE', 'DELETE'])
+      'CREATE TRIGGER IF NOT EXISTS ${table}_native_origin_${event.toLowerCase()} AFTER $event ON $table BEGIN '
+          '${event != 'INSERT' ? _advanceNativeOrigin(_nativeOriginForRow(table, 'OLD')) : ''}'
+          '${event != 'DELETE' ? _advanceNativeOrigin(_nativeOriginForRow(table, 'NEW')) : ''} END',
+];
+
 /// v6 -> v7: builds before K15 moved a copy's messages into its thread
 /// without recording the Apple chat, and the v6 upgrade could only assume
 /// the chat they were on. MessageOriginRepair asks the server once.
@@ -586,7 +612,7 @@ class AppDatabase extends _$AppDatabase {
   AppDatabase.file(File file) : this(NativeDatabase.createInBackground(file));
 
   @override
-  int get schemaVersion => 12;
+  int get schemaVersion => 13;
 
   // Deliberately no FK to messages: deleting a message must not erase the
   // gesture's replay fence. Single-text-part slice; no multipart authority.
@@ -666,6 +692,8 @@ class AppDatabase extends _$AppDatabase {
         ...reactionFlagTriggers,
         ...threadFilingTriggers,
         ...regroupPendingTriggers,
+        nativeOriginRevisionsTable,
+        ...nativeOriginRevisionTriggers,
       ]) {
         await customStatement(statement);
       }
@@ -707,6 +735,13 @@ class AppDatabase extends _$AppDatabase {
       if (from < 7) await customStatement(originRepairPending);
       if (from < 8) await _flagAttachmentsInDatabase();
       if (from < 12) await _upgradeNotificationSchema();
+      if (from < 13) {
+        // Additive, metadata-only DDL. IF NOT EXISTS makes an interrupted
+        // upgrade safe to repeat; no history scan or revision backfill.
+        for (final statement in [nativeOriginRevisionsTable, ...nativeOriginRevisionTriggers]) {
+          await customStatement(statement);
+        }
+      }
     },
     beforeOpen: (_) async {
       await customStatement('PRAGMA foreign_keys = ON');

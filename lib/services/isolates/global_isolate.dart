@@ -798,7 +798,7 @@ enum IsolateRequestType {
   sendTextMessage,
   sendTapback,
   sendMultipartMessage,
-  cancelMultipartMessage,
+  cancelAttachmentMessage,
   sendAttachmentMessage,
 
   // Message actions
