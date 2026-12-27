@@ -1,7 +1,9 @@
 import 'dart:io';
+import 'dart:async';
 
 import 'package:bluebubbles/app/state/chat_state.dart';
 import 'package:bluebubbles/database/models.dart';
+import 'package:bluebubbles/database/store/messaging_store.dart';
 import 'package:bluebubbles/env.dart';
 import 'package:bluebubbles/database/sqlite/db_change_events.dart';
 import 'package:bluebubbles/services/backend/interfaces/chat_interface.dart';
@@ -10,6 +12,34 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:get_it/get_it.dart';
 
 import '../../../database/store/store_fixture.dart';
+
+class _HeldPreviewStore implements MessagingStore {
+  _HeldPreviewStore(this.inner);
+  final MessagingStore inner;
+  final captured = Completer<void>();
+  final release = Completer<void>();
+  final returned = Completer<void>();
+  bool held = false;
+  @override
+  Future<Message?> messageById(int id) async {
+    final value = await inner.messageById(id);
+    if (!held) {
+      held = true;
+      captured.complete();
+      await release.future;
+      returned.complete();
+    }
+    return value;
+  }
+  @override
+  Future<int?> saveChat(String guid, Chat chat, Map<String, bool> flags) => inner.saveChat(guid, chat, flags);
+  @override
+  Stream<List<Chat>> chatsWritten() => inner.chatsWritten();
+  @override
+  Future<List<Attachment>> attachmentsByIds(List<int> ids) => inner.attachmentsByIds(ids);
+  @override
+  dynamic noSuchMethod(Invocation invocation) => throw UnimplementedError(invocation.memberName.toString());
+}
 
 void main() {
   storeTests((fixture) {
@@ -83,6 +113,143 @@ void main() {
       );
       expect(state.latestMessage.value!.dbAttachments, hasLength(2));
     });
+
+    test('direct latest-message hydration preserves a known photo preview', () async {
+      final chat = await fixture().chat('iMessage;-;direct-photo-preview');
+      final parent = await fixture().message('direct-native-photos', chat, t0, text: '');
+      final sparse = (await fixture().store.messageByGuid(parent.guid!))!;
+      await fixture().attachment('direct-photo-0', parent, mimeType: 'image/jpeg');
+      await fixture().attachment('direct-photo-1', parent, mimeType: 'image/jpeg');
+      final state = ChatState((await fixture().store.chatByGuid(chat.guid))!);
+      chats.chatStates[chat.guid] = state;
+      expect(state.subtitle.value, '2 Photos');
+      chats.updateChatLatestMessage(chat.guid, sparse);
+      expect(state.subtitle.value, '2 Photos');
+      expect(state.latestMessage.value!.dbAttachments, hasLength(2));
+    });
+
+    test('attachment-only commits refresh a mounted latest-message preview', () async {
+      SettingsSvc.settings.finishedSetup.value = true;
+      final chat = await fixture().chat('iMessage;-;late-photo-preview');
+      final parent = await fixture().message('late-native-photos', chat, t0, text: '');
+      final state = ChatState((await fixture().store.chatByGuid(chat.guid))!);
+      chats.chatStates[chat.guid] = state;
+      final local = DbChangeEvents.main.attachLocal(fixture().db);
+      final chatWrites = <Set<int>>[];
+      final events = DbChangeEvents.main.stream.listen((event) {
+        if (event.tables.containsKey('chats')) chatWrites.add(event.tables['chats']!);
+      });
+      chats.initDbWatchers();
+      await Future<void>.delayed(Duration.zero);
+      try {
+        await fixture().attachment('late-photo-0', parent, mimeType: 'image/jpeg');
+        await fixture().attachment('late-photo-1', parent, mimeType: 'image/jpeg');
+        expect((await fixture().store.chatByGuid(chat.guid))!.dbLatestMessage.target!.dbAttachments, hasLength(2));
+        for (var i = 0; i < 40 && state.subtitle.value != '2 Photos'; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(state.subtitle.value, '2 Photos',
+            reason: 'a committed attachment relation must reach the mounted preview without reopening');
+        expect(chatWrites, isEmpty, reason: 'hydrating preview content must not write the latest pointer');
+      } finally {
+        await events.cancel();
+        await local.cancel();
+      }
+    });
+
+    test('a late pointer publication hydrates children committed before it was mounted', () async {
+      SettingsSvc.settings.finishedSetup.value = true;
+      final chat = await fixture().chat('iMessage;-;late-pointer');
+      await fixture().message('previous-pointer', chat, t0, text: 'previous');
+      final state = ChatState((await fixture().store.chatByGuid(chat.guid))!);
+      chats.chatStates[chat.guid] = state;
+      final parent = await fixture().message('new-photo-pointer', chat, t0 + 1, text: '');
+      final sparse = (await fixture().store.messageByGuid(parent.guid!))!;
+      await fixture().attachment('before-mount-0', parent, mimeType: 'image/jpeg');
+      await fixture().attachment('before-mount-1', parent, mimeType: 'image/jpeg');
+      final local = DbChangeEvents.main.attachLocal(fixture().db);
+      chats.initDbWatchers();
+      try {
+        chats.updateChatLatestMessage(chat.guid, sparse);
+        for (var i = 0; i < 60 && state.subtitle.value != '2 Photos'; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(state.latestMessage.value!.guid, parent.guid);
+        expect(state.subtitle.value, '2 Photos');
+      } finally {
+        await local.cancel();
+      }
+    });
+
+    test('child metadata changes and removals project authoritative preview content', () async {
+      SettingsSvc.settings.finishedSetup.value = true;
+      final chat = await fixture().chat('iMessage;-;child-preview');
+      final parent = await fixture().message('child-photos', chat, t0, text: '');
+      final first = await fixture().attachment('child-0', parent, mimeType: 'image/jpeg');
+      await fixture().attachment('child-1', parent, mimeType: 'image/jpeg');
+      final state = ChatState((await fixture().store.chatByGuid(chat.guid))!);
+      chats.chatStates[chat.guid] = state;
+      final local = DbChangeEvents.main.attachLocal(fixture().db);
+      chats.initDbWatchers();
+      Future<void> until(String value) async {
+        for (var i = 0; i < 60 && state.subtitle.value != value; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(state.subtitle.value, value);
+      }
+      try {
+        first.mimeType = 'video/mp4';
+        await fixture().store.saveAttachment(first, message: parent);
+        await until('1 Video & 1 Photo');
+        await fixture().store.deleteAttachment('child-0');
+        await until('1 Photo');
+        await fixture().store.deleteAttachment('child-1');
+        await until('Empty message');
+        expect(state.latestMessage.value!.dbAttachments, isEmpty,
+            reason: 'authoritative committed removal must not preserve phantom photos');
+      } finally {
+        await local.cancel();
+      }
+    });
+
+    for (final closeDuringRead in [false, true]) {
+      test('pending preview snapshot cannot ${closeDuringRead ? 'publish after close' : 'rewind a newer message'}', () async {
+        SettingsSvc.settings.finishedSetup.value = true;
+        final chat = await fixture().chat('iMessage;-;pending-preview');
+        final parent = await fixture().message('pending-before', chat, t0, text: 'before');
+        final state = ChatState((await fixture().store.chatByGuid(chat.guid))!);
+        chats.chatStates[chat.guid] = state;
+        final inner = fixture().store;
+        final held = _HeldPreviewStore(inner);
+        final local = DbChangeEvents.main.attachLocal(fixture().db);
+        final initialMessage = state.latestMessage.value;
+        chats.initDbWatchers();
+        for (var i = 0; i < 60 && identical(state.latestMessage.value, initialMessage); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(identical(state.latestMessage.value, initialMessage), isFalse);
+        MessagingStore.use(held);
+        try {
+          await fixture().db.write((tx) => tx.execute('UPDATE messages SET text=? WHERE id=?', ['captured old snapshot', parent.id]));
+          await held.captured.future.timeout(const Duration(seconds: 3));
+          if (closeDuringRead) {
+            chats.close();
+          } else {
+            final newer = await fixture().message('pending-newer', chat, t0 + 5000, text: 'newer reply');
+            chats.updateChatLatestMessage(chat.guid, newer);
+          }
+          held.release.complete();
+          await held.returned.future;
+          await Future<void>.delayed(Duration.zero);
+          expect(state.latestMessage.value!.guid, closeDuringRead ? 'pending-before' : 'pending-newer');
+          expect(state.subtitle.value, closeDuringRead ? 'before' : 'newer reply');
+        } finally {
+          if (!held.release.isCompleted) held.release.complete();
+          MessagingStore.use(inner);
+          await local.cancel();
+        }
+      });
+    }
 
     test('ordinary preview updates follow SQLite order without a timestamp tolerance', () async {
       final chat = await fixture().chat('iMessage;-;preview-order');
@@ -158,7 +325,8 @@ void main() {
         final completed = await ChatInterface.bulkSyncChats(chatsData: [group(rawGuid, groupId: 'native-group')]);
         chats.updateChat(completed.chats.single, override: true);
         expect((await fixture().store.shownChatByGuid(namedGuid))?.guid, rawGuid);
-        for (var i = 0; i < 100 && chats.chatStates.containsKey(namedGuid); i++) {
+        for (var i = 0; i < 100 &&
+            (chats.chatStates.containsKey(namedGuid) || chats.getChatState(rawGuid)?.title.value != 'Team'); i++) {
           await Future<void>.delayed(const Duration(milliseconds: 10));
         }
         expect(

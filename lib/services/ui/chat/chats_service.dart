@@ -53,6 +53,8 @@ class ChatsService {
   StreamSubscription? countSub;
   StreamSubscription? _threadProjectionSub;
   Object? _threadProjectionRequest;
+  final Map<String, Object> _previewRefreshes = {};
+  Object _previewLifetime = Object();
   bool headless = false;
 
   final RxBool hasChats = false.obs;
@@ -300,17 +302,25 @@ class ChatsService {
   final List<Handle> webCachedHandles = [];
 
   void initDbWatchers() {
+    _previewLifetime = Object();
+    _previewRefreshes.clear();
     if (headless) return;
     _threadProjectionSub?.cancel();
+    _threadProjectionSub = null;
     _threadProjectionRequest = null;
     if (!kIsWeb) {
       _threadProjectionSub = DbChangeEvents.main.stream.listen((changes) {
         if (!SettingsSvc.settings.finishedSetup.value) return;
+        _refreshChangedPreviews(changes.tables);
         if (changes.tables.containsKey('chat_threads') ||
             (_threadProjectionRequest != null && changes.tables.containsKey('chats'))) {
           _scheduleThreadProjection();
         }
       });
+      // Resolve any state published before the watcher became active.
+      for (final state in chatStates.values) {
+        _queuePreviewRefresh(state);
+      }
       // watch for new chats
       countSub = MessagingStore.current.chatsWritten().listen((chats) async {
         if (!SettingsSvc.settings.finishedSetup.value) return;
@@ -329,6 +339,87 @@ class ChatsService {
         await addChat(chat, immediate: true);
       });
     }
+  }
+
+  // Message/child writes need not move chats.latest_message_id. Refresh only
+  // mounted latest parents affected by those commits, not the whole chat list.
+  void _refreshChangedPreviews(Map<String, Set<int>> tables) {
+    if (headless) return;
+    final messages = tables['messages'] ?? const <int>{};
+    final attachments = tables['attachments'] ?? const <int>{};
+    for (final state in chatStates.values) {
+      final latest = state.latestMessage.value;
+      if (latest != null && (messages.contains(latest.id) ||
+          latest.dbAttachments.any((a) => attachments.contains(a.id)))) {
+        _queuePreviewRefresh(state);
+      }
+    }
+    if (attachments.isEmpty) return;
+    // A late first child is not in the old DTO's attachment list yet. Resolve
+    // owners through the store; metadata-only child writes also belong here.
+    final lifetime = _previewLifetime;
+    unawaited(() async {
+      try {
+        final rows = await MessagingStore.current.attachmentsByIds(attachments.toList());
+        if (!identical(_previewLifetime, lifetime) || headless) return;
+        final owners = rows.map((a) => a.message.targetId).toSet();
+        for (final state in chatStates.values) {
+          if (owners.contains(state.latestMessage.value?.id)) _queuePreviewRefresh(state);
+        }
+      } catch (e, stack) {
+        Logger.warn('Failed to resolve changed preview attachments', error: e, trace: stack, tag: 'ChatsService');
+      }
+    }());
+  }
+
+  void _queuePreviewRefresh(ChatState state) {
+    if (headless || kIsWeb || _threadProjectionSub == null) return;
+    final guid = state.chat.guid;
+    final request = _previewRefreshes[guid] = Object();
+    unawaited(Future<void>.microtask(() async {
+      if (!identical(_previewRefreshes[guid], request)) return;
+      final current = state.latestMessage.value;
+      final id = current?.id;
+      if (id == null) {
+        _previewRefreshes.remove(guid);
+        return;
+      }
+      try {
+        final stored = await MessagingStore.current.messageById(id);
+        if (!identical(_previewRefreshes[guid], request) ||
+            !identical(getChatState(guid), state) ||
+            state.latestMessage.value?.guid != current!.guid ||
+            state.latestMessage.value?.id != id) {
+          return;
+        }
+        // This hydrates one unchanged pointer. Deletion/recovery/regroup own
+        // changing that pointer; never revive or advance one from this callback.
+        if (stored == null || stored.guid != current.guid || stored.dateDeleted != null ||
+            stored.chat.targetId != state.chat.id) {
+          return;
+        }
+        final positionChanged = Message.sort(stored, current) != 0;
+        state.updateLatestMessageInternal(stored);
+        state.updateSubtitleInternal(stored.getNotificationText(
+          hideContactInfo: SettingsSvc.settings.redactedMode.value && SettingsSvc.settings.hideContactInfo.value,
+          hideMessageContent: SettingsSvc.settings.redactedMode.value && SettingsSvc.settings.hideMessageContent.value,
+        ));
+        // Projection is read-only: setLatestMessage would issue another DB
+        // write and could race a newer stored pointer.
+        state.chat.dbLatestMessage.target = stored;
+        state.chat.latestMessage = stored;
+        state.chat.dbOnlyLatestMessageDate = stored.dateCreated;
+        if (positionChanged) _repositionChat(state.chat, immediate: false);
+      } catch (e, stack) {
+        Logger.warn('Failed to refresh mounted preview', error: e, trace: stack, tag: 'ChatsService');
+      } finally {
+        if (identical(_previewRefreshes[guid], request)) _previewRefreshes.remove(guid);
+      }
+    }));
+  }
+
+  void _resamplePendingPreview(ChatState state) {
+    if (_previewRefreshes.containsKey(state.chat.guid)) _queuePreviewRefresh(state);
   }
 
   void _scheduleThreadProjection() {
@@ -724,8 +815,11 @@ class ChatsService {
   }
 
   void close() {
+    _previewLifetime = Object();
+    _previewRefreshes.clear();
     countSub?.cancel();
     _threadProjectionSub?.cancel();
+    _threadProjectionSub = null;
     _threadProjectionRequest = null;
     _unreadRefreshes.clear();
     _bulkReadTargets.clear();
@@ -861,6 +955,7 @@ class ChatsService {
       hideContactInfo: SettingsSvc.settings.redactedMode.value && SettingsSvc.settings.hideContactInfo.value,
       hideMessageContent: SettingsSvc.settings.redactedMode.value && SettingsSvc.settings.hideMessageContent.value,
     ));
+    _queuePreviewRefresh(state);
     _repositionChat(state.chat, immediate: true);
   }
 
@@ -924,6 +1019,11 @@ class ChatsService {
       }
       if (updated != state.chat || override) {
         state.updateFromChat(updated, updateUnread: !persisted);
+        if (state.latestMessage.value?.id != currentLatestMessage?.id) {
+          _queuePreviewRefresh(state);
+        } else {
+          _resamplePendingPreview(state);
+        }
       }
 
       if (sortOrderChanged || override) {
@@ -966,6 +1066,7 @@ class ChatsService {
 
   void _insertStoredChat(Chat toAdd, {bool immediate = false}) {
     chatStates[toAdd.guid] = ChatState(toAdd);
+    _queuePreviewRefresh(chatStates[toAdd.guid]!);
     _setupChatStateListeners(chatStates[toAdd.guid]!);
 
     // Insert into sorted list at correct position
@@ -1887,13 +1988,19 @@ class ChatsService {
       }
     }
 
-    state.updateLatestMessageInternal(message);
+    final current = state.latestMessage.value;
+    final accepted = !allowOlder && current?.guid == message.guid
+        ? Message.merge(current!, message)
+        : message;
+    state.updateLatestMessageInternal(accepted);
+    // An attachment commit may have preceded publication of this pointer.
+    _queuePreviewRefresh(state);
     final redacted = SettingsSvc.settings.redactedMode.value;
     final hideContactInfo = redacted && SettingsSvc.settings.hideContactInfo.value;
     final hideMessageContent = redacted && SettingsSvc.settings.hideMessageContent.value;
     state.updateSubtitleInternal(
-        message.getNotificationText(hideContactInfo: hideContactInfo, hideMessageContent: hideMessageContent));
-    state.chat.setLatestMessage(message);
+        accepted.getNotificationText(hideContactInfo: hideContactInfo, hideMessageContent: hideMessageContent));
+    state.chat.setLatestMessage(accepted);
     _repositionChat(state.chat, immediate: repositionImmediate);
   }
 
@@ -1936,7 +2043,10 @@ class ChatsService {
   // ========== End Chat Operations ==========
 
   void reset({bool reinitWatchers = false}) {
+    _previewLifetime = Object();
+    _previewRefreshes.clear();
     _threadProjectionSub?.cancel();
+    _threadProjectionSub = null;
     _threadProjectionRequest = null;
     currentCount = 0;
     hasChats.value = false;

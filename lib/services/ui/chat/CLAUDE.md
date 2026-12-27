@@ -61,3 +61,16 @@ GetX controller, one instance per open chat. Accessed via `cvc(chat)` helper or 
 **Rule:** Never hold a direct reference to `ConversationViewController` across navigations — always re-fetch via `cvc(chat)`.
 
 ---
+
+## Committed latest-message content
+
+Message/attachment invalidations refresh only affected mounted latest parents.
+A child-only write can change the preview without moving the stored latest
+pointer. Owner lookup handles newly arriving children and metadata-only changes;
+known child IDs also cover deletion. Hydrate the unchanged current parent from
+the store, including its complete child set, so authoritative removals can clear
+content. Per-chat request tokens and service-lifetime invalidation prevent stale
+reads from overwriting newer live pointers or publishing after reset/close.
+Ordinary same-GUID DTO updates merge known content; authoritative stored-parent
+refresh and explicit deletion/recovery paths can clear it. No recipient-specific
+rule, guessed photo count or whole-list database reload is used.
