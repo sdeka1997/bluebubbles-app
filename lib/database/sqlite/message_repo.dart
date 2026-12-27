@@ -536,8 +536,8 @@ class MessageRepo {
     return rows.isNotEmpty;
   }
 
-  /// Removes the messages [guids]. Their attachments stay, unlinked, as
-  /// ObjectBox leaves them and the S1 copy stores them. Returns the removed ids.
+  /// Removes messages and only their asset links. Shared assets keep surviving
+  /// links; assets with no remaining parent stay unlinked. Returns removed ids.
   Future<List<int>> delete(WriteTx tx, Iterable<String> guids) async {
     final ids = <int>[];
     for (final chunk in guids.toSet().toList().slices(500)) {
@@ -546,7 +546,6 @@ class MessageRepo {
     }
     for (final chunk in ids.slices(500)) {
       final list = sqlPlaceholders(chunk.length);
-      await tx.execute('UPDATE attachments SET message_id = NULL WHERE message_id IN ($list)', chunk);
       await tx.execute('DELETE FROM messages WHERE id IN ($list)', chunk);
     }
     return ids;

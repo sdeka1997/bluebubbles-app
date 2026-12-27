@@ -146,9 +146,13 @@ void main() {
         expectIndexed(await plansOf(db, () => messages.reactionsFor(['m1', 'm2', 'm3'])), {'messages_assoc (associated_message_guid=?)'});
       });
 
-      test('MessageRepo.attachmentsFor -> attachments_message', () async {
+      test('MessageRepo.attachmentsFor -> message-link primary key and asset primary key', () async {
         final page = await messages.newest([1]);
-        expectIndexed(await plansOf(db, () => messages.attachmentsFor(page)), {'attachments_message (message_id=?)'});
+        expectIndexed(await plansOf(db, () => messages.attachmentsFor(page)), {
+          'l USING PRIMARY KEY (message_id=?)',
+          'a USING INTEGER PRIMARY KEY (rowid=?)',
+          'message_attachments_asset (attachment_id=?)',
+        });
       });
 
       test('MessageRepo.byGuid -> unique guid index; byId -> primary key', () async {
@@ -170,7 +174,10 @@ void main() {
           expect(search.$2.first, matches(r'^SCAN f VIRTUAL TABLE INDEX 0:L'), reason: search.$2.join('\n'));
           expect(search.$2, contains('SEARCH m USING INTEGER PRIMARY KEY (rowid=?)'), reason: search.$2.join('\n'));
           expect(search.$2.where((l) => RegExp(r'^SCAN m\b|^SCAN messages\b').hasMatch(l)), isEmpty, reason: search.$2.join('\n'));
-          expectIndexed(plans.skip(1).toList(), {'attachments_message (message_id=?)'});
+          expectIndexed(plans.skip(1).toList(), {
+            'l USING PRIMARY KEY (message_id=?)',
+            'a USING INTEGER PRIMARY KEY (rowid=?)',
+          });
         }
       });
 
@@ -225,7 +232,10 @@ void main() {
             // only statements that ORDER BY may sort, and only that chat's rows.
             if (line.contains('TEMP B-TREE')) expect(sql, contains('ORDER BY'), reason: '$sql\n$detail');
           }
-          if (sql.contains('JOIN attachments')) expect(detail, contains('attachments_message (message_id=?)'), reason: '$sql\n$detail');
+          if (sql.contains('JOIN attachments')) {
+            expect(detail, contains('l USING PRIMARY KEY (message_id=?)'), reason: '$sql\n$detail');
+            expect(detail, contains('a USING INTEGER PRIMARY KEY (rowid=?)'), reason: '$sql\n$detail');
+          }
         }
       });
 
@@ -253,9 +263,15 @@ void main() {
         expectIndexed(await plansOf(db, () => handles.byUniqueKey('+1001', 'iMessage')), {'handles_address (address=? AND service=?)'});
       });
 
-      test('AttachmentRepo.byGuid -> unique guid index; forMessages -> attachments_message', () async {
+      test('AttachmentRepo.byGuid -> unique guid index; forMessages -> indexed memberships and asset keys', () async {
         expectIndexed(await plansOf(db, () => attachments.byGuid('a15')), {'sqlite_autoindex_attachments_1 (guid=?)'});
-        expectIndexed(await plansOf(db, () => attachments.forMessages([15, 30])), {'attachments_message (message_id=?)'});
+        expectIndexed(await plansOf(db, () => attachments.forMessages([15, 30])), {
+          'l USING PRIMARY KEY (message_id=?)',
+          'a USING INTEGER PRIMARY KEY (rowid=?)',
+        });
+        expectIndexed(await plansOf(db, () => AttachmentRepo.ownerIds(db, [15, 30])), {
+          'message_attachments_asset (attachment_id=?)',
+        });
       });
 
       group('ContactRepo / CustomGroupRepo', () {

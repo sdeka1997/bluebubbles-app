@@ -97,7 +97,7 @@ void main() {
       'messages_reacted_delete',
       'messages_reacted_update',
     ]) {
-      r.execute('DROP TRIGGER $name');
+      r.execute('DROP TRIGGER IF EXISTS $name');
     }
     // What a v7 build left: a photo sent from the phone, never flagged.
     r.execute("INSERT INTO attachments (guid, message_id, is_outgoing, has_live_photo, is_downloaded) "
@@ -108,7 +108,7 @@ void main() {
 
     final upgraded = Db.file(file);
     addTearDown(upgraded.close);
-    expect((await upgraded.select('PRAGMA user_version')).single.values.single, 13);
+    expect((await upgraded.select('PRAGMA user_version')).single.values.single, 14);
     final rows = await upgraded.select('SELECT guid, has_attachments FROM messages ORDER BY id');
     expect(rows, [
       {'guid': 'sent-photo', 'has_attachments': 1},

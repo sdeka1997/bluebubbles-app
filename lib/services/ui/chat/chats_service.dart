@@ -362,7 +362,7 @@ class ChatsService {
       try {
         final rows = await MessagingStore.current.attachmentsByIds(attachments.toList());
         if (!identical(_previewLifetime, lifetime) || headless) return;
-        final owners = rows.map((a) => a.message.targetId).toSet();
+        final owners = rows.expand((a) => a.storedMessageIds ?? {a.message.targetId}).toSet();
         for (final state in chatStates.values) {
           if (owners.contains(state.latestMessage.value?.id)) _queuePreviewRefresh(state);
         }

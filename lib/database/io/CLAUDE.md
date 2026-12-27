@@ -9,7 +9,7 @@ Plain Dart classes read and written through `lib/database/sqlite/` (row mapping 
 |------|-----------|-----------|
 | `chat.dart` | guid (unique), chatIdentifier, isArchived, isPinned, muteType, displayName | → dbLatestMessage (`Rel`), → handles (`RelList`) / participants |
 | `message.dart` | guid (unique, nullable), text, dateCreated, isFromMe, error, hasDdResults | → chat (`Rel`), → handleRelation (`Rel`), → dbAttachments (`RelList`), associatedMessages (plain list: reactions, filled with each page) |
-| `attachment.dart` | guid (unique), uti, mimeType, transferName, totalBytes | → message (`Rel`) |
+| `attachment.dart` | guid (unique asset), uti, mimeType, transferName, totalBytes | ↔ messages through `message_attachments`; `message` is the read context, `storedMessageIds` is repository-filled membership metadata |
 | `handle.dart` | uniqueAddressAndService (unique, `"$address/$service"`), address, service, country | ↔ contactsV2 (`RelList`) |
 | `contact_v2.dart` | displayName, nativeContactId (unique), avatarPath | ↔ handles (`RelList`) |
 | `theme.dart` (`ThemeStruct`) | name (unique), serialized theme data, googleFont, gradientBg | — (stored by `store/sqlite/theme_store.dart`) |

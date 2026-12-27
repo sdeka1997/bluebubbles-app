@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/database/sqlite/db.dart';
+import 'package:bluebubbles/database/sqlite/attachment_repo.dart';
 import 'package:bluebubbles/database/store/messaging_store.dart';
 import 'package:bluebubbles/helpers/helpers.dart';
 
@@ -35,6 +36,10 @@ Future<Message> reconcileAcceptedMessage(Chat chat, String existingGuid, Message
     if (real != null) {
       await store.replaceMessage(real.guid, replacement);
       if (temporary != null && temporary.guid != real.guid) {
+        if (linked) {
+          await tx.execute('INSERT OR IGNORE INTO message_attachments (message_id, attachment_id) '
+              'SELECT ?, attachment_id FROM message_attachments WHERE message_id = ?', [real.id, temporary.id]);
+        }
         await store.deleteMessage(temporary.guid!);
       }
     } else if (temporary != null) {
@@ -89,9 +94,6 @@ Future<Message> reconcileAcceptedAttachmentSnapshot(
         throw StateError('Attachment snapshot contains invalid or duplicate permanent identities');
       }
       final id = await store.findAttachmentId(guid);
-      if (id != null && (await store.attachmentById(id))?.message.targetId != parent.id) {
-        throw StateError('Attachment snapshot identity belongs to another parent');
-      }
       if (id != null) existingGuids.add(guid);
     }
     await reconcileAcceptedMessage(chat, parentGuid, replacement);
@@ -99,6 +101,7 @@ Future<Message> reconcileAcceptedAttachmentSnapshot(
       if (existingGuids.contains(attachment.guid)) {
         // Existing replacement merges server fields without erasing local state.
         await store.replaceAttachment(attachment.guid!, attachment);
+        await AttachmentRepo.link(tx, attachment.id!, parent.id!);
       } else {
         // Server ROWID/id is not a local primary key, even when it collides.
         attachment.id = null;
@@ -164,15 +167,9 @@ Future<Message> reconcileAcceptedMultipart(
         throw StateError('Multipart permanent parent GUID already belongs to another row');
       }
     }
-    for (final guid in replacementGuids) {
-      final existingId = await store.findAttachmentId(guid);
-      if (existingId == null) continue;
-      final existingAttachment = await store.attachmentById(existingId);
-      final ownerId = existingAttachment?.message.targetId;
-      if (ownerId == null || !allowedParentIds.contains(ownerId)) {
-        throw StateError('Multipart attachment GUID $guid belongs to another message');
-      }
-    }
+    // A confirmed native asset may already be linked to another legitimate
+    // message (e.g. the received self-copy). It is not an exclusive ownership
+    // claim. The local upload slots below still require exact attempt authority.
     // Fail closed before mutating the parent: every claimed local slot must
     // still exist when this transaction obtains the writer lock, unless the
     // competing delivery path has already promoted that exact real GUID.
@@ -183,12 +180,15 @@ Future<Message> reconcileAcceptedMultipart(
       final oldId = await store.findAttachmentId(oldGuid);
       if (oldId != null) {
         final source = await store.attachmentById(oldId);
-        final sourceOwnerId = source?.message.targetId;
-        if (sourceOwnerId == null || !allowedParentIds.contains(sourceOwnerId)) {
+        if (source == null || !allowedParentIds.any(source.isLinkedToMessage)) {
           throw StateError('Multipart source attachment GUID $oldGuid belongs to another message');
         }
         effectiveGuids.add(oldGuid);
       } else if (realGuid != null && await store.findAttachmentId(realGuid) != null) {
+        final confirmed = await store.attachmentById((await store.findAttachmentId(realGuid))!);
+        if (confirmed == null || !allowedParentIds.any(confirmed.isLinkedToMessage)) {
+          throw StateError('Multipart attachment slot $oldGuid is missing; another native message is not its alias');
+        }
         effectiveGuids.add(realGuid);
       } else {
         throw StateError('Multipart attachment slot $oldGuid no longer exists');
@@ -199,10 +199,10 @@ Future<Message> reconcileAcceptedMultipart(
       if (temporaryParent?.id != null &&
           permanentParent?.id != null &&
           temporaryParent!.id != permanentParent!.id) {
-        await tx.execute(
-          'UPDATE attachments SET message_id = ? WHERE guid = ? AND message_id = ?',
-          [permanentParent.id, replacementAttachments[i].guid, temporaryParent.id],
-        );
+        final asset = await store.findAttachmentId(replacementAttachments[i].guid!);
+        await AttachmentRepo.link(tx, asset!, permanentParent.id!);
+        await tx.execute('DELETE FROM message_attachments WHERE attachment_id = ? AND message_id = ?',
+            [asset, temporaryParent.id]);
       }
     }
     // Parent reconciliation may delete a stale temporary parent when a socket

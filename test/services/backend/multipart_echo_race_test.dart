@@ -34,11 +34,25 @@ class _Notifications extends NotificationsService {
   Future<void> createFailedToSend(Chat chat, {bool scheduled = false}) async {}
 }
 
+class _ObservedMessages extends MessagesService {
+  _ObservedMessages(super.tag);
+  final completedFilesAvailable = <bool>[];
+
+  @override
+  void notifyAttachmentSendComplete(String temporaryParent, String nativeParent, String temporaryAsset, Attachment asset) {
+    completedFilesAvailable.add(File(asset.path).existsSync());
+    super.notifyAttachmentSendComplete(temporaryParent, nativeParent, temporaryAsset, asset);
+  }
+}
+
 void main() {
   storeTests((fixture) {
-    for (final scenario in ['http first', 'snapshot first', 'wrong request identity', 'missing request identity']) {
-      final echoFirst = scenario != 'http first';
+    for (final scenario in ['http first', 'snapshot first', 'wrong request identity', 'missing request identity',
+      'self copy before http', 'self copy after http', 'snapshot and self copy before http']) {
       final invalidWitness = scenario.endsWith('request identity');
+      final echoFirst = scenario == 'snapshot first' || scenario.startsWith('snapshot and') || invalidWitness;
+      final selfBefore = scenario.endsWith('self copy before http');
+      final selfAfter = scenario == 'self copy after http';
       test('two-photo confirmation: $scenario', () async {
         isIsolateOverride = true;
         final files = Directory.systemTemp.createTempSync('multipart-echo-race-');
@@ -52,7 +66,8 @@ void main() {
         final outgoing = OutgoingMessageHandler();
         final requests = <RequestOptions>[];
         final http = HttpService()..originOverride = 'http://multipart-fixture.invalid';
-        final chat = await fixture().chat('iMessage;-;multipart-race');
+        final self = selfBefore || selfAfter ? await fixture().handle('self@example.test', rowId: 77) : null;
+        final chat = await fixture().chat('iMessage;-;multipart-race', handles: [?self]);
         const temporaryGuid = 'temp-two-photos';
         final parent = Message(
           guid: temporaryGuid,
@@ -98,6 +113,15 @@ void main() {
               },
           ],
         };
+        final received = <String, dynamic>{
+          ...native,
+          'guid': 'native-received-self-copy',
+          'ROWID': 12346,
+          'dateCreated': t0 + 999,
+          'isFromMe': false,
+          'handleId': 77,
+          'handle': ?self?.toMap(),
+        }..remove('tempGuid');
         http.dio = Dio()
           ..interceptors.add(
             InterceptorsWrapper(
@@ -123,6 +147,9 @@ void main() {
                       messagesData: [Map<String, dynamic>.from(native)..remove('tempGuid')],
                     );
                   }
+                  if (selfBefore) {
+                    await SyncInterface.bulkSyncData(chatData: chat.toMap(), messagesData: [received]);
+                  }
                   handler.resolve(Response(requestOptions: options, statusCode: 200, data: {'data': native}));
                 } else {
                   handler.reject(DioException(requestOptions: options, error: 'Unexpected synthetic request'));
@@ -135,7 +162,8 @@ void main() {
         GetIt.I.registerSingleton<HttpService>(http);
         try {
           final saved = await outgoing.prepMultipartAttachments(chat, parent, attachments);
-          final service = registerMessagesSvc(MessagesService(chat.guid)..chat = chat);
+          final observed = _ObservedMessages(chat.guid)..chat = chat;
+          final service = registerMessagesSvc(observed);
           service.updateFunc = (Message message, {String? oldGuid}) {};
           service.struct.addMessages([saved]);
           service.messageStates[saved.guid!] = MessageState(saved);
@@ -146,6 +174,9 @@ void main() {
             await Future<void>.delayed(const Duration(milliseconds: 10));
           }
           expect(outgoing.hasActiveSend(temporaryGuid), isFalse);
+          if (selfAfter) {
+            await SyncInterface.bulkSyncData(chatData: chat.toMap(), messagesData: [received]);
+          }
           if (invalidWitness) {
             final unresolved = (await fixture().store.messageByGuid(temporaryGuid))!;
             expect(unresolved.isSendUnconfirmed, isTrue);
@@ -164,14 +195,27 @@ void main() {
           expect(accepted.sendStatus, MessageSendStatus.sent);
           expect(accepted.dateCreated, ms(t0 + 1000));
           expect(accepted.dbAttachments.map((a) => a.guid), ['native-photo-0', 'native-photo-1']);
+          expect(observed.completedFilesAvailable, [true, true],
+              reason: 'publish local attachment completion only after its permanent file is available');
+          for (final asset in accepted.dbAttachments) {
+            expect(File(asset.path).readAsBytesSync(), [asset.guid == 'native-photo-0' ? 0 : 1]);
+          }
+          if (selfBefore || selfAfter) {
+            final receivedCopy = (await fixture().store.messageByGuid('native-received-self-copy'))!;
+            expect(receivedCopy.isFromMe, isFalse);
+            expect(receivedCopy.dbAttachments.map((a) => a.guid), ['native-photo-0', 'native-photo-1']);
+            service.struct.addMessages([receivedCopy]);
+          }
           expect(service.struct.attachments.map((a) => a.guid), [
             'native-photo-0',
             'native-photo-1',
           ], reason: 'the viewer source must discard promoted temporary attachment slots');
           final rows = await fixture().db.select('SELECT guid FROM messages');
-          expect(rows, [
-            {'guid': 'native-two-photos'},
-          ]);
+          expect(rows.map((r) => r['guid']), unorderedEquals([
+            'native-two-photos',
+            if (selfBefore || selfAfter) 'native-received-self-copy',
+          ]), reason: 'preserve both legitimate native messages without a temporary Unknown duplicate');
+          expect((await fixture().db.select('SELECT count(*) AS n FROM attachments')).single['n'], 2);
           expect(requests.where((r) => r.uri.path == '/api/v1/attachment/upload'), hasLength(2));
           expect(requests.where((r) => r.uri.path == '/api/v1/message/multipart'), hasLength(1));
           final snapshot = File('${files.path}/synthetic-reopen.db');
@@ -183,6 +227,10 @@ void main() {
             final persisted = (await reopenedStore.messageByGuid('native-two-photos'))!;
             expect(persisted.sendStatus, MessageSendStatus.sent);
             expect(persisted.dbAttachments.map((a) => a.guid), ['native-photo-0', 'native-photo-1']);
+            if (selfBefore || selfAfter) {
+              final persistedCopy = (await reopenedStore.messageByGuid('native-received-self-copy'))!;
+              expect(persistedCopy.dbAttachments.map((a) => a.guid), ['native-photo-0', 'native-photo-1']);
+            }
           } finally {
             await reopened.close();
           }

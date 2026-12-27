@@ -1,5 +1,5 @@
 import 'package:bluebubbles/database/models.dart';
-import 'package:bluebubbles/database/sqlite/attachment_repo.dart' show sqlPlaceholders;
+import 'package:bluebubbles/database/sqlite/attachment_repo.dart' show AttachmentRepo, sqlPlaceholders;
 import 'package:bluebubbles/database/sqlite/db.dart';
 import 'package:bluebubbles/database/sqlite/sqlite_row_mappers.dart';
 import 'package:collection/collection.dart';
@@ -9,7 +9,8 @@ import 'package:collection/collection.dart';
 /// `.dbAttachments`, `.reactionTarget` (by guid), `.otherParticipant` (by
 /// server ROWID), `Attachment.message`, `Chat.dbLatestMessage`, `.handles`,
 /// `Handle.contactsV2`, `ContactV2.handles` and `CustomGroup.chats` is read
-/// and linked, one object per row (a chat's latest message points back at
+/// and linked, one object per row except for shared attachments, which receive
+/// each message's rendering context (a chat's latest message points back at
 /// that same chat). `Chat.messages` and `Chat.customGroups` are never filled:
 /// callers page with MessageRepo and use CustomGroupRepo.idsForChat.
 ///
@@ -38,6 +39,7 @@ class RelationFill {
   final _roots = Set<Object>.identity();
 
   final _attachmentsOf = <int, List<int>>{};
+  final _attachmentOwners = <int, Set<int>>{};
   final _participantsOf = <int, List<int>>{};
   final _contactsOf = <int, List<int>>{};
   final _handlesOf = <int, List<int>>{};
@@ -52,14 +54,21 @@ class RelationFill {
   Future<void> attachments(Iterable<Attachment> list) => _run(list, _attachments, (a) => a.id!);
   Future<void> groups(Iterable<CustomGroup> list) => _run(list, _groups, (g) => g.id!);
 
-  /// Fills only `dbAttachments` of [list] (one query on attachments_message).
+  /// Fills only `dbAttachments` of [list] through indexed message/asset links.
   static Future<void> attachmentsOnly(DbReader db, Iterable<Message> list) async {
     final byId = {for (final m in list) m.id!: m};
     final found = <int, List<Attachment>>{};
     for (final chunk in byId.keys.toList().slices(500)) {
-      for (final row in await db.select('SELECT * FROM attachments WHERE message_id IN (${sqlPlaceholders(chunk.length)})', chunk)) {
-        found.putIfAbsent(row['message_id'] as int, () => []).add(attachmentFromRow(row));
+      for (final row in await db.select('SELECT a.*, l.message_id AS linked_message_id FROM message_attachments l '
+          'JOIN attachments a ON a.id = l.attachment_id WHERE l.message_id IN (${sqlPlaceholders(chunk.length)})', chunk)) {
+        final parent = row['linked_message_id'] as int;
+        final a = attachmentFromRow(row)..message.fill(byId[parent]);
+        found.putIfAbsent(parent, () => []).add(a);
       }
+    }
+    final owners = await AttachmentRepo.ownerIds(db, found.values.expand((rows) => rows).map((a) => a.id!));
+    for (final a in found.values.expand((rows) => rows)) {
+      a.storedMessageIds = Set.unmodifiable(owners[a.id]!);
     }
     for (final m in byId.values) {
       m.dbAttachments.fill((found[m.id] ?? const <Attachment>[]).sortedBy<num>((a) => a.id!));
@@ -93,9 +102,10 @@ class RelationFill {
       for (final id in messageIds) {
         _attachmentsOf[id] = [];
       }
-      for (final row in await _in('SELECT * FROM attachments WHERE message_id IN', messageIds)) {
+      for (final row in await _in('SELECT a.*, l.message_id AS linked_message_id FROM message_attachments l '
+          'JOIN attachments a ON a.id = l.attachment_id WHERE l.message_id IN', messageIds)) {
         final a = _attachments.putIfAbsent(row['id'] as int, () => attachmentFromRow(row));
-        _attachmentsOf[row['message_id'] as int]!.add(a.id!);
+        _attachmentsOf[row['linked_message_id'] as int]!.add(a.id!);
       }
       for (final id in messageIds) {
         final m = _messages[id]!;
@@ -111,8 +121,14 @@ class RelationFill {
         if (!m.otherParticipant.isFilled && rowId != null && !_handleByRowId.containsKey(rowId)) needRowIds.add(rowId);
       }
     }
+    final unreadOwners = _attachments.keys.where((id) => !_attachmentOwners.containsKey(id)).toList();
+    if (unreadOwners.isNotEmpty) {
+      _attachmentOwners.addAll(await AttachmentRepo.ownerIds(db, unreadOwners));
+    }
     for (final a in _attachments.values) {
-      need(needMessages, _messages, a.message.targetId);
+      // Message reads already have their exact context. Do not recursively
+      // walk other messages merely because they share one of these assets.
+      if (_roots.contains(a)) need(needMessages, _messages, a.message.targetId);
     }
 
     final chatIds = _chats.keys.where((id) => !_participantsOf.containsKey(id)).toList();
@@ -214,7 +230,12 @@ class RelationFill {
   void _fill(Object e) {
     switch (e) {
       case final Message m:
-        if (!m.dbAttachments.isFilled) m.dbAttachments.fill(_byIds(_attachmentsOf[m.id], _attachments));
+        if (!m.dbAttachments.isFilled) {
+          m.dbAttachments.fill(_byIds(_attachmentsOf[m.id], _attachments).map((a) =>
+            attachmentFromRow(attachmentToRow(a))
+              ..message.fill(m)
+              ..storedMessageIds = Set.unmodifiable(_attachmentOwners[a.id]!)));
+        }
         if (!m.chat.isFilled) m.chat.fill(_chats[m.chat.targetId]);
         if (!m.handleRelation.isFilled) m.handleRelation.fill(_handles[m.handleRelation.targetId]);
         if (!m.reactionTarget.isFilled) m.reactionTarget.fill(_messageByGuid[m.reactsToGuid]);
@@ -233,6 +254,7 @@ class RelationFill {
       case final ContactV2 c:
         if (!c.handles.isFilled) c.handles.fill(_byIds(_handlesOf[c.id], _handles));
       case final Attachment a:
+        a.storedMessageIds = Set.unmodifiable(_attachmentOwners[a.id]!);
         if (!a.message.isFilled) a.message.fill(_messages[a.message.targetId]);
       case final CustomGroup g:
         if (!g.chats.isFilled) g.chats.fill(_byIds(_chatsOf[g.id], _chats));

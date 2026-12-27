@@ -684,12 +684,10 @@ class IncomingMessageHandler {
   /// When an attachment is sent, the local attachment record is created with
   /// the same temp GUID as its parent message (`temp-XXXXXXXX`).  The server
   /// then assigns a real GUID.  This method resolves which local GUID to
-  /// replace by index, using the following priority:
-  ///
-  /// * If [existingGuid] starts with `temp-`, it was the attachment GUID
-  ///   (they are set equal at send time in `send_animation.dart`).
-  /// * Otherwise look up the DB GUID via [existing.dbAttachments] by index —
-  ///   this handles socket events that omit `tempGuid` (e.g. keyboard GIFs).
+  /// replace from the exact stored attachment slots by index. This also
+  /// covers a caption plus one attachment, whose slot differs from its parent
+  /// GUID. Only a legacy DTO with no children uses the parent GUID; persistent
+  /// reconciliation still verifies the source slot or an exact promoted link.
   ///
   /// ### Parallel-delivery
   ///
@@ -718,9 +716,7 @@ class IncomingMessageHandler {
       final attachment = replacementAttachments[i];
       if (attachment == null) continue;
       final String oldGuid;
-      if (existingGuid.startsWith('temp-') && existing.dbAttachments.length <= 1) {
-        oldGuid = existingGuid;
-      } else if (existing.dbAttachments.isNotEmpty && i < existing.dbAttachments.length) {
+      if (existing.dbAttachments.isNotEmpty && i < existing.dbAttachments.length) {
         oldGuid = existing.dbAttachments[i].guid ?? existingGuid;
       } else {
         oldGuid = existingGuid;

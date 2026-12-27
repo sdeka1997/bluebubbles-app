@@ -332,7 +332,7 @@ void main() {
       expect(await fixture().store.findAttachmentId('temp-multipart-socket-duplicate-part-1'), isNotNull);
     });
 
-    test('socket multipart rejects a permanent child owned by another message', () async {
+    test('socket multipart preserves another message sharing a permanent native child', () async {
       final chat = await fixture().chat('iMessage;-;multipart-socket-owner');
       final temp = await fixture().message('temp-multipart-socket-owner', chat, t0);
       await fixture().attachment('temp-multipart-socket-owner-part', temp);
@@ -340,18 +340,18 @@ void main() {
       final owned = await fixture().attachment('real-socket-owned-child', unrelated);
       final stored = (await fixture().store.messageByGuid(temp.guid!))!;
 
-      await expectLater(
-        IncomingMessageHandler().debugReplaceAttachments(
+      await IncomingMessageHandler().debugReplaceAttachments(
           chat,
           temp.guid!,
           stored,
           Message(guid: 'real-multipart-socket-owner', dateCreated: ms(t0), isSent: true),
           [Attachment(guid: owned.guid)],
-        ),
-        throwsA(anything),
       );
-
-      expect(await fixture().store.messageByGuid(temp.guid!), isNotNull);
+      expect(await fixture().store.messageByGuid('temp-multipart-socket-owner'), isNull);
+      final accepted = (await fixture().store.messageByGuid('real-multipart-socket-owner'))!;
+      expect(accepted.dbAttachments.single.id, owned.id);
+      expect(accepted.dbAttachments.single.storedMessageIds, {accepted.id, unrelated.id});
+      expect((await fixture().store.messageByGuid(unrelated.guid!))!.dbAttachments.single.id, owned.id);
       expect((await fixture().store.attachmentById(owned.id!))?.message.targetId, unrelated.id);
     });
 
@@ -529,15 +529,24 @@ void main() {
       expect(await fixture().store.findAttachmentId('temp-multipart-http-duplicate-part-1'), isNotNull);
     });
 
-    test('HTTP multipart rejects a permanent child owned by another message', () async {
+    test('HTTP multipart preserves another message sharing a permanent native child', () async {
+      final dir = Directory.systemTemp.createTempSync('multipart-shared-native-');
+      GetIt.I.registerSingleton<FilesystemService>(FilesystemService()..appDocDir = dir);
+      GetIt.I.registerSingleton<ChatsService>(ChatsService());
+      isIsolateOverride = true;
+      addTearDown(() async {
+        isIsolateOverride = false;
+        await GetIt.I.unregister<FilesystemService>();
+        await GetIt.I.unregister<ChatsService>();
+        dir.deleteSync(recursive: true);
+      });
       final chat = await fixture().chat('iMessage;-;multipart-http-owner');
       final temp = await fixture().message('temp-multipart-http-owner', chat, t0);
       await fixture().attachment('temp-multipart-http-owner-part', temp);
       final unrelated = await fixture().message('real-multipart-http-unrelated', chat, t0 + 1);
       final owned = await fixture().attachment('real-http-owned-child', unrelated);
 
-      await expectLater(
-        OutgoingMessageHandler().debugFinalizeMultipartSuccess(
+      await OutgoingMessageHandler().debugFinalizeMultipartSuccess(
           chat,
           temp.guid!,
           const ['temp-multipart-http-owner-part'],
@@ -549,11 +558,12 @@ void main() {
               ],
             },
           },
-        ),
-        throwsA(anything),
       );
-
-      expect(await fixture().store.messageByGuid(temp.guid!), isNotNull);
+      expect(await fixture().store.messageByGuid('temp-multipart-http-owner'), isNull);
+      final accepted = (await fixture().store.messageByGuid('real-multipart-http-owner'))!;
+      expect(accepted.dbAttachments.single.id, owned.id);
+      expect(accepted.dbAttachments.single.storedMessageIds, {accepted.id, unrelated.id});
+      expect((await fixture().store.messageByGuid(unrelated.guid!))!.dbAttachments.single.id, owned.id);
       expect((await fixture().store.attachmentById(owned.id!))?.message.targetId, unrelated.id);
     });
 

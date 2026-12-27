@@ -44,11 +44,17 @@ actual HTTP request token, without live requests.
 
 When a native snapshot wins before HTTP confirmation, the echoed `tempGuid`
 establishes the exact temporary-to-permanent parent alias. Local preparation
-timestamps and bodies are not alias witnesses. Permanent/source attachment
-ownership, outgoing direction, live parent and same shown-chat checks still
+timestamps and bodies are not alias witnesses. Exact source-slot membership,
+outgoing direction, live parent and same shown-chat checks still
 apply transactionally. Missing or mismatched identity does not authorize a
 merge. A local reconciliation exception after an HTTP success is ambiguous,
 never a terminal transport failure or a failure-notification trigger.
+
+Permanent native attachment identities may already belong to another legitimate
+message. Add the confirmed association without stealing that message's link;
+another parent's asset alone cannot substitute for a missing local upload slot.
+Move staged multipart files to their permanent paths before publishing local
+completion, because consumers resolve those paths immediately.
 
 `multipart_echo_race_test.dart` exercises both arrival orders through real
 upload/send actions, sync, SQLite, the mounted viewer cache and synthetic

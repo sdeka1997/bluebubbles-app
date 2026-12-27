@@ -125,9 +125,9 @@ void main() {
       final (resume, lockError) = (await contenderReady.first.timeout(_wait)) as (SendPort, int?);
       contenderRelease = resume;
       release.complete();
-      expect(await firstOpen.timeout(_wait), 13);
+      expect(await firstOpen.timeout(_wait), 14);
       resume.send(null);
-      expect(await secondOpen.timeout(_wait), 13);
+      expect(await secondOpen.timeout(_wait), 14);
       expect(lockError, 5, reason: 'the first connection must already own the SQLite writer lock');
     } finally {
       if (!release.isCompleted) release.complete();
@@ -138,7 +138,7 @@ void main() {
 
     final reopened = Db.file(file);
     try {
-      expect((await reopened.select('PRAGMA user_version')).single.values.single, 13);
+      expect((await reopened.select('PRAGMA user_version')).single.values.single, 14);
       expect(await reopened.select('SELECT * FROM $_table'), [
         {
           'gesture_id': 'gesture',
@@ -197,7 +197,7 @@ void main() {
     }
     final retry = Db.file(file);
     try {
-      expect((await retry.select('PRAGMA user_version')).single.values.single, 13);
+      expect((await retry.select('PRAGMA user_version')).single.values.single, 14);
       expect(await retry.select('SELECT * FROM live_unread_arrivals'), isEmpty);
       expect(await retry.select('SELECT * FROM apple_read_cutoffs'), isEmpty);
       expect(await retry.select('SELECT permanent_guid FROM $_table ORDER BY row_id'), [

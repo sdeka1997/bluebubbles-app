@@ -59,4 +59,20 @@ unrelated witness insertion, excess increments and removal, with rollback.
 thread keys change. It is published with the committed change set and forwarded
 through the existing isolate bridge, not persisted as a new table. This lets an
 already-mounted list observe regrouping of existing rows. `allChats` reads its
-IDs and hydrated rows in a single snapshot for this projection. Schema remains13.
+IDs and hydrated rows in a single snapshot; that logical topic adds no persisted table.
+
+Schema14 adds the indexed `message_attachments` relation. Native attachment GUIDs
+identify shared assets; message membership is many-to-many, including self-send
+copies. Reads through a message return attachments with that exact message as
+their rendering context. Asset-only reads expose complete `storedMessageIds`;
+the old `attachments.message_id` is only a representative for existing asset APIs.
+Ordinary upserts preserve it and add memberships instead of stealing another
+message's link. Exact temp alias promotion moves only the proven attempt's links.
+Deleting one message leaves shared assets and other memberships intact.
+
+The13→14 migration takes `BEGIN IMMEDIATE`, seeds only links actually present in
+the old file, and installs shared-link flag/revision triggers atomically. Missing
+old links are repaired from native payload associations, never text/time guesses.
+Native-origin metadata invalidation covers every linked origin. A compatible
+recovery writer must also understand shared links; single-owner schema13 code
+cannot safely replace a schema14 writer without a compatibility adapter.

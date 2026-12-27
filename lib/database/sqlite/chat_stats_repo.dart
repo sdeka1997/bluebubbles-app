@@ -215,11 +215,11 @@ class ChatStatsRepo {
   }
 
   /// [where] (a `FROM messages m ... WHERE` clause) joined to each matching
-  /// message's attachments by attachments_message.
+  /// message's attachments through the indexed shared-link relation.
   static String _withAttachments(String where) => where.replaceFirst(
     'FROM messages m INDEXED BY messages_timeline WHERE',
-    'FROM messages m INDEXED BY messages_timeline JOIN attachments a INDEXED BY attachments_message '
-        'ON a.message_id = m.id WHERE',
+    'FROM messages m INDEXED BY messages_timeline JOIN message_attachments l ON l.message_id = m.id '
+        'JOIN attachments a ON a.id = l.attachment_id WHERE',
   );
 
   Future<List<String>> expressiveSendStyleIds(int chatId) async {

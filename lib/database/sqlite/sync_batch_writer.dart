@@ -223,16 +223,16 @@ class SqliteSyncBatch {
   /// message's `has_attachments` (attachmentFlagTriggers).
   static Future<void> _attachments(WriteTx tx, PreparedSyncBatch batch, Map<String, Message> byGuid) async {
     final maps = <Map<String, dynamic>>[];
-    final owner = <String, String>{};
+    final owners = <String, Set<String>>{};
     for (final msgData in batch.messagesData) {
       final msgGuid = msgData['guid'] as String?;
       if (msgGuid == null) continue;
       for (final raw in (msgData['attachments'] as List? ?? const []).whereType<Map>()) {
         final a = raw.cast<String, dynamic>();
         final guid = a['guid'] as String?;
-        if (guid == null || owner.containsKey(guid)) continue;
-        maps.add(a);
-        owner[guid] = msgGuid;
+        if (guid == null) continue;
+        if (!owners.containsKey(guid)) maps.add(a);
+        owners.putIfAbsent(guid, () => <String>{}).add(msgGuid);
       }
     }
     if (maps.isEmpty) return;
@@ -248,14 +248,23 @@ class SqliteSyncBatch {
     final toSave = <Attachment>[];
     for (final input in inputs) {
       final a = stored[input.guid] ?? input;
-      final msg = byGuid[owner[input.guid]];
-      if (msg?.id != null) {
-        a.message.targetId = msg!.id;
-        msg.hasAttachments = true;
+      for (final parentGuid in owners[input.guid]!) {
+        final msg = byGuid[parentGuid];
+        if (msg?.id != null) {
+          // Metadata is saved once; every native association is linked below.
+          a.message.targetId = msg!.id;
+          msg.hasAttachments = true;
+        }
       }
       toSave.add(a);
     }
     await AttachmentRepo(tx).upsert(tx, toSave);
+    for (final a in toSave) {
+      for (final parentGuid in owners[a.guid]!) {
+        final parent = byGuid[parentGuid]?.id;
+        if (parent != null) await AttachmentRepo.link(tx, a.id!, parent);
+      }
+    }
   }
 
   static Future<List<Map<String, Object?>>> _rowsByKey(

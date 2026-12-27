@@ -285,6 +285,52 @@ final attachmentFlagTriggers = [
 const attachmentFlagRecompute = '$_flagAttachments WHERE has_attachments IS NOT '
     'EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = messages.id)';
 
+// Native attachments are assets, not exclusive children: Apple's join table
+// can link one asset to both sides of a self-send. message_id remains the
+// legacy representative for asset-only APIs; transcript reads use these links.
+const messageAttachmentsTable = 'CREATE TABLE IF NOT EXISTS message_attachments ('
+    'message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE, '
+    'attachment_id INTEGER NOT NULL REFERENCES attachments(id) ON DELETE CASCADE, '
+    'PRIMARY KEY (message_id, attachment_id)) WITHOUT ROWID';
+const messageAttachmentsIndex =
+    'CREATE INDEX IF NOT EXISTS message_attachments_asset ON message_attachments (attachment_id, message_id)';
+const _flagSharedAttachments = 'UPDATE messages SET has_attachments = '
+    'EXISTS (SELECT 1 FROM message_attachments a WHERE a.message_id = messages.id)';
+final sharedAttachmentTriggers = [
+  'CREATE TRIGGER IF NOT EXISTS attachments_flag_insert AFTER INSERT ON attachments '
+      'WHEN NEW.message_id IS NOT NULL BEGIN '
+      'INSERT OR IGNORE INTO message_attachments VALUES (NEW.message_id, NEW.id); END',
+  // A direct legacy-column move is an explicit reparent, e.g. exact temp alias
+  // promotion. Ordinary asset upserts preserve this column and add a link.
+  'CREATE TRIGGER IF NOT EXISTS attachments_flag_update AFTER UPDATE OF message_id ON attachments '
+      'WHEN OLD.message_id IS NOT NEW.message_id BEGIN '
+      'DELETE FROM message_attachments WHERE message_id = OLD.message_id AND attachment_id = OLD.id; '
+      'INSERT OR IGNORE INTO message_attachments SELECT NEW.message_id, NEW.id WHERE NEW.message_id IS NOT NULL; '
+      'UPDATE attachments SET message_id = (SELECT min(message_id) FROM message_attachments WHERE attachment_id = NEW.id) '
+      'WHERE id = NEW.id AND message_id IS NULL '
+      'AND EXISTS (SELECT 1 FROM message_attachments WHERE attachment_id = NEW.id); END',
+  'CREATE TRIGGER IF NOT EXISTS message_attachments_flag_insert AFTER INSERT ON message_attachments BEGIN '
+      '$_flagSharedAttachments WHERE id = NEW.message_id; '
+      'UPDATE attachments SET message_id = NEW.message_id WHERE id = NEW.attachment_id AND message_id IS NULL; END',
+  'CREATE TRIGGER IF NOT EXISTS message_attachments_flag_delete AFTER DELETE ON message_attachments BEGIN '
+      '$_flagSharedAttachments WHERE id = OLD.message_id; '
+      'UPDATE attachments SET message_id = (SELECT min(message_id) FROM message_attachments WHERE attachment_id = OLD.attachment_id) '
+      'WHERE id = OLD.attachment_id AND message_id = OLD.message_id; END',
+  'CREATE TRIGGER IF NOT EXISTS messages_flag_attachments AFTER UPDATE OF has_attachments ON messages '
+      'WHEN NEW.has_attachments IS NOT EXISTS (SELECT 1 FROM message_attachments a WHERE a.message_id = NEW.id) BEGIN '
+      '$_flagSharedAttachments WHERE id = NEW.id; END',
+  'CREATE TRIGGER IF NOT EXISTS messages_flag_attachments_insert AFTER INSERT ON messages '
+      'WHEN NEW.has_attachments IS NOT EXISTS (SELECT 1 FROM message_attachments a WHERE a.message_id = NEW.id) BEGIN '
+      '$_flagSharedAttachments WHERE id = NEW.id; END',
+  // The existing native-origin trigger witnesses the representative. Every
+  // other linked native origin must also see shared asset metadata changes.
+  'CREATE TRIGGER IF NOT EXISTS attachments_shared_native_origin_update AFTER UPDATE ON attachments BEGIN '
+      'INSERT INTO native_origin_revisions (guid, revision) '
+      'SELECT DISTINCT m.apple_chat_guid, 1 FROM message_attachments l JOIN messages m ON m.id = l.message_id '
+      'WHERE l.attachment_id = NEW.id AND m.id IS NOT OLD.message_id AND m.id IS NOT NEW.message_id '
+      'AND m.apple_chat_guid IS NOT NULL ON CONFLICT(guid) DO UPDATE SET revision = revision + 1; END',
+];
+
 // A message has reactions when any stored message points at its guid
 // (associated_message_guid). Kept by the database like has_attachments.
 const _reacted = 'EXISTS (SELECT 1 FROM messages r INDEXED BY messages_assoc WHERE r.associated_message_guid = messages.guid)';
@@ -612,7 +658,34 @@ class AppDatabase extends _$AppDatabase {
   AppDatabase.file(File file) : this(NativeDatabase.createInBackground(file));
 
   @override
-  int get schemaVersion => 13;
+  int get schemaVersion => 14;
+
+  Future<void> _shareAttachments() async {
+    await customStatement('BEGIN IMMEDIATE');
+    try {
+      await customStatement(messageAttachmentsTable);
+      await customStatement(messageAttachmentsIndex);
+      // Seed only relationships the old file actually knows. Missing historical
+      // links require native producer evidence, never body/time inference.
+      await customStatement('INSERT OR IGNORE INTO message_attachments '
+          'SELECT message_id, id FROM attachments WHERE message_id IS NOT NULL');
+      for (final name in ['attachments_flag_insert', 'attachments_flag_delete', 'attachments_flag_update',
+        'messages_flag_attachments', 'messages_flag_attachments_insert']) {
+        await customStatement('DROP TRIGGER IF EXISTS $name');
+      }
+      for (final statement in sharedAttachmentTriggers) {
+        await customStatement(statement);
+      }
+      await customStatement('COMMIT');
+    } catch (_) {
+      try {
+        await customStatement('ROLLBACK');
+      } on SqliteException {
+        // SQLite may already have rolled back the failed migration.
+      }
+      rethrow;
+    }
+  }
 
   // Deliberately no FK to messages: deleting a message must not erase the
   // gesture's replay fence. Single-text-part slice; no multipart authority.
@@ -697,6 +770,7 @@ class AppDatabase extends _$AppDatabase {
       ]) {
         await customStatement(statement);
       }
+      await _shareAttachments();
       await rebuildFts(customStatement);
     },
     onUpgrade: (m, from, to) async {
@@ -742,6 +816,7 @@ class AppDatabase extends _$AppDatabase {
           await customStatement(statement);
         }
       }
+      if (from < 14) await _shareAttachments();
     },
     beforeOpen: (_) async {
       await customStatement('PRAGMA foreign_keys = ON');

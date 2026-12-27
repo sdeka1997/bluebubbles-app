@@ -86,7 +86,7 @@ Future<void> _expectUnifiedSchema(Db db) async {
     (await db.select('PRAGMA foreign_key_list($_cutoff)')).map((row) => (row['from'], row['table'], row['on_delete'])),
     [('chat_id', 'chats', 'CASCADE')],
   );
-  expect((await db.select('PRAGMA user_version')).single['user_version'], 13);
+  expect((await db.select('PRAGMA user_version')).single['user_version'], 14);
   expect(await db.select('PRAGMA foreign_key_check'), isEmpty);
   expect((await db.select('PRAGMA integrity_check')).single['integrity_check'], 'ok');
 }
@@ -107,6 +107,7 @@ class _LockedOpen extends AppDatabase {
   final Future<void> Function(int)? withLock;
   final Future<void> Function(int)? beforeLock;
   int? _from;
+  bool _gatedFirstLock = false;
 
   @override
   MigrationStrategy get migration {
@@ -123,7 +124,8 @@ class _LockedOpen extends AppDatabase {
 
   @override
   Future<void> customStatement(String statement, [List<dynamic>? args]) async {
-    final isMigrationLock = _from != null && statement.trim().toUpperCase() == 'BEGIN IMMEDIATE';
+    final isMigrationLock = !_gatedFirstLock && _from != null && statement.trim().toUpperCase() == 'BEGIN IMMEDIATE';
+    if (isMigrationLock) _gatedFirstLock = true;
     if (isMigrationLock && beforeLock != null) await beforeLock!(_from!);
     await super.customStatement(statement, args);
     if (isMigrationLock && withLock != null) await withLock!(_from!);
@@ -191,9 +193,9 @@ Future<void> _expectConcurrentUpgrade(File file, int version) async {
     expect(from, version, reason: 'the contender already made a stale version decision');
     expect(sqliteCode, 5, reason: 'SQLITE_BUSY proves the first opener owns the writer lock');
     releaseFirst.complete();
-    expect(await firstDone.timeout(_wait), 13);
+    expect(await firstDone.timeout(_wait), 14);
     resume.send(null);
-    expect(await secondDone.timeout(_wait), 13);
+    expect(await secondDone.timeout(_wait), 14);
   } finally {
     if (!releaseFirst.isCompleted) releaseFirst.complete();
     releaseSecond?.send(null);
@@ -213,6 +215,34 @@ void main() {
       for (final authority in [_reply, _unread, _cutoff]) {
         expect(await db.select('SELECT * FROM $authority'), isEmpty);
       }
+    } finally {
+      await db.close();
+    }
+  });
+
+  test('two stale v13 openers serialize the shared-link upgrade and preserve authority', () async {
+    final (file, _) = await _seed(11, ['reply_v10', 'reply_v11']);
+    final old = sqlite3.open(file.path);
+    final Map<String, List<Map<String, Object?>>> before;
+    try {
+      old.execute(_sql('unread_v10'));
+      old.execute(_sql('unread_v11'));
+      old.execute(nativeOriginRevisionsTable);
+      for (final trigger in nativeOriginRevisionTriggers) {
+        old.execute(trigger);
+      }
+      old.userVersion = 13;
+      before = {for (final name in ['chats', 'messages', 'storage_meta', _reply, _unread, _cutoff])
+        name: _rawRows(old, name)};
+    } finally {
+      old.dispose();
+    }
+    await _expectConcurrentUpgrade(file, 13);
+    final db = Db.file(file);
+    try {
+      await _expectUnifiedSchema(db);
+      await _expectRows(db, before);
+      expect((await db.select("SELECT name FROM sqlite_master WHERE name = 'message_attachments'")), hasLength(1));
     } finally {
       await db.close();
     }

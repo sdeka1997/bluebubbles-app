@@ -59,3 +59,8 @@ Web has no database. Guard DB entry points with `kIsWeb` (`flutter/foundation.da
 
 The `objectbox/` folder of pre-SQLite builds is never opened or changed, and the app writes only its
 own `sqlite*` sync-marker keys (`sync_marker.dart`), so installing an older build still works.
+
+SQLite schema upgrades need their own compatible forward-recovery writer. Schema14
+stores shared message/attachment links; a single-owner schema13 writer is not a
+compatible return path. Preserve shared memberships, metadata and exact pending
+send authority in any compatibility adapter; never drop links to emulate old data.

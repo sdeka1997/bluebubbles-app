@@ -138,16 +138,19 @@ void main() {
       });
     }
 
-    test('generated attachment snapshot cannot take another parent attachment', () async {
+    test('generated native attachment snapshot adds a link without taking another parent attachment', () async {
       final chat = await fixture().chat('iMessage;-;snapshot-ownership');
       final parent = await fixture().message('real-snapshot-owner', chat, t0,
         edit: (m) => m.isSent = false);
       final other = await fixture().message('real-other-owner', chat, t0);
       await fixture().attachment('foreign-preview', other);
-      await expectLater(reconcileAcceptedAttachmentSnapshot(chat, parent.guid!,
+      await reconcileAcceptedAttachmentSnapshot(chat, parent.guid!,
         Message(guid: parent.guid, isFromMe: true, isSent: true),
-        [Attachment(guid: 'foreign-preview', transferName: 'preview.png')]), throwsStateError);
-      expect((await fixture().store.messageByGuid(parent.guid!))!.isSent, isFalse);
+        [Attachment(guid: 'foreign-preview', transferName: 'preview.png')]);
+      final accepted = (await fixture().store.messageByGuid(parent.guid!))!;
+      expect(accepted.isSent, isTrue);
+      expect(accepted.dbAttachments.single.guid, 'foreign-preview');
+      expect(accepted.dbAttachments.single.storedMessageIds, {parent.id, other.id});
       expect((await fixture().store.messageByGuid(other.guid!))!.dbAttachments.single.guid, 'foreign-preview');
     });
 
@@ -803,31 +806,47 @@ void main() {
       expect(await fixture().store.findAttachmentId('temp-multipart-duplicate-part-1'), isNotNull);
       expect(await fixture().store.findAttachmentId('real-duplicate-child'), isNull);
     });
-    test('multipart acceptance rejects a permanent child identity owned by another message', () async {
+    test('multipart acceptance preserves another native message sharing the permanent child identity', () async {
       final chat = await fixture().chat('iMessage;-;multipart-owner');
       final tempParent = await fixture().message('temp-multipart-owner-parent', chat, t0);
       await fixture().attachment('temp-multipart-owner-part', tempParent);
       final unrelatedParent = await fixture().message('real-unrelated-parent', chat, t0 + 1);
       final unrelated = await fixture().attachment('real-colliding-child', unrelatedParent);
 
-      await expectLater(
-        reconcileAcceptedMultipart(
+      final accepted = await reconcileAcceptedMultipart(
           chat,
           tempParent.guid!,
           Message(guid: 'real-multipart-owner-parent', dateCreated: ms(t0), isFromMe: true),
           const ['temp-multipart-owner-part'],
           [Attachment(guid: 'real-colliding-child')],
-        ),
-        throwsA(anything),
       );
-
-      expect(await fixture().store.messageByGuid(tempParent.guid!), isNotNull);
-      expect(await fixture().store.messageByGuid('real-multipart-owner-parent'), isNull);
-      expect(await fixture().store.findAttachmentId('temp-multipart-owner-part'), isNotNull);
+      expect(await fixture().store.messageByGuid('temp-multipart-owner-parent'), isNull);
+      expect(accepted.guid, 'real-multipart-owner-parent');
+      expect(accepted.dbAttachments.single.guid, 'real-colliding-child');
+      expect(accepted.dbAttachments.single.storedMessageIds, {accepted.id, unrelatedParent.id});
+      expect(await fixture().store.findAttachmentId('temp-multipart-owner-part'), isNull);
       final untouched = await fixture().store.attachmentById(unrelated.id!);
       expect(untouched?.guid, 'real-colliding-child');
       expect(untouched?.message.targetId, unrelatedParent.id);
+      expect((await fixture().store.messageByGuid(unrelatedParent.guid!))!.dbAttachments.single.id, unrelated.id);
     });
+    test('a missing upload slot cannot borrow a native asset from a different message', () async {
+      final chat = await fixture().chat('iMessage;-;missing-shared-source');
+      final temporary = await fixture().message('temp-missing-shared-source', chat, t0);
+      final other = await fixture().message('real-other-shared-source', chat, t0 + 1);
+      await fixture().attachment('real-shared-source-asset', other);
+      await expectLater(reconcileAcceptedMultipart(
+        chat,
+        temporary.guid!,
+        Message(guid: 'real-missing-shared-source', dateCreated: ms(t0), isFromMe: true),
+        const ['temp-deleted-upload-slot'],
+        [Attachment(guid: 'real-shared-source-asset')],
+      ), throwsStateError);
+      expect(await fixture().store.messageByGuid(temporary.guid!), isNotNull);
+      expect(await fixture().store.messageByGuid('real-missing-shared-source'), isNull);
+      expect((await fixture().store.messageByGuid(other.guid!))!.dbAttachments.single.storedMessageIds, {other.id});
+    });
+
     test('multipart acceptance allows a socket-won permanent child after temporary rows are gone', () async {
       final chat = await fixture().chat('iMessage;-;multipart-owner-race');
       final permanentParent = await fixture().message('real-multipart-owner-race-parent', chat, t0);

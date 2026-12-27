@@ -6,7 +6,8 @@ class ChatMessages {
   final Map<String, Attachment> _attachments = {};
   // Retain the indexed keys independently of mutable Attachment.guid values:
   // transfer-state promotion can change those objects before parent publication.
-  final Map<String, Set<String>> _attachmentKeysByMessage = {};
+  final Map<String, Map<String, Attachment>> _attachmentsByMessage = {};
+  final Map<String, Set<String>> _attachmentOwners = {};
   final Map<String, Map<String, Message>> _threads = {};
   final Map<String, Map<String, Message>> _edits = {};
 
@@ -75,20 +76,39 @@ class ChatMessages {
   void removeAttachments(Iterable<String> guids) {
     for (String s in guids) {
       _attachments.remove(s);
+      for (final parent in _attachmentOwners.remove(s) ?? const <String>{}) {
+        final indexed = _attachmentsByMessage[parent];
+        indexed?.remove(s);
+        if (indexed?.isEmpty == true) _attachmentsByMessage.remove(parent);
+      }
     }
   }
 
   void _forgetAttachments(String messageGuid) {
-    for (final key in _attachmentKeysByMessage.remove(messageGuid) ?? const <String>{}) {
-      _attachments.remove(key);
+    for (final key in (_attachmentsByMessage.remove(messageGuid) ?? const <String, Attachment>{}).keys) {
+      final owners = _attachmentOwners[key]!;
+      owners.remove(messageGuid);
+      if (owners.isEmpty) {
+        _attachmentOwners.remove(key);
+        _attachments.remove(key);
+      } else {
+        // Keep a real surviving message context, not a DTO owned by the row
+        // just removed. Asset identity remains a single viewer entry.
+        _attachments[key] = _attachmentsByMessage[owners.first]![key]!;
+      }
     }
   }
 
   void _replaceAttachments(Message message, {String? oldGuid}) {
     if (oldGuid != null && oldGuid != message.guid) _forgetAttachments(oldGuid);
     _forgetAttachments(message.guid!);
-    _attachmentKeysByMessage[message.guid!] = {for (final attachment in message.dbAttachments) attachment.guid!};
-    _attachments.addEntries(message.dbAttachments.map((attachment) => MapEntry(attachment.guid!, attachment)));
+    final indexed = _attachmentsByMessage[message.guid!] = {
+      for (final attachment in message.dbAttachments) attachment.guid!: attachment,
+    };
+    for (final key in indexed.keys) {
+      _attachmentOwners.putIfAbsent(key, () => <String>{}).add(message.guid!);
+    }
+    _attachments.addAll(indexed);
   }
 
   void addThreadOriginator(Message m) {
@@ -177,7 +197,8 @@ class ChatMessages {
     _messages.clear();
     _reactions.clear();
     _attachments.clear();
-    _attachmentKeysByMessage.clear();
+    _attachmentsByMessage.clear();
+    _attachmentOwners.clear();
     _threads.clear();
     _edits.clear();
   }

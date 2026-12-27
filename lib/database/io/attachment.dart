@@ -34,6 +34,13 @@ class Attachment {
 
   final message = Rel<Message>();
 
+  /// Complete persisted memberships, filled by repository reads. [message]
+  /// is the rendering context when read through a message, or the legacy
+  /// representative for an asset-only lookup. Null on an unsaved API DTO.
+  Set<int>? storedMessageIds;
+
+  bool isLinkedToMessage(int id) => storedMessageIds?.contains(id) ?? message.targetId == id;
+
   Map<String, dynamic>? metadata;
 
   Map<String, dynamic>? exif;
@@ -349,6 +356,7 @@ class Attachment {
   bool get isPkPass => pkPass != null;
 
   static Attachment merge(Attachment attachment1, Attachment attachment2) {
+    attachment1.storedMessageIds ??= attachment2.storedMessageIds;
     attachment1.id ??= attachment2.id;
     attachment1.bytes ??= attachment2.bytes;
     attachment1.guid ??= attachment2.guid;

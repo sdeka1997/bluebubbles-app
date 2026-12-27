@@ -164,7 +164,7 @@ void main() {
     });
 
     group('AttachmentActions', () {
-      test('saveAttachmentAsync: new; a re-save keeps id and message unless a message is given', () async {
+      test('saveAttachmentAsync: metadata keeps links and an explicit message adds a shared link', () async {
         final chat = await fixture().chat('c1');
         final m1 = await fixture().message('m1', chat, t0);
         final m2 = await fixture().message('m2', chat, t0 + 1);
@@ -181,7 +181,9 @@ void main() {
         await AttachmentActions.saveAttachmentAsync(
             {'attachmentData': {'guid': 'a1', 'mimeType': 'image/png'}, 'messageData': m2.toMap()});
         stored = (await fixture().store.attachmentById(id))!;
-        expect(stored.message.target?.guid, 'm2');
+        expect(stored.storedMessageIds, {m1.id, m2.id});
+        expect((await fixture().store.messageByGuid('m1'))!.dbAttachments.single.id, id);
+        expect((await fixture().store.messageByGuid('m2'))!.dbAttachments.single.id, id);
       });
 
       test('bulkSaveAttachmentsAsync keeps stored ids and message links; new ones are saved unlinked', () async {

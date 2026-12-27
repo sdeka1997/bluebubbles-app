@@ -27,12 +27,12 @@ class TargetMessageDiagnostic {
           : await reader.select(
               'SELECT id, original_rowid, total_bytes, height, width, is_outgoing, is_downloaded, '
               'mime_type IS NULL AS mime_missing, metadata_json IS NOT NULL AS metadata_present '
-              'FROM attachments WHERE message_id = ? ORDER BY id LIMIT 16',
+              'FROM attachments WHERE id IN (SELECT attachment_id FROM message_attachments WHERE message_id = ?) ORDER BY id LIMIT 16',
               [id],
             );
       final count = id == null
           ? 0
-          : (await reader.select('SELECT count(*) AS n FROM attachments WHERE message_id = ?', [id])).single['n']
+          : (await reader.select('SELECT count(*) AS n FROM message_attachments WHERE message_id = ?', [id])).single['n']
                 as int;
       return <String, Object?>{
         'attachment_count': count,

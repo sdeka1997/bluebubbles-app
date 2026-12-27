@@ -1442,9 +1442,6 @@ class OutgoingMessageHandler {
     for (int i = 0; i < responseAttachments.length; i++) {
       final localGuid = attachmentGuids[i];
       final confirmed = responseAttachments[i];
-      if (Get.isRegistered<MessagesService>(tag: chat.guid)) {
-        MessagesSvc(chat.guid).notifyAttachmentSendComplete(tempGuid, newMessage.guid!, localGuid, confirmed);
-      }
       if (!kIsWeb && localGuid != confirmed.guid && localGuid.startsWith('temp')) {
         try {
           final oldDir = Directory('${Attachment.baseDirectory}/$localGuid');
@@ -1457,6 +1454,11 @@ class OutgoingMessageHandler {
             tag: _tag,
           );
         }
+      }
+      // Consumers resolve the permanent path as soon as completion is
+      // published. Move the staged files before handing them that identity.
+      if (Get.isRegistered<MessagesService>(tag: chat.guid)) {
+        MessagesSvc(chat.guid).notifyAttachmentSendComplete(tempGuid, newMessage.guid!, localGuid, confirmed);
       }
       attachmentProgress.removeWhere((progress) => progress.guid == localGuid);
     }

@@ -11,7 +11,6 @@ import 'package:bluebubbles/database/sqlite/handle_repo.dart';
 import 'package:bluebubbles/database/sqlite/message_repo.dart';
 import 'package:bluebubbles/database/sqlite/sqlite_row_mappers.dart';
 import 'package:bluebubbles/database/store/messaging_store.dart';
-import 'package:bluebubbles/database/store/sqlite/sqlite_message_store.dart' show attachmentsWithMessages;
 import 'package:bluebubbles/database/store/sqlite/sqlite_messaging_store.dart';
 import 'package:bluebubbles/helpers/types/helpers/service_twin_helpers.dart'
     show canonicalTwinFor, guidsToMarkRead, threadName;
@@ -548,17 +547,23 @@ mixin SqliteChatStore implements ChatStore, MessageStore, SqliteStorePart {
   }
 
   @override
-  Future<List<Attachment>> chatAttachments(int chatId) async {
-    final rows = await db.select(
-      'SELECT a.id FROM attachments a JOIN messages m ON m.id = a.message_id '
+  Future<List<Attachment>> chatAttachments(int chatId) => db.snapshot((reader) async {
+    final rows = await reader.select(
+      'SELECT a.id, m.id AS context_message_id FROM messages m '
+      'JOIN message_attachments l ON l.message_id = m.id JOIN attachments a ON a.id = l.attachment_id '
       'WHERE m.chat_id = ? AND m.date_deleted_us IS NULL AND m.date_created_us IS NOT NULL '
-      'AND ${MessageRepo.transcriptVisibleSql} AND a.mime_type IS NOT NULL',
+      'AND ${MessageRepo.transcriptVisibleSql} AND a.mime_type IS NOT NULL '
+      'ORDER BY m.sort_at_us DESC, m.id DESC, a.id',
       [chatId],
     );
-    final found = await attachmentsWithMessages(db, rows.map((r) => r['id'] as int));
-    final guids = <String?>{};
-    return found.values.where((a) => guids.add(a.guid)).toList();
-  }
+    final contexts = <int, int>{};
+    for (final row in rows) {
+      contexts.putIfAbsent(row['id'] as int, () => row['context_message_id'] as int);
+    }
+    final parents = await MessageRepo(reader).byIds(contexts.values.toSet());
+    return [for (final e in contexts.entries)
+      ...?parents[e.value]?.dbAttachments.where((a) => a.id == e.key)];
+  });
 
   @override
   Future<void> clearTranscript(int chatId) {
