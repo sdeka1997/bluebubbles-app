@@ -71,9 +71,25 @@ class _HistoryAdapter implements dio.HttpClientAdapter {
   final requests = <dio.RequestOptions>[];
   final started = Completer<void>();
   Completer<dio.ResponseBody>? pending = Completer<dio.ResponseBody>();
+  List<Map<String, dynamic>>? rows;
+  int? maxRows;
+  int? failingOffset;
 
-  static dio.ResponseBody response(int status) => dio.ResponseBody.fromString(
-    jsonEncode({'status': status, 'data': [], 'metadata': {'count': 0, 'total': 0},
+  dio.ResponseBody page(dio.RequestOptions options) {
+    final offset = options.queryParameters['offset'] as int;
+    final requestedLimit = options.queryParameters['limit'] as int;
+    final limit = maxRows ?? requestedLimit;
+    if (offset == failingOffset) return response(500);
+    final data = rows!.skip(offset).take(limit).toList();
+    return dio.ResponseBody.fromString(
+      jsonEncode({'status': 200, 'data': data,
+        'metadata': {'offset': offset, 'limit': limit, 'count': data.length, 'total': rows!.length}}),
+      200, headers: {dio.Headers.contentTypeHeader: [dio.Headers.jsonContentType]},
+    );
+  }
+
+  static dio.ResponseBody response(int status, {List<Map<String, dynamic>> data = const []}) => dio.ResponseBody.fromString(
+    jsonEncode({'status': status, 'data': data, 'metadata': {'count': data.length, 'total': data.length},
       if (status != 200) 'error': {'message': 'Synthetic history failure'}}), status,
     headers: {dio.Headers.contentTypeHeader: [dio.Headers.jsonContentType]},
   );
@@ -83,7 +99,7 @@ class _HistoryAdapter implements dio.HttpClientAdapter {
       Future<void>? cancelFuture) {
     requests.add(options);
     if (!started.isCompleted) started.complete();
-    return pending?.future ?? Future.value(response(500));
+    return pending?.future ?? Future.value(rows == null ? response(500) : page(options));
   }
 
   @override
@@ -134,6 +150,11 @@ void main() {
     'history page timeout requires retry',
     'history page failure before user scroll',
     'history page stale failure after recovery',
+    'history page stale success after recovery',
+    'history page successful exhaustion with a hidden native row',
+    'history page hidden-only pages continue to uncached history',
+    'history page retry after successful progress',
+    'history page recovery restarts server scan',
     'late reply parent',
     'transport/date day boundary',
     'transport/date same day gap',
@@ -147,6 +168,11 @@ void main() {
       final errorCase = scenario.startsWith('history page');
       final timeoutCase = scenario == 'history page timeout requires retry';
       final quietError = scenario == 'history page failure before user scroll';
+      final recoveryProgress = scenario == 'history page recovery restarts server scan';
+      final singleRowPages = recoveryProgress || scenario == 'history page hidden-only pages continue to uncached history' ||
+          scenario == 'history page retry after successful progress';
+      final retryProgress = recoveryProgress || scenario == 'history page retry after successful progress';
+      final exhaustionCase = scenario == 'history page successful exhaustion with a hidden native row' || singleRowPages;
       final pagingCase = scenario == 'cached history background paging' || errorCase;
       final headerCase = scenario.startsWith('transport/date');
       final layoutCase = scenario.contains('history ') || headerCase;
@@ -220,6 +246,26 @@ void main() {
             'sort_at_us': created,
           });
         }
+        if (exhaustionCase) {
+          await seedMessage(db, 100, {
+            'apple_chat_guid': 'shown', 'chat_id': 10, 'text': '', 'is_from_me': 1,
+            'item_type': 3, 'group_action_type': 3,
+            'date_created_us': 150000000, 'sort_at_us': 150000000,
+          });
+          history!.maxRows = singleRowPages ? 1 : null;
+          history.failingOffset = retryProgress ? 1 : null;
+          history.rows = [
+            for (final (id, date) in [(3, 300000), (2, 200000), (100, 150000), (1, 100000),
+              if (singleRowPages) (101, 50000)])
+              <String, dynamic>{
+                'guid': 'm$id', 'ROWID': id, 'dateCreated': date,
+                'text': id == 100 ? '' : 'chronology fixture $id',
+                'isFromMe': true, 'attachments': [], 'service': 'iMessage',
+                if (id == 100) 'itemType': 3,
+                if (id == 100) 'groupActionType': 3,
+              },
+          ];
+        }
       });
       final chat = Chat(guid: 'shown', chatIdentifier: 'Fixture conversation', style: 43)..id = 10;
       final state = ChatState(chat);
@@ -292,7 +338,46 @@ void main() {
         }
         if (errorCase) {
           final loader = find.text('Loading more messages...');
-          if (scenario == 'history page stale failure after recovery') {
+          if (exhaustionCase) {
+            expect(service.struct.messages, hasLength(3));
+            expect(history!.requests.single.queryParameters['offset'], 0);
+            await tester.drag(row('m3'), const Offset(0, 80));
+            await tester.pump();
+            expect(loader, findsOneWidget);
+            final first = history.pending!;
+            history.pending = null;
+            first.complete(history.page(history.requests.single));
+            for (var i = 0; i < 20; i++) {
+              await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+              await tester.pump(const Duration(milliseconds: 20));
+            }
+            if (retryProgress) {
+              expect(history.requests.map((r) => r.queryParameters['offset']), [0, 1]);
+              expect(viewKey.currentState!.noMoreMessages, isFalse);
+              expect(find.text('Retry'), findsOneWidget);
+              history.failingOffset = null;
+              if (recoveryProgress) {
+                service.acceptRecoveredAssociations([]);
+              } else {
+                await tester.tap(find.text('Retry'));
+              }
+              for (var i = 0; i < 100 && !viewKey.currentState!.noMoreMessages; i++) {
+                await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+                await tester.pump(const Duration(milliseconds: 20));
+              }
+            }
+            expect(viewKey.currentState!.noMoreMessages, isTrue,
+                reason: 'successful pages at the real history boundary must reach normal exhaustion');
+            expect(history.requests.map((r) => r.queryParameters['offset']),
+                recoveryProgress ? [0, 1, 0, 1, 2, 3, 4, 5] : retryProgress ? [0, 1, 1, 2, 3, 4, 5] : singleRowPages ? [0, 1, 2, 3, 4, 5] : [0, 4]);
+            expect(viewKey.currentState!.fetching, isFalse);
+            expect(loader, findsNothing);
+            expect(find.text('Retry'), findsNothing, reason: 'history exhaustion is not an error');
+            expect(service.struct.messages.map((m) => m.guid),
+                unorderedEquals(['m1', 'm2', 'm3', if (singleRowPages) 'm101']));
+            return;
+          }
+          if (scenario == 'history page stale failure after recovery' || scenario == 'history page stale success after recovery') {
             final stale = history!.pending!;
             history.pending = Completer<dio.ResponseBody>();
             service.acceptRecoveredAssociations([]);
@@ -301,7 +386,13 @@ void main() {
               await tester.pump(const Duration(milliseconds: 20));
             }
             expect(history.requests, hasLength(2));
-            stale.complete(_HistoryAdapter.response(500));
+            stale.complete(scenario == 'history page stale success after recovery'
+                ? _HistoryAdapter.response(200, data: [{
+                    'guid': 'stale-history-row', 'ROWID': 999, 'dateCreated': 50000,
+                    'text': 'superseded synthetic history', 'isFromMe': true,
+                    'attachments': [], 'service': 'iMessage',
+                  }])
+                : _HistoryAdapter.response(500));
             for (var i = 0; i < 8; i++) {
               await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
               await tester.pump(const Duration(milliseconds: 20));
@@ -309,6 +400,8 @@ void main() {
             expect(viewKey.currentState!.fetching, isTrue,
                 reason: 'a superseded request cannot settle the refreshed view request');
             expect(find.text('Retry'), findsNothing);
+            expect(history.requests.map((r) => r.queryParameters['offset']), [0, 0]);
+            expect(await tester.runAsync(() => MessagingStore.current.messageByGuid('stale-history-row')), isNull);
             history.pending!.complete(_HistoryAdapter.response(200));
             await tester.pumpAndSettle();
             expect(viewKey.currentState!.noMoreMessages, isTrue);
@@ -341,7 +434,7 @@ void main() {
           expect(find.text('Retry'), findsOneWidget);
           expect(service.struct.messages, hasLength(3));
           expect(history.requests.single.path, endsWith('/chat/shown/message'));
-          expect(history.requests.single.queryParameters['offset'], 3);
+          expect(history.requests.single.queryParameters['offset'], 0);
           history.pending = Completer<dio.ResponseBody>();
           await tester.tap(find.text('Retry'));
           for (var i = 0; i < 100 && history.requests.length < 2; i++) {

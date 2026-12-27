@@ -47,3 +47,15 @@ their revision counters; MessageHolder observes that revision even when its own
 text/parts are unchanged. Sparse snapshots retain known reply GUID/part metadata
 through both persistence and cache merges. Closing/recovery invalidates pending
 hydration before it can recreate state or publish stale work.
+
+## Older history fallback
+
+SQLite keyset pages remain the source of displayed history after a server fetch.
+Server pagination has its own raw-row offset, starts at zero (cache size cannot
+prove a contiguous raw prefix), and advances by accepted response length.
+Duplicate-only and hidden-only responses are progress, not exhaustion; only an
+empty response ends server history. Failure retains the position for explicit
+retry. Recovery, around-window replacement and close reset the scan; stale
+responses cannot publish progress or enter persistence after a generation change.
+This can reread cached server pages at the local boundary. The server still uses
+positional pagination, so concurrent native deletions are not snapshot isolation.

@@ -59,6 +59,7 @@ class MessagesService extends GetxController {
 
   void acceptRecoveredAssociations(List<Message> accepted) {
     _recoveryGeneration++;
+    _serverHistoryOffset = 0;
     final window = struct.messages..sort(Message.sort);
     for (final message in accepted) {
       final guid = message.guid!;
@@ -739,6 +740,7 @@ class MessagesService extends GetxController {
   @override
   void onClose() {
     _recoveryGeneration++;
+    _serverHistoryOffset = 0;
     if (_init) {
       _webMessageSub?.cancel();
       _redactedModeListener?.cancel();
@@ -756,6 +758,7 @@ class MessagesService extends GetxController {
 
   void close({bool force = false}) {
     _recoveryGeneration++;
+    _serverHistoryOffset = 0;
     String? lastChat = lastReloadedChat();
     if (force || lastChat != tag) {
       Get.delete<MessagesService>(tag: tag, force: true);
@@ -1587,6 +1590,12 @@ class MessagesService extends GetxController {
   /// Where the next older page of this chat starts; null until the newest
   /// page loaded. Reset with the struct.
   MessagePageCursor? _olderCursor;
+
+  // The server counts raw native rows, including records hidden from the local
+  // timeline. Never derive its position from the number of mounted messages.
+  // Start at zero because local cache size does not prove a contiguous server
+  // prefix; already-cached pages are idempotent and still advance this cursor.
+  int _serverHistoryOffset = 0;
   bool _historicalWindow = false;
 
   /// Existing page cursor, exposed read-only for tests and targeted diagnostics.
@@ -1619,18 +1628,21 @@ class MessagesService extends GetxController {
     final messages = await _reconcileLoadedSends(page.messages, generation);
     if (generation != _recoveryGeneration) return const <Message>[];
     _historicalWindow = true;
+    _serverHistoryOffset = 0;
     _olderCursor = page.next ?? _olderCursor;
     struct.addMessages(messages);
     return messages;
   }
 
   /// Loads the next older page of the chat (the newest page the first time,
-  /// and after [close]/[reload]). Returns whether it found any messages.
+  /// and after [close]/[reload]). Returns whether local rows or a nonempty raw
+  /// server page were consumed. Only an empty server page establishes exhaustion.
   Future<bool> loadChunk(ConversationViewController controller, {int limit = 25}) async {
     final generation = _recoveryGeneration;
     List<Message> _messages = [];
-    // Rows of this chat on screen: the server fallback below pages by position.
-    final offset = struct.messages.length + struct.reactions.length;
+    final offset = _serverHistoryOffset;
+    int? nextServerOffset;
+    var consumedServerRows = false;
 
     try {
       Logger.debug("[loadChunk] Starting to load messages (offset: $offset, limit: $limit)", tag: "MessageReactivity");
@@ -1648,20 +1660,19 @@ class MessagesService extends GetxController {
       if (_messages.isEmpty) {
         // get from server and save
         final fromServer = await ChatsSvc.getMessages(chat.guid, offset: offset, limit: limit);
+        if (generation != _recoveryGeneration) return struct.messages.isNotEmpty;
         final rawMessages = fromServer.cast<Map<String, dynamic>>();
+        nextServerOffset = offset + rawMessages.length;
+        consumedServerRows = rawMessages.isNotEmpty;
         final syncResult = await SyncInterface.bulkSyncData(chatData: chat.toMap(), messagesData: rawMessages);
         if (generation != _recoveryGeneration) return struct.messages.isNotEmpty;
         if (!kIsWeb) {
-          // Prefer the bulk-loaded list (already hydrated via getMany on the main thread)
-          // over a second link-query, which can return 0 for newly-created chats whose
-          // chat.targetId index hasn't yet been flushed to the read snapshot.
-          // If temp is empty (bulk add found nothing new) fall back to the link query.
-          if (syncResult.messages.isNotEmpty) {
-            _messages = syncResult.messages;
-          } else {
-            _messages = await loadOlderPage(limit: limit, recoveryGeneration: generation);
-            if (generation != _recoveryGeneration) return struct.messages.isNotEmpty;
-          }
+          // Persistence is complete. Read the authoritative local page so
+          // visibility, thread ownership and chronology are identical for cached
+          // and fetched history. Raw sync output also contains hidden records
+          // and rows already ahead of our local cursor.
+          _messages = await loadOlderPage(limit: limit, recoveryGeneration: generation);
+          if (generation != _recoveryGeneration) return struct.messages.isNotEmpty;
 
           // Sync the chat's latestMessage into ChatState after the server fetch.
           // Guards:
@@ -1730,8 +1741,11 @@ class MessagesService extends GetxController {
       }
     }
 
+    // Publish progress only after persistence and acceptance succeed, and only
+    // for this generation. Failed requests retry the same server position.
+    if (nextServerOffset != null) _serverHistoryOffset = nextServerOffset;
     messagesLoaded = true;
-    return _messages.isNotEmpty;
+    return _messages.isNotEmpty || consumedServerRows;
   }
 
   Future<void> loadSearchChunk(Message around, SearchMethod method) async {
