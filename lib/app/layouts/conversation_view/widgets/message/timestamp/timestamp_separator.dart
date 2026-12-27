@@ -51,16 +51,16 @@ class TimestampSeparator extends StatelessWidget {
 
     if (timestamp == null) return const SizedBox.shrink();
 
-    final textColor = hasBackground ? context.theme.colorScheme.onSurfaceVariant : context.theme.colorScheme.outline;
+    final separatorStyle = timelineSeparatorTextStyle(context, hasBackground: hasBackground);
 
     final richText = RichText(
       text: TextSpan(
-        style: context.theme.textTheme.labelSmall!.copyWith(color: textColor, fontWeight: FontWeight.normal),
+        style: separatorStyle,
         children: [
           if (timestamp.date != null)
             TextSpan(
               text: "${timestamp.date!} ",
-              style: context.theme.textTheme.labelSmall!.copyWith(fontWeight: FontWeight.w600, color: textColor),
+              style: separatorStyle.copyWith(fontWeight: FontWeight.w600),
             ),
           TextSpan(text: timestamp.time),
         ],

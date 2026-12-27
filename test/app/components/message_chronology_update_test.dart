@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 // Native window chrome is not available in flutter_tester.
@@ -5,6 +6,9 @@ import 'dart:io';
 import 'package:bitsdojo_window_platform_interface/bitsdojo_window_platform_interface.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/pages/messages_view.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/message_holder.dart';
+import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/timestamp/timestamp_separator.dart';
+import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/timestamp/transport_separator.dart';
+import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/timestamp/separator_spacing.dart';
 import 'package:bluebubbles/app/state/chat_state.dart';
 import 'package:bluebubbles/app/state/chat_state_scope.dart';
 import 'package:bluebubbles/database/models.dart';
@@ -30,6 +34,10 @@ class _Preferences extends SharedPreferencesThemeActions {
 }
 
 class _Chats extends ChatsService {
+  Completer<List<dynamic>>? heldResponse;
+  Completer<void>? requestStarted;
+  int requests = 0;
+
   @override
   Future<List<dynamic>> getMessages(
     String guid, {
@@ -40,7 +48,12 @@ class _Chats extends ChatsService {
     String sort = 'DESC',
     int? after,
     int? before,
-  }) async => [];
+  }) {
+    requests++;
+    if (heldResponse == null) return Future.value([]);
+    if (!(requestStarted?.isCompleted ?? true)) requestStarted!.complete();
+    return heldResponse!.future;
+  }
 }
 
 class _WindowPlatform extends BitsdojoWindowPlatform {
@@ -82,9 +95,17 @@ void main() {
     'oldest clears extra-tall header',
     'short history keeps header gap with keyboard',
     'long history stays lazy with keyboard',
+    'cached history background paging',
+    'transport/date day boundary',
+    'transport/date same day gap',
+    'transport/date same run',
+    'transport/date no date gap',
+    'transport/date typography',
   ]) {
     testWidgets('$scenario follows finalized chronology without remounting its holder', (tester) async {
-      final layoutCase = scenario.contains('history ');
+      final pagingCase = scenario == 'cached history background paging';
+      final headerCase = scenario.startsWith('transport/date');
+      final layoutCase = scenario.contains('history ') || headerCase;
       final longLayout = scenario.startsWith('long history');
       final withHeader = scenario.startsWith('oldest clears') || layoutCase;
       if (layoutCase) {
@@ -106,7 +127,12 @@ void main() {
       SettingsSvc.settings.skin.value = Skins.iOS;
       GetIt.I.registerSingleton<FilesystemService>(FilesystemService()..appDocDir = dir);
       GetIt.I.registerSingleton<BaseLogger>(BaseLogger());
-      GetIt.I.registerSingleton<ChatsService>(_Chats());
+      final chats = _Chats();
+      if (pagingCase) {
+        chats.heldResponse = Completer<List<dynamic>>();
+        chats.requestStarted = Completer<void>();
+      }
+      GetIt.I.registerSingleton<ChatsService>(chats);
       GetIt.I.registerSingleton<ThemesService>(ThemesService());
       GetIt.I.registerSingleton<NavigatorService>(NavigatorService());
       GetIt.I.registerSingleton<HandleService>(HandleService());
@@ -118,15 +144,26 @@ void main() {
         );
         await db.database.customStatement("DELETE FROM storage_meta WHERE key = 'regroup_pending'");
         for (var i = 1; i <= (longLayout ? 1000 : (scenario.startsWith('oldest clears') ? 20 : 3)); i++) {
+          final headerGap = scenario == 'transport/date no date gap'
+              ? 0
+              : (scenario == 'transport/date same day gap'
+                    ? const Duration(hours: 1).inMicroseconds
+                    : const Duration(days: 1).inMicroseconds);
+          final created = headerCase
+              ? DateTime(2026, 1, 1, 10).microsecondsSinceEpoch +
+                    i * const Duration(minutes: 1).inMicroseconds +
+                    (i > 1 ? headerGap : 0)
+              : i * 100000000;
           await seedMessage(db, i, {
             'apple_chat_guid': 'shown',
             'text': 'chronology fixture $i',
             'is_from_me': 1,
             'has_dd_results': 0,
-            if (layoutCase) 'service': 'iMessage',
+            if (layoutCase)
+              'service': headerCase && i == 1 && scenario != 'transport/date same run' ? 'RCS' : 'iMessage',
             if (layoutCase) 'chat_id': 10,
-            'date_created_us': i * 100000000,
-            'sort_at_us': i * 100000000,
+            'date_created_us': created,
+            'sort_at_us': created,
           });
         }
       });
@@ -155,16 +192,107 @@ void main() {
                   : null,
               body: ChatStateScope(
                 chatState: state,
-                child: Column(children: [
-                  Expanded(child: MessagesView(key: viewKey, controller: controller, customService: service)),
-                  if (layoutCase) const SizedBox(key: ValueKey('fixture-composer'), height: 64),
-                ]),
+                child: Column(
+                  children: [
+                    Expanded(
+                      child: MessagesView(key: viewKey, controller: controller, customService: service),
+                    ),
+                    if (layoutCase) const SizedBox(key: ValueKey('fixture-composer'), height: 64),
+                  ],
+                ),
               ),
             ),
           ),
         );
-        await tester.pumpAndSettle();
+        if (pagingCase) {
+          await tester.runAsync(() => chats.requestStarted!.future.timeout(const Duration(seconds: 3)));
+          await tester.pump();
+        } else {
+          await tester.pumpAndSettle();
+        }
         expect(tester.takeException(), isNull);
+        if (headerCase) {
+          final target = row('m2');
+          final transport = find.descendant(of: target, matching: find.byType(TransportSeparator));
+          final date = find.descendant(of: target, matching: find.byType(TimestampSeparator));
+          final transportText = find.descendant(of: transport, matching: find.byType(Text));
+          final dateText = find.descendant(of: date, matching: find.byType(RichText));
+          if (scenario == 'transport/date same run') {
+            expect(transportText, findsNothing);
+            expect(dateText, findsOneWidget);
+          } else if (scenario == 'transport/date no date gap') {
+            expect(transportText, findsOneWidget);
+            expect(dateText, findsNothing);
+          } else {
+            expect(transportText, findsOneWidget);
+            expect(dateText, findsOneWidget);
+            if (scenario != 'transport/date typography') {
+              expect(
+                tester.getBottomLeft(transportText).dy,
+                lessThan(tester.getTopLeft(dateText).dy),
+                reason: 'a recorded transport change precedes the date/time of its first message',
+              );
+            }
+            final transportStyle = tester.widget<Text>(transportText).style!;
+            final dateStyle = tester.widget<RichText>(dateText).text.style!;
+            expect(transportStyle.color, dateStyle.color);
+            expect(transportStyle.fontSize, dateStyle.fontSize);
+            expect(transportStyle.fontFamily, dateStyle.fontFamily);
+            expect(transportStyle.fontWeight, dateStyle.fontWeight);
+          }
+          for (final separator in [transport, date]) {
+            final padding = find.descendant(of: separator, matching: find.byType(Padding));
+            if (padding.evaluate().isNotEmpty) {
+              expect(tester.widget<Padding>(padding.first).padding, timelineSeparatorPadding);
+            }
+          }
+          return;
+        }
+        if (pagingCase) {
+          final loader = find.text('Loading more messages...');
+          expect(service.messagesLoaded, isTrue);
+          expect(service.struct.messages, hasLength(3));
+          expect(chats.requests, 1, reason: 'the real older-page request continues in the background');
+          expect(viewKey.currentState!.fetching, isTrue);
+          expect(loader, findsNothing, reason: 'a usable cached chat must not flash an older-page loader');
+          final retainedState = service.getMessageStateIfExists('m3');
+          tester.view.viewInsets = const FakeViewPadding(bottom: 720);
+          await tester.pump();
+          expect(controller.scrollController.position.maxScrollExtent, greaterThan(0));
+          controller.scrollController.jumpTo(controller.scrollController.position.maxScrollExtent);
+          await tester.pump();
+          expect(controller.scrollController.offset, greaterThan(0));
+          expect(loader, findsNothing,
+              reason: 'real programmatic positioning is not a user waiting for history');
+          tester.view.viewInsets = const FakeViewPadding();
+          await tester.pumpAndSettle();
+          final retained = tester.element(row('m3'));
+          await tester.pump();
+          expect(tester.element(row('m3')), same(retained));
+          await tester.drag(row('m3'), const Offset(0, 80));
+          await tester.pump();
+          expect(loader, findsOneWidget, reason: 'a user requesting older history still gets actual pending progress');
+          // User overscroll may release offscreen rows; its message state survives.
+          expect(service.getMessageStateIfExists('m3'), same(retainedState));
+          chats.heldResponse!.complete([]);
+          await tester.pumpAndSettle();
+          expect(loader, findsNothing);
+          expect(viewKey.currentState!.noMoreMessages, isTrue);
+          final app = tester.widget<MaterialApp>(find.byType(MaterialApp));
+          await tester.pumpWidget(const SizedBox.shrink());
+          chats.heldResponse = Completer<List<dynamic>>();
+          chats.requestStarted = Completer<void>();
+          await tester.pumpWidget(app);
+          await tester.runAsync(() => chats.requestStarted!.future.timeout(const Duration(seconds: 3)));
+          await tester.pump();
+          expect(chats.requests, 2);
+          expect(loader, findsNothing, reason: 'reopening a previously checked chat stays quiet too');
+          chats.heldResponse!.complete([]);
+          await tester.pumpAndSettle();
+          expect(viewKey.currentState!.noMoreMessages, isTrue);
+          expect(find.byType(MessageHolder), findsNWidgets(3));
+          return;
+        }
         if (layoutCase) {
           final position = controller.scrollController.position;
           final header = find.byKey(const ValueKey('fixture-expanded-header'));
@@ -190,8 +318,11 @@ void main() {
           } else {
             expect(service.struct.messages, hasLength(1000));
             final retained = tester.element(row('m1000'));
-            expect(find.byType(MessageHolder).evaluate().length, lessThan(100),
-                reason: 'a bounded viewport must not eagerly build the 1000-message history');
+            expect(
+              find.byType(MessageHolder).evaluate().length,
+              lessThan(100),
+              reason: 'a bounded viewport must not eagerly build the 1000-message history',
+            );
             expect(position.maxScrollExtent, greaterThan(0));
             tester.view.viewInsets = const FakeViewPadding(bottom: 300);
             await tester.pumpAndSettle();
@@ -225,8 +356,11 @@ void main() {
           }
           expect(row('m1'), findsOneWidget);
           final headerBottom = tester.getBottomLeft(find.byKey(const ValueKey('fixture-expanded-header'))).dy;
-          expect(tester.getTopLeft(row('m1')).dy, greaterThanOrEqualTo(headerBottom),
-            reason: 'At the oldest scroll boundary the first row must clear the actual overlaid header');
+          expect(
+            tester.getTopLeft(row('m1')).dy,
+            greaterThanOrEqualTo(headerBottom),
+            reason: 'At the oldest scroll boundary the first row must clear the actual overlaid header',
+          );
           return;
         }
         if (scenario == 'retired batch tags') {
@@ -276,6 +410,10 @@ void main() {
         expect(tester.element(row(finalGuid)), same(retainedElement));
         expect(find.byType(MessageHolder), findsNWidgets(3));
       } finally {
+        if (chats.heldResponse != null && !chats.heldResponse!.isCompleted) {
+          chats.heldResponse!.complete([]);
+          await tester.pumpAndSettle();
+        }
         await tester.pumpWidget(const SizedBox());
         state.dispose();
         controller.textController.dispose();

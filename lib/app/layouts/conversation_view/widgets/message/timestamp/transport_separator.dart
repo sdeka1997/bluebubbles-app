@@ -1,3 +1,4 @@
+import 'package:bluebubbles/app/state/chat_state_scope.dart';
 import 'package:bluebubbles/database/models.dart';
 import 'package:flutter/material.dart';
 
@@ -33,11 +34,11 @@ class TransportSeparator extends StatelessWidget {
     if (label == null || (!startsHistory && (older == null || older == label))) {
       return const SizedBox.shrink();
     }
-    final theme = Theme.of(context);
+    final hasBackground = ChatStateScope.maybeOf(context)?.hasCustomWallpaper ?? false;
     return Padding(
       padding: timelineSeparatorPadding,
       child: Center(
-        child: Text(label, style: theme.textTheme.labelSmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
+        child: Text(label, style: timelineSeparatorTextStyle(context, hasBackground: hasBackground)),
       ),
     );
   }

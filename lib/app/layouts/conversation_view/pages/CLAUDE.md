@@ -31,3 +31,14 @@ Extracted orchestration logic used by `messages_view.dart` / `conversation_view.
 ## Short conversation alignment
 
 `MessagesView` uses a top-aligned, shrink-wrapping reversed viewport under finite loose constraints. Short histories leave space below the newest message; long histories retain lazy sliver rows, the existing scroll controller and row keys. Keep Align immediately around the scroll view inside ScrollbarWrapper, whose desktop branch otherwise imposes tight height. The terminal inset still follows Scaffold header occlusion. Keyboard resize and 1,000-message laziness/scroll identity are covered in `message_chronology_update_test.dart`.
+
+## Older-page loading presentation
+
+Initial cached-chat prefetch stays active without adding an older-page busy row.
+A depth-zero `UserScrollNotification` toward increasing offsets in the reversed
+timeline records a user request for older history. Only that user-requested,
+actually-fetching state displays the existing footer loader. Automatic positioning
+and nested media scrolls do not switch it on. A new view starts quiet again;
+there is no timer or persisted claim that server history is exhausted. Initial
+empty-history loading remains its existing separate state. Real cached rows, a
+held API response, a user drag and reopen are covered in the chronology tests.

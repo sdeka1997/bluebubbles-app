@@ -8,7 +8,7 @@ Shows when a message was sent and its delivery/read status.
 |------|---------|
 | `message_timestamp.dart` | Timestamp label (iOS: slides in from right on tap; Samsung: always visible) |
 | `delivered_indicator.dart` | Delivery status checkmarks (sent / delivered / read) |
-| `separator_spacing.dart` | Shared 14 logical pixel padding for date/time and transport separators |
+| `separator_spacing.dart` | Shared 14 logical pixel padding and base text style for date/time and transport separators |
 | `transport_separator.dart` | Labels native transport runs, sharing date/time separator spacing |
 | `timestamp_separator.dart` | Full-width date header between messages from different days ("Today", "Yesterday", etc.) |
 
@@ -33,7 +33,7 @@ Reactive so edit timestamps update in real time.
 
 ## Date Separator
 
-`TimestampSeparator` is placed at the top of the `MessageHolder` column. It compares `message.dateCreated` to `oldMessage.dateCreated`. If different calendar day → renders the full-width separator. The text is formatted via `buildDate()` from `lib/helpers/types/helpers/`.
+`MessageHolder` renders a recorded transport change before `TimestampSeparator`, then the message content. `TimestampSeparator` compares creation times: the ordinary skins use a gap over 30 minutes; Samsung uses a calendar-day boundary. Date/time text uses the existing formatting helpers. Both separator widgets use the same base label style, wallpaper-aware color and 14 logical pixel padding from `separator_spacing.dart`; timestamp date emphasis remains intentional.
 
 ## Delivered Indicator
 

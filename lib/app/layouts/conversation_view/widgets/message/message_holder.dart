@@ -203,7 +203,8 @@ class _MessageHolderState extends State<MessageHolder> with ThemeHelpers {
     }
 
     /// Layout tree
-    /// - Timestamp
+    /// - Transport change (when recorded)
+    /// - Date/time break
     /// - Stack (see code comment)
     ///    - avatar | message row
     ///                - spacing (for avatar) | message column | message timestamp
@@ -254,8 +255,7 @@ class _MessageHolderState extends State<MessageHolder> with ThemeHelpers {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              // large timestamp between messages
-              TimestampSeparator(olderMessage: olderMessage),
+              // Transport starts the section; its first message date follows.
               if (widget.showTimelineTransport && !message.isGroupEvent && !message.isSending &&
                   message.reactsToGuid == null && !controller.hasError.value)
                 TransportSeparator(
@@ -263,6 +263,7 @@ class _MessageHolderState extends State<MessageHolder> with ThemeHelpers {
                   olderService: _transportOf(widget.olderTransportMessage),
                   startsHistory: widget.startsHistory,
                 ),
+              TimestampSeparator(olderMessage: olderMessage),
               // use stack so avatar can be placed at bottom
               Row(
                 children: [
