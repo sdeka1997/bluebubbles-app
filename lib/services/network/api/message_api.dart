@@ -37,6 +37,23 @@ class MessageApi {
 
   MessageApi(this._svc);
 
+  /// Existing native attachment parents, newest ROWID first. The inner keyset
+  /// selects at most [limit] identities before the normal date-sorted serializer
+  /// runs, so mutable native dates cannot skip a repair page. No media conversion.
+  Future<Response> queryAttachmentAssociations({int? beforeRowId, int limit = 100}) {
+    if (limit <= 0 || beforeRowId != null && beforeRowId <= 0) {
+      throw ArgumentError('Invalid native association page bounds');
+    }
+    return query(withQuery: const ['attachments'], limit: limit, convertAttachments: false, where: [{
+      'statement': 'message.ROWID IN (SELECT DISTINCT maj.message_id FROM message_attachment_join maj '
+          'JOIN message repair_parent ON repair_parent.ROWID = maj.message_id '
+          'JOIN attachment repair_asset ON repair_asset.ROWID = maj.attachment_id '
+          '${beforeRowId == null ? '' : 'WHERE maj.message_id < :repairBefore '}'
+          'ORDER BY maj.message_id DESC LIMIT :repairLimit)',
+      'args': {'repairLimit': limit, 'repairBefore': ?beforeRowId},
+    }]);
+  }
+
   /// How long to wait on a route that answers only once iMessage has acted: v2 cuts them off at 300s, 1.x worst
   /// case is ~3 min. `chat/new` (which sends the first message) waits the same way.
   static const awaitsIMessageTimeout = Duration(minutes: 5, seconds: 15);

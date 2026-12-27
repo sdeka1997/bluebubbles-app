@@ -54,6 +54,10 @@ class SyncService {
   static const Duration _incrementalSyncCooldown = Duration(seconds: 30);
   static const int _dispatchChunkSize = 50;
   DateTime? _lastIncrementalSyncTimestamp;
+  Future<int>? _attachmentRepair;
+
+  @visibleForTesting
+  Future<int>? get attachmentAssociationRepair => _attachmentRepair;
 
   @visibleForTesting
   set debugLastIncrementalSync(DateTime? at) => _lastIncrementalSyncTimestamp = at;
@@ -321,6 +325,21 @@ class SyncService {
     await AppleStateCatchUp.run();
     StartupTimeline.mark('sync: read and deleted state caught up');
     await MessageOriginRepair.run();
+
+    // A one-time, resumable native-association pass runs off the UI thread.
+    // Ordinary ROWID catch-up never revisits unchanged pre-upgrade messages.
+    if (!_backgroundedDuringSync && !chatSyncFailed && _attachmentRepair == null &&
+        GetIt.I.isRegistered<LifecycleService>() && LifecycleSvc.isAlive) {
+      final repair = SyncInterface.repairAttachmentAssociations().catchError((Object error, StackTrace trace) {
+        Logger.warn('Attachment association repair worker deferred (${error.runtimeType})',
+            trace: trace, tag: 'AttachmentAssociationRepair');
+        return 0;
+      });
+      _attachmentRepair = repair;
+      unawaited(repair.whenComplete(() {
+        if (identical(_attachmentRepair, repair)) _attachmentRepair = null;
+      }));
+    }
 
     final contactSyncResult = await performContactSyncToHandles();
     final contactUploadResult = await performContactSyncToServer();

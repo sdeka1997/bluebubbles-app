@@ -1,6 +1,7 @@
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/database/store/messaging_store.dart';
 import 'package:bluebubbles/services/backend/sync/sync_marker.dart';
+import 'package:bluebubbles/services/backend/sync/attachment_association_repair.dart';
 import 'package:bluebubbles/services/services.dart';
 import 'package:bluebubbles/utils/logger/logger.dart';
 import 'package:flutter/foundation.dart';
@@ -14,6 +15,7 @@ String? payloadSenderKey(Map<String, dynamic> msgData) {
 }
 
 class SyncActions {
+  static Future<int> repairAttachmentAssociations(dynamic data) => AttachmentAssociationRepair.run();
   // ---------------------------------------------------------------------------
   // Unified sync entrypoint
   // ---------------------------------------------------------------------------

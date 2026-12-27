@@ -76,3 +76,10 @@ old links are repaired from native payload associations, never text/time guesses
 Native-origin metadata invalidation covers every linked origin. A compatible
 recovery writer must also understand shared links; single-owner schema13 code
 cannot safely replace a schema14 writer without a compatibility adapter.
+
+`sqlite/attachment_association_repair.dart` restores previously lost links from
+exact native message/asset identities. It only links existing assets to cached,
+non-deleted messages; it never imports messages/assets or changes their content,
+chronology, send/download state or deletion. The opaque versioned `storage_meta`
+checkpoint commits with each page, survives restart and uses compare-and-set to
+fence stale runners. No schema/table change is required.

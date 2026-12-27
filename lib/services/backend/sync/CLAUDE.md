@@ -12,6 +12,7 @@
 | `sync_manager_impl.dart` | Abstract base: `SyncStatus` enum, progress `double`, log output `RxList` |
 | `apple_state_catch_up.dart` | Catches up with Apple after being offline: read state, single-message deletes, whole-chat deletes |
 | `sync_retry.dart` | Classifies transient network errors and quietly retries a failed incremental sync (3 s, then 10 s) before it is reported |
+| `attachment_association_repair.dart` | One-time resumable recovery of cached native attachment links lost by older single-owner storage |
 
 ## Catching up with Apple
 Sync and live events both page *forward*: they learn about things that were
@@ -43,3 +44,12 @@ IDLE → IN_PROGRESS → COMPLETED_SUCCESS
 ## Triggering a Sync
 Call through `SyncService`, not individual managers directly.
 `SyncService.startSync()` chooses the right manager based on last sync state.
+
+After a successful foreground incremental sync, the association repair runs
+through the GlobalIsolate route without blocking ordinary sync completion.
+It pages the server's native attachment join by ROWID independently of the
+incremental bookmark or mutable message dates. Only exact cached identities are
+linked, never guessed from preview content. Pause, changed configuration or a
+failed/malformed page leaves durable progress for a later sync. Completion is
+remembered per configured server/authentication scope; secrets are not stored
+in the checkpoint or logged. No media download/conversion is requested.

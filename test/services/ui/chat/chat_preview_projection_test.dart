@@ -6,6 +6,7 @@ import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/database/store/messaging_store.dart';
 import 'package:bluebubbles/env.dart';
 import 'package:bluebubbles/database/sqlite/db_change_events.dart';
+import 'package:bluebubbles/database/sqlite/attachment_association_repair.dart';
 import 'package:bluebubbles/services/backend/interfaces/chat_interface.dart';
 import 'package:bluebubbles/services/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -153,6 +154,36 @@ void main() {
         expect(chatWrites, isEmpty, reason: 'hydrating preview content must not write the latest pointer');
       } finally {
         await events.cancel();
+        await local.cancel();
+      }
+    });
+
+    test('native association recovery refreshes an existing empty preview without reopening', () async {
+      SettingsSvc.settings.finishedSetup.value = true;
+      final chat = await fixture().chat('iMessage;-;legacy-association-preview');
+      final earlier = await fixture().message('native-earlier', chat, t0, text: '');
+      await fixture().attachment('native-shared-a', earlier, mimeType: 'image/jpeg');
+      await fixture().attachment('native-shared-b', earlier, mimeType: 'image/jpeg');
+      final latest = await fixture().message('native-latest', chat, t0 + 5000, text: '');
+      final state = ChatState((await fixture().store.chatByGuid(chat.guid))!);
+      chats.chatStates[chat.guid] = state;
+      expect(state.subtitle.value, 'Empty message');
+      final local = DbChangeEvents.main.attachLocal(fixture().db);
+      chats.initDbWatchers();
+      final refreshed = Completer<void>();
+      final listener = state.subtitle.listen((value) {
+        if (value == '2 Photos' && !refreshed.isCompleted) refreshed.complete();
+      });
+      try {
+        final repo = AttachmentAssociationRepairRepo(fixture().db);
+        final checkpoint = await repo.checkpoint('synthetic-scope');
+        await repo.apply(checkpoint, [NativeAttachmentAssociations(150, latest.guid!,
+          {'native-shared-a', 'native-shared-b'})], mayApply: () => true);
+        await refreshed.future;
+        expect(state.latestMessage.value?.guid, latest.guid);
+        expect(state.latestMessage.value!.dbAttachments, hasLength(2));
+      } finally {
+        await listener.cancel();
         await local.cancel();
       }
     });

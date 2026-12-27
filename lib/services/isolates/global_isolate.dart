@@ -788,6 +788,7 @@ enum IsolateRequestType {
 
   // Sync actions
   performIncrementalSync,
+  repairAttachmentAssociations,
   bulkSyncData,
   setSyncPaused,
 

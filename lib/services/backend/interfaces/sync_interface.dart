@@ -7,6 +7,9 @@ import 'package:get_it/get_it.dart';
 import 'package:bluebubbles/services/isolates/global_isolate.dart';
 
 class SyncInterface {
+  static Future<int> repairAttachmentAssociations() => isIsolate
+      ? SyncActions.repairAttachmentAssociations({})
+      : GetIt.I<GlobalIsolate>().send<int>(IsolateRequestType.repairAttachmentAssociations, input: {});
   /// Unified sync: persists handles, chats, messages, and attachments from raw
   /// API maps. Replaces the three older bulk-sync entry points.
   static Future<({List<Message> messages, List<Chat> chats})> bulkSyncData({

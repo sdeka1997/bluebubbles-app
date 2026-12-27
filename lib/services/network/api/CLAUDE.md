@@ -27,5 +27,11 @@ One file per server API domain. Each class implements `BaseApi` and is exposed o
 3. Never add request methods directly to `HttpService` — see `../CLAUDE.md` and `.claude/rules/api.md`.
 
 ## Related
+
+`MessageApi.queryAttachmentAssociations` reuses the existing message query route
+with a bounded native-join keyset. Its inner ROWID selection is independent of
+the endpoint's outer date ordering. It requests attachment identities with media
+conversion disabled; no new server endpoint is required.
+
 - Full method-level reference table: `../CLAUDE.md`
 - HTTP conventions (`runApiGuarded`, `buildQueryParams`, error handling): `.claude/rules/api.md`

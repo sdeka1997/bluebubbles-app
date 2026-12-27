@@ -114,6 +114,7 @@ class IsolateActons {
 
     // Sync
     IsolateRequestType.performIncrementalSync: SyncActions.performIncrementalSync,
+    IsolateRequestType.repairAttachmentAssociations: SyncActions.repairAttachmentAssociations,
     IsolateRequestType.bulkSyncData: SyncActions.bulkSyncData,
     IsolateRequestType.setSyncPaused: (data) async {
       syncPausedForBackground = data as bool;

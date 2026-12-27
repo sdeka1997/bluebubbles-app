@@ -21,6 +21,12 @@ Subclass of `GlobalIsolate` with sync-specific service init (`StartupTasks.initS
 - Registered with GetIt as `GetIt.I<IncrementalSyncIsolate>()`
 
 ## Adding a New Action
+
+`repairAttachmentAssociations` routes through SyncInterface/SyncActions to the
+one-time cached-association repair. It returns a count, while ordinary committed
+database change events refresh mounted previews. Lifecycle pause broadcasts also
+pause this worker at its durable page boundary.
+
 1. Add the method to the appropriate `*_actions.dart` file in `actions/`
 2. Add the `IsolateRequestType` enum value in `global_isolate.dart`
 3. Register it in `IsolateActons.actions` map in `isolate_actions.dart`
