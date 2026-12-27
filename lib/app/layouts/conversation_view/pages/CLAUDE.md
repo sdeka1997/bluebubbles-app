@@ -43,6 +43,16 @@ there is no timer or persisted claim that server history is exhausted. Initial
 empty-history loading remains its existing separate state. Real cached rows, a
 held API response, a user drag and reopen are covered in the chronology tests.
 
+A failed older-page request leaves exhaustion unknown and stops automatic
+footer-triggered requests. The footer displays a failure message with an explicit
+Retry action; only an outstanding request displays the loading indicator. Retry
+keeps existing cached rows, and a successful empty response establishes
+exhaustion. Refresh/recovery clears the view-local failure state. The chronology
+tests exercise HTTP 500, receive timeout, quiet prefetch failure, repeated failed
+retry and successful retry through the real ChatApi and SQLite/view paths.
+Refresh/recovery also invalidates the exact outstanding view request and resets
+its fetching state; a superseded response cannot settle or fail the new request.
+
 ## Loaded-window transport labels
 
 The first recorded transport label belongs to the current loaded timeline

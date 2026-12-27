@@ -26,6 +26,7 @@ import 'package:get/get.dart' hide Response;
 import 'package:universal_io/io.dart';
 import 'package:bluebubbles/database/database.dart';
 import 'package:bluebubbles/database/store/messaging_store.dart';
+import 'package:bluebubbles/database/sqlite/db_change_events.dart';
 import 'package:get_it/get_it.dart';
 
 // ignore: non_constant_identifier_names
@@ -50,6 +51,8 @@ class ChatsService {
   static const batchSize = 100;
   int currentCount = 0;
   StreamSubscription? countSub;
+  StreamSubscription? _threadProjectionSub;
+  Object? _threadProjectionRequest;
   bool headless = false;
 
   final RxBool hasChats = false.obs;
@@ -298,7 +301,16 @@ class ChatsService {
 
   void initDbWatchers() {
     if (headless) return;
+    _threadProjectionSub?.cancel();
+    _threadProjectionRequest = null;
     if (!kIsWeb) {
+      _threadProjectionSub = DbChangeEvents.main.stream.listen((changes) {
+        if (!SettingsSvc.settings.finishedSetup.value) return;
+        if (changes.tables.containsKey('chat_threads') ||
+            (_threadProjectionRequest != null && changes.tables.containsKey('chats'))) {
+          _scheduleThreadProjection();
+        }
+      });
       // watch for new chats
       countSub = MessagingStore.current.chatsWritten().listen((chats) async {
         if (!SettingsSvc.settings.finishedSetup.value) return;
@@ -316,6 +328,46 @@ class ChatsService {
         if (!SettingsSvc.settings.finishedSetup.value) return;
         await addChat(chat, immediate: true);
       });
+    }
+  }
+
+  void _scheduleThreadProjection() {
+    final request = _threadProjectionRequest = Object();
+    unawaited(_refreshThreadProjection(request));
+  }
+
+  /// Regrouping already committed native identity and message filing. Project
+  /// that same snapshot into mounted rows; no participant/name guess is made
+  /// here. Ordinary message writes do not emit this logical regroup topic.
+  Future<void> _refreshThreadProjection(Object request) async {
+    try {
+      final all = await MessagingStore.current.allChats();
+      if (!identical(_threadProjectionRequest, request) || headless) return;
+      _threadProjectionRequest = null;
+      final byGuid = {for (final chat in all) chat.guid: chat};
+      final folded = foldedTwinGuids(all);
+      for (final mounted in chatStates.values.toList()) {
+        final stored = byGuid[mounted.chat.guid];
+        if (stored != null && (stored.dateDeleted != null || folded.contains(stored.guid))) {
+          removeChat(stored);
+        }
+      }
+      for (final chat in all) {
+        if (chat.dateDeleted != null || folded.contains(chat.guid)) continue;
+        if (updateChat(chat, override: true)) {
+          // A split can legitimately move the stored preview backwards when
+          // another native origin takes its messages back. This is the exact
+          // committed pointer, not a passive metadata snapshot.
+          acceptRecoveredChat(chat);
+        } else {
+          _insertStoredChat(chat, immediate: true);
+        }
+      }
+      _recalculateUnreadCount();
+      _scheduleListVersionUpdate(immediate: true);
+    } catch (error, stack) {
+      if (identical(_threadProjectionRequest, request)) _threadProjectionRequest = null;
+      Logger.warn('Failed to project regrouped conversations', error: error, trace: stack, tag: 'ChatsService');
     }
   }
 
@@ -673,6 +725,8 @@ class ChatsService {
 
   void close() {
     countSub?.cancel();
+    _threadProjectionSub?.cancel();
+    _threadProjectionRequest = null;
     _unreadRefreshes.clear();
     _bulkReadTargets.clear();
     _listVersionUpdateTimer?.cancel();
@@ -907,7 +961,10 @@ class ChatsService {
       return;
     }
 
-    // Create new ChatState and add to map
+    _insertStoredChat(toAdd, immediate: immediate);
+  }
+
+  void _insertStoredChat(Chat toAdd, {bool immediate = false}) {
     chatStates[toAdd.guid] = ChatState(toAdd);
     _setupChatStateListeners(chatStates[toAdd.guid]!);
 
@@ -1805,29 +1862,27 @@ class ChatsService {
   /// Called by IncomingMessageHandler and SyncService to keep ChatState as the single
   /// source of truth for the conversation tile subtitle.
   ///
-  /// Only moves the latest-message pointer forward in time — sync can report an
-  /// older delta message as a chat's latest, which would rewind its sort order.
-  /// The 2s tolerance allows a temp->real GUID swap. [allowOlder] opts out for the
+  /// Advances in the transcript's persisted order. A confirmed temporary alias
+  /// can acquire Apple's own date without any clock tolerance. [allowOlder] opts out for the
   /// post-deletion recompute, which must fall back to an older surviving message.
   /// [repositionImmediate] controls the chat list rebuild only — the ChatState update is always
   /// synchronous. Pass false when updating many chats in a row so the rebuilds coalesce.
   void updateChatLatestMessage(String chatGuid, Message message,
-      {bool allowOlder = false, bool repositionImmediate = true}) {
+      {bool allowOlder = false, bool repositionImmediate = true, String? replacingGuid}) {
+    if (_threadProjectionRequest != null) _scheduleThreadProjection();
     final state = getChatState(chatGuid);
     // Status items such as renames stay inside the thread; they never preview or move it.
     if (state == null || !listsThread(message)) return;
 
     if (!allowOlder) {
       final current = state.latestMessage.value;
-      final currentDate = current?.dateCreated;
-      final incomingDate = message.dateCreated;
-      const staleTolerance = Duration(seconds: 2);
+      final promotesExactAttempt = replacingGuid != null && replacingGuid.startsWith('temp-') &&
+          current?.guid == replacingGuid && !message.guid!.startsWith('temp-') &&
+          current?.isFromMe == true && message.isFromMe == true;
       if (current != null &&
           current.guid != message.guid &&
-          currentDate != null &&
-          currentDate.millisecondsSinceEpoch > 0 &&
-          incomingDate != null &&
-          incomingDate.isBefore(currentDate.subtract(staleTolerance))) {
+          !promotesExactAttempt && current.dateCreated != null &&
+          (message.dateCreated == null || Message.sort(message, current) > 0)) {
         return;
       }
     }
@@ -1881,6 +1936,8 @@ class ChatsService {
   // ========== End Chat Operations ==========
 
   void reset({bool reinitWatchers = false}) {
+    _threadProjectionSub?.cancel();
+    _threadProjectionRequest = null;
     currentCount = 0;
     hasChats.value = false;
     _activeChat = null;

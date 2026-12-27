@@ -415,6 +415,10 @@ class ChatRepo {
       canonical.dbLatestMessage.targetId = id;
       canonical.dbOnlyLatestMessageDate = date;
     }
+    // A committed thread-key change invalidates the shown conversation set,
+    // even when no chat row was inserted. This is a logical change-feed topic,
+    // not a physical SQLite table or a schema change.
+    if (touched.isNotEmpty) tx.markChanged('chat_threads', touched.values.map((chat) => chat.id!));
     return folded;
   }
 

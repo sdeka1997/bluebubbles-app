@@ -39,3 +39,17 @@ latest token. Remove tokens only for the settling operation; unknown or late
 cancellation is a no-op. Preserve queued-message cancellation before dispatch.
 `attachment_cancellation_contract_test.dart` exercises preparation through the
 actual HTTP request token, without live requests.
+
+## Multipart acceptance identity
+
+When a native snapshot wins before HTTP confirmation, the echoed `tempGuid`
+establishes the exact temporary-to-permanent parent alias. Local preparation
+timestamps and bodies are not alias witnesses. Permanent/source attachment
+ownership, outgoing direction, live parent and same shown-chat checks still
+apply transactionally. Missing or mismatched identity does not authorize a
+merge. A local reconciliation exception after an HTTP success is ambiguous,
+never a terminal transport failure or a failure-notification trigger.
+
+`multipart_echo_race_test.dart` exercises both arrival orders through real
+upload/send actions, sync, SQLite, the mounted viewer cache and synthetic
+file-backed reopen, with negative confirmation-identity controls.

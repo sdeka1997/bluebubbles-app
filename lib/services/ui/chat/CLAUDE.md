@@ -25,6 +25,15 @@ GetIt singleton. Accessed via `ChatsSvc`.
 
 **Loading:** Chats are loaded in batches of 100 (`loadChats()`). After the initial load, incremental updates come through `updateChat()`.
 
+Committed thread-key changes emit the logical `chat_threads` DbChanges topic,
+including regrouping that inserts no new chat. ChatsService projects one
+consistent all-chat snapshot when that topic arrives, preserving existing state
+objects, removing stored folded copies and restoring stored split copies. The
+topic is not a schema table and ordinary message writes do not trigger a full
+refresh. Newer requests/reset/close invalidate pending projection; live preview
+changes also invalidate an in-flight snapshot. Exact stored regroup pointers
+may move backwards when native origins separate again.
+
 **Rules:**
 - Never write to a `ChatState` directly from UI — always call a `ChatsService` method
 - Never sort the chat list manually — call `updateChat()` and let the service reposition

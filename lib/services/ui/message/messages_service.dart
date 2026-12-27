@@ -738,6 +738,7 @@ class MessagesService extends GetxController {
 
   @override
   void onClose() {
+    _recoveryGeneration++;
     if (_init) {
       _webMessageSub?.cancel();
       _redactedModeListener?.cancel();
@@ -754,6 +755,7 @@ class MessagesService extends GetxController {
   }
 
   void close({bool force = false}) {
+    _recoveryGeneration++;
     String? lastChat = lastReloadedChat();
     if (force || lastChat != tag) {
       Get.delete<MessagesService>(tag: tag, force: true);
@@ -786,6 +788,7 @@ class MessagesService extends GetxController {
   }
 
   Future<void> _handleNewMessage(Message message) async {
+    final generation = _recoveryGeneration;
     // Add to struct first to ensure it's available for lookups
     struct.addMessages([message]);
 
@@ -831,6 +834,8 @@ class MessagesService extends GetxController {
 
     // Handle thread originators with improved reactivity
     if (message.threadOriginatorGuid != null) {
+      await _hydrateReplyParents([message], generation);
+      if (generation != _recoveryGeneration) return;
       // Update thread originator MessageState
       final originatorState = messageStates[message.threadOriginatorGuid!];
       if (originatorState != null) {
@@ -846,6 +851,8 @@ class MessagesService extends GetxController {
       triggerMessageUpdate(message.threadOriginatorGuid!);
     }
 
+    _notifyRepliesTo(message.guid!);
+
     // Only call newFunc for non-reactions (regular messages)
     if (message.associatedMessageGuid == null) {
       newFunc.call(message);
@@ -855,6 +862,30 @@ class MessagesService extends GetxController {
     // Reactions don't carry receipt status so skip them.
     if (message.associatedMessageGuid == null) {
       _updateIndicatorsForMessage(message);
+    }
+  }
+
+  void _notifyRepliesTo(String parentGuid) {
+    for (final reply in struct.repliesTo(parentGuid)) {
+      triggerMessageUpdate(reply.guid!);
+    }
+  }
+
+  /// Parent lookup is shared by live arrivals and history hydration. A quoted
+  /// parent stays outside the timeline until it is independently paged there.
+  Future<void> _hydrateReplyParents(Iterable<Message> replies, int generation,
+      {ConversationViewController? controller}) async {
+    for (final reply in replies) {
+      final guid = reply.threadOriginatorGuid;
+      if (guid == null || guid == reply.guid) continue;
+      var parent = struct.getThreadOriginator(guid);
+      parent ??= await MessagingStore.current.messageByGuid(guid);
+      if (generation != _recoveryGeneration) return;
+      if (parent == null) continue;
+      final state = getOrCreateState(parent);
+      if (controller != null) state.cvController = controller;
+      struct.addThreadOriginator(parent);
+      triggerMessageUpdate(reply.guid!);
     }
   }
 
@@ -927,7 +958,13 @@ class MessagesService extends GetxController {
     }
 
     // Trigger granular update for this specific message
-    messageUpdateTrigger[updated.guid!] = DateTime.now().millisecondsSinceEpoch;
+    triggerMessageUpdate(updated.guid!);
+    _notifyRepliesTo(updated.guid!);
+    if (updated.threadOriginatorGuid != null) {
+      unawaited(_hydrateReplyParents([updated], _recoveryGeneration).catchError((Object error, StackTrace stack) {
+        Logger.warn('Failed to hydrate reply context', error: error, trace: stack, tag: 'MessagesService');
+      }));
+    }
 
     // Incrementally update indicator ownership; dates or GUID may have changed.
     if (inTimeline) {
@@ -958,7 +995,7 @@ class MessagesService extends GetxController {
 
   /// Trigger an update for a specific message (useful for reactions, read receipts, etc.)
   void triggerMessageUpdate(String guid) {
-    messageUpdateTrigger[guid] = DateTime.now().millisecondsSinceEpoch;
+    messageUpdateTrigger[guid] = (messageUpdateTrigger[guid] ?? 0) + 1;
   }
 
   /// Clear the update flag for a message after it's been processed
@@ -1677,20 +1714,10 @@ class MessagesService extends GetxController {
     // Compute initial delivered indicator ownership after messages are loaded.
     _recomputeDeliveredIndicators();
 
-    // get thread originators
-    for (Message m in _messages.where((e) => e.threadOriginatorGuid != null)) {
-      // see if the originator is already loaded
-      final guid = m.threadOriginatorGuid!;
-      if (struct.getMessage(guid) != null) continue;
-      // if not, fetch local and add to data
-      final threadOriginator = await MessagingStore.current.messageByGuid(guid);
-      if (generation != _recoveryGeneration) return struct.messages.isNotEmpty;
-      if (threadOriginator != null) {
-        // create the state so it can be rendered in a reply bubble
-        final c = getOrCreateState(threadOriginator);
-        c.cvController = controller;
-        struct.addThreadOriginator(threadOriginator);
-      }
+    await _hydrateReplyParents(_messages, generation, controller: controller);
+    if (generation != _recoveryGeneration) return struct.messages.isNotEmpty;
+    for (final message in _messages) {
+      _notifyRepliesTo(message.guid!);
     }
 
     // this indicates an audio message was kept by the recipient

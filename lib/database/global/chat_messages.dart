@@ -4,6 +4,9 @@ class ChatMessages {
   final Map<String, Message> _messages = {};
   final Map<String, Message> _reactions = {};
   final Map<String, Attachment> _attachments = {};
+  // Retain the indexed keys independently of mutable Attachment.guid values:
+  // transfer-state promotion can change those objects before parent publication.
+  final Map<String, Set<String>> _attachmentKeysByMessage = {};
   final Map<String, Map<String, Message>> _threads = {};
   final Map<String, Map<String, Message>> _edits = {};
 
@@ -12,6 +15,8 @@ class ChatMessages {
   List<Message> get messages => _messages.values.toList();
   List<Message> get reactions => _reactions.values.toList();
   List<Attachment> get attachments => _attachments.values.toList();
+  Iterable<Message> repliesTo(String parentGuid) =>
+      (_threads[parentGuid]?.values ?? const <Message>[]).where((message) => message.guid != parentGuid);
   List<Message> threads(String originatorGuid, int originatorPart, {bool returnOriginator = true}) =>
       _threads[originatorGuid]
           ?.values
@@ -39,7 +44,7 @@ class ChatMessages {
         // add thread 'originator'
         _threads[m.guid]![m.guid!] = m;
       }
-      _attachments.addEntries(m.dbAttachments.map((e) => MapEntry(e.guid!, e)));
+      _replaceAttachments(m);
     }
   }
 
@@ -50,6 +55,7 @@ class ChatMessages {
   }
 
   void removeMessage(String guid) {
+    _forgetAttachments(guid);
     _messages.remove(guid);
     _reactions.remove(guid);
     final result = _threads.remove(guid);
@@ -70,6 +76,19 @@ class ChatMessages {
     for (String s in guids) {
       _attachments.remove(s);
     }
+  }
+
+  void _forgetAttachments(String messageGuid) {
+    for (final key in _attachmentKeysByMessage.remove(messageGuid) ?? const <String>{}) {
+      _attachments.remove(key);
+    }
+  }
+
+  void _replaceAttachments(Message message, {String? oldGuid}) {
+    if (oldGuid != null && oldGuid != message.guid) _forgetAttachments(oldGuid);
+    _forgetAttachments(message.guid!);
+    _attachmentKeysByMessage[message.guid!] = {for (final attachment in message.dbAttachments) attachment.guid!};
+    _attachments.addEntries(message.dbAttachments.map((attachment) => MapEntry(attachment.guid!, attachment)));
   }
 
   void addThreadOriginator(Message m) {
@@ -121,7 +140,7 @@ class ChatMessages {
         }
       }
     }
-    _attachments.addEntries(message.dbAttachments.map((e) => MapEntry(e.guid!, e)));
+    _replaceAttachments(message, oldGuid: oldGuid);
   }
 
   Attachment? getAttachment(String guid) {
@@ -158,6 +177,7 @@ class ChatMessages {
     _messages.clear();
     _reactions.clear();
     _attachments.clear();
+    _attachmentKeysByMessage.clear();
     _threads.clear();
     _edits.clear();
   }

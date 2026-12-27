@@ -875,6 +875,9 @@ class Message {
   /// Does not inspect relations or manufacture a revision from creation/arrival time.
   static void reconcileFields(Message stored, Message incoming) {
     _reconcileSendEvidence(stored, incoming);
+    final sameThread = incoming.threadOriginatorGuid == null || incoming.threadOriginatorGuid == stored.threadOriginatorGuid;
+    incoming.threadOriginatorGuid ??= stored.threadOriginatorGuid;
+    if (sameThread) incoming.threadOriginatorPart ??= stored.threadOriginatorPart;
     final staleEdit = stored.dateEdited != null &&
         (incoming.dateEdited == null || incoming.dateEdited!.isBefore(stored.dateEdited!));
     if (staleEdit) {
@@ -955,6 +958,8 @@ class Message {
     existing.attributedBody = newMessage.attributedBody;
     existing.messageSummaryInfo = newMessage.messageSummaryInfo;
     existing.dateEdited = newMessage.dateEdited;
+    existing.threadOriginatorGuid = newMessage.threadOriginatorGuid;
+    existing.threadOriginatorPart = newMessage.threadOriginatorPart;
     existing.id ??= newMessage.id;
     existing.guid ??= newMessage.guid;
     existing.service ??= newMessage.service;

@@ -57,6 +57,8 @@ class MessagesViewState extends State<MessagesView> with MessagesServiceMixin, T
   bool handlersInitialized = false;
   bool fetching = false;
   bool noMoreMessages = false;
+  bool _olderPageFailed = false;
+  Object? _olderPageRequest;
   bool _olderHistoryRequestedByUser = false;
   List<Message> _messages = <Message>[];
 
@@ -113,7 +115,7 @@ class MessagesViewState extends State<MessagesView> with MessagesServiceMixin, T
       if (!mounted) return;
       if ((e.type == "refresh-messagebloc" && e.data == chat.guid) || e.type == "storage-attachments-purged") {
         // Clear state items
-        noMoreMessages = false;
+        _invalidateOlderPage();
         _messages = [];
         _messageKeys.clear();
         // Reload the state after refreshing
@@ -198,7 +200,7 @@ class MessagesViewState extends State<MessagesView> with MessagesServiceMixin, T
           for (final message in _messages) {
             createStateForMessage(message, controller);
           }
-          noMoreMessages = false;
+          _invalidateOlderPage();
           _listKey = GlobalKey<SliverAnimatedListState>();
           _listVersion.value++;
           setState(() {});
@@ -372,23 +374,43 @@ class MessagesViewState extends State<MessagesView> with MessagesServiceMixin, T
     return false;
   }
 
+  void _invalidateOlderPage() {
+    _olderPageRequest = null;
+    noMoreMessages = false;
+    _olderPageFailed = false;
+    fetching = false;
+  }
+
   Future<void> _loadMoreMessages({int limit = 25}) async {
     if (noMoreMessages || fetching) {
       Logger.debug("_loadMoreMessages: Skipping - noMoreMessages=$noMoreMessages, fetching=$fetching");
       return;
     }
     fetching = true;
+    final request = _olderPageRequest = Object();
     final previousLength = _messages.length;
     Logger.debug("_loadMoreMessages: Starting - current messages: $previousLength");
 
-    // Start loading the next chunk of messages using mixin method
-    noMoreMessages = !(await loadNextChunk(controller, _messages, limit: limit).catchError((e, stack) {
+    // A failed request establishes neither more history nor exhaustion. Keep
+    // the cached timeline and wait for an explicit retry instead of allowing
+    // the footer's next build to dispatch the same failed page again.
+    final bool found;
+    try {
+      found = await loadNextChunk(controller, _messages, limit: limit);
+    } catch (e, stack) {
       Logger.error("Failed to fetch message chunk!", error: e, trace: stack);
-      fetching = false;
-      return true;
-    }));
+      if (!mounted || !identical(_olderPageRequest, request)) return;
+      _olderPageRequest = null;
+      setState(() {
+        fetching = false;
+        _olderPageFailed = true;
+      });
+      return;
+    }
 
-    if (!mounted) return;
+    if (!mounted || !identical(_olderPageRequest, request)) return;
+    _olderPageRequest = null;
+    noMoreMessages = !found;
 
     if (noMoreMessages) {
       Logger.debug("loadNextChunk: No more messages available");
@@ -726,11 +748,29 @@ class MessagesViewState extends State<MessagesView> with MessagesServiceMixin, T
                                       try {
                                         // paginate: the next older page starts loading a few messages
                                         // before the top, so it is usually there by the time you get there
-                                        if (!noMoreMessages && handlersInitialized && !fetching &&
+                                        if (!noMoreMessages && !_olderPageFailed && handlersInitialized && !fetching &&
                                             needsOlderPage(index: index, loaded: _messages.length)) {
                                           _loadMoreMessages();
                                         }
                                         if (index >= _messages.length) {
+                                          if (_olderPageFailed) {
+                                            return Column(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                const Text('Could not load older messages.'),
+                                                TextButton(
+                                                  onPressed: () {
+                                                    setState(() {
+                                                      _olderPageFailed = false;
+                                                      _olderHistoryRequestedByUser = true;
+                                                    });
+                                                    unawaited(_loadMoreMessages());
+                                                  },
+                                                  child: const Text('Retry'),
+                                                ),
+                                              ],
+                                            );
+                                          }
                                           if (!noMoreMessages && fetching && _olderHistoryRequestedByUser &&
                                               handlersInitialized && index == _messages.length) {
                                             return const Loader();

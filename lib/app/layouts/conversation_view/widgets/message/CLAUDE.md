@@ -48,3 +48,11 @@ leading padding using the actual transport label's resolved presence. Date empha
 rich text. Unknown/transient/group-event transport guards still apply. The
 rendered order, typography and single-label spacing cases are covered by
 `message_chronology_update_test.dart`.
+
+## Reply context invalidation
+
+MessageHolder observes its message's `MessagesService.messageUpdateTrigger`
+revision alongside part/status observables. A quoted parent can become available
+without changing the reply's text or parts; dependent-row invalidation must
+render that context without remounting the holder or waiting for an unrelated
+list rebuild. The late-parent chronology widget test covers that contract.

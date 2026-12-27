@@ -473,8 +473,15 @@ class ChatState {
     // message only moves forward; updateChatLatestMessage sets it authoritatively.
     final incomingLatest = updatedChat.dbLatestMessage.target;
     if (incomingLatest != null) {
-      updateLatestMessageInternal(incomingLatest);
-      updateSubtitleInternal(_computeSubtitle(incomingLatest));
+      final current = latestMessage.value;
+      final sameMessage = current?.guid == incomingLatest.guid;
+      final advances = current == null || current.dateCreated == null ||
+          (incomingLatest.dateCreated != null && Message.sort(incomingLatest, current) <= 0);
+      if (sameMessage || advances) {
+        final accepted = sameMessage ? Message.merge(current!, incomingLatest) : incomingLatest;
+        updateLatestMessageInternal(accepted);
+        updateSubtitleInternal(_computeSubtitle(accepted));
+      }
     }
     // Refresh the title so it reflects any updated handle display names
     // (e.g. a group-event whose sender handle was just added to the DB).

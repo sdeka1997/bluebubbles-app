@@ -54,3 +54,9 @@ latest-pointer chat updates. It compares the full expected revision state
 against the consistent read-only backup in both directions. Do not ignore this
 table or permit arbitrary counter changes during recovery. Recovery tests cover
 unrelated witness insertion, excess increments and removal, with rollback.
+
+`ChatRepo.regroupThreads` emits the logical `chat_threads` change-feed topic when
+thread keys change. It is published with the committed change set and forwarded
+through the existing isolate bridge, not persisted as a new table. This lets an
+already-mounted list observe regrouping of existing rows. `allChats` reads its
+IDs and hydrated rows in a single snapshot for this projection. Schema remains13.

@@ -605,7 +605,7 @@ class IncomingMessageHandler {
         ChatsSvc.updateChat(c, override: true);
         final chatState = ChatsSvc.getChatState(c.guid);
         if (chatState != null && chatState.latestMessage.value?.guid == m.guid) {
-          ChatsSvc.updateChatLatestMessage(c.guid, applied);
+          ChatsSvc.updateChatLatestMessage(c.guid, applied, replacingGuid: tempGuid);
         }
       },
     );
@@ -747,7 +747,12 @@ class IncomingMessageHandler {
       await reconcileAcceptedAttachmentSnapshot(chat, existingGuid, replacement, confirmed);
       return;
     }
-    await reconcileAcceptedMultipart(chat, existingGuid, replacement, oldGuids, confirmed);
+    await reconcileAcceptedMultipart(
+      chat, existingGuid, replacement, oldGuids, confirmed,
+      // A changed parent identity reaches this path through the payload's
+      // explicit tempGuid; a native-only update has no temporary alias.
+      confirmedTempGuid: promotesParentIdentity ? existingGuid : null,
+    );
 
     // Durable state is complete. Publish child completion only after commit;
     // _processUpdatedMessage publishes the freshly reloaded parent exactly once.

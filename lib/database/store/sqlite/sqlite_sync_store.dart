@@ -31,7 +31,7 @@ mixin SqliteSyncStore implements SyncStore, SqliteStorePart {
   Future<List<Chat>> chatsByIds(List<int> ids) async => inIdOrder(ids, await ChatRepo(db).byIds(ids));
 
   @override
-  Future<List<Chat>> allChats() => ChatRepo(db).all();
+  Future<List<Chat>> allChats() => db.snapshot((reader) => ChatRepo(reader).all());
 
   @override
   Future<List<Chat>> deletedChats() async {

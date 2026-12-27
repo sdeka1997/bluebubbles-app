@@ -70,6 +70,26 @@ void main() {
       await GetIt.I.unregister<ChatsService>();
     });
 
+    test('local acceptance failure after HTTP success is Unknown without a failure notice', () async {
+      GetIt.I.registerSingleton<SettingsService>(SettingsService()..settings = Settings());
+      addTearDown(() => GetIt.I.unregister<SettingsService>());
+      final pending = await fixture().message('temp-local-acceptance', chat, t0);
+      final finalized = Completer<Message>();
+      await handler.debugSendWithRace(
+        tempGuid: pending.guid!,
+        chat: chat,
+        httpCall: () async => {'data': {'guid': 'native-local-acceptance', 'isSent': true}},
+        onSuccess: (_) async => throw StateError('Synthetic local persistence failure'),
+        onError: (error, _) async {
+          finalized.complete(await handler.debugFinalizeOutgoingFailure(chat, pending, pending.guid!, error));
+        },
+      );
+      final result = await finalized.future;
+      expect(result.isSendUnconfirmed, isTrue);
+      expect((await fixture().store.messageByGuid(pending.guid!))!.isSendUnconfirmed, isTrue);
+      expect(notifications.failed, isEmpty, reason: 'local acceptance failure is not terminal transport failure');
+    });
+
     test('recovery generation change prevents reconciliation persistence and projection', () async {
       final pending = await fixture().message('temp-generation-changed', chat, t0);
       final transactionEntered = Completer<void>();

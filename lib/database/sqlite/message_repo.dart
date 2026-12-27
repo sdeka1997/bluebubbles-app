@@ -496,6 +496,8 @@ class MessageRepo {
     existing.attributedBody = incoming.attributedBody;
     existing.messageSummaryInfo = incoming.messageSummaryInfo;
     existing.dateEdited = incoming.dateEdited;
+    existing.threadOriginatorGuid = incoming.threadOriginatorGuid;
+    existing.threadOriginatorPart = incoming.threadOriginatorPart;
     existing.isSent = incoming.isSent;
     existing.error = incoming.error;
     existing.errorMessage = incoming.errorMessage;
@@ -505,7 +507,6 @@ class MessageRepo {
     existing.service ??= incoming.service;
     existing.datePlayed = incoming.datePlayed ?? existing.datePlayed;
     existing.country = incoming.country ?? existing.country;
-    existing.threadOriginatorPart = incoming.threadOriginatorPart ?? existing.threadOriginatorPart;
     existing.payloadData = incoming.payloadData ?? existing.payloadData;
     if (incoming.metadata != null) {
       existing.metadata = {...?existing.metadata, ...incoming.metadata!};

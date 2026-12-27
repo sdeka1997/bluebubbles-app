@@ -229,6 +229,10 @@ class _MessageHolderState extends State<MessageHolder> with ThemeHelpers {
         // Some render paths can avoid touching other Rx fields.
         // ignore: unused_local_variable
         final _rxGuard = (controller.isSending.value, controller.hasError.value, controller.parts.length);
+        // Quoted-parent availability can change without changing this reply's
+        // own text or parts (for example when older history arrives later).
+        // ignore: unused_local_variable
+        final _replyRevision = service.messageUpdateTrigger[message.guid!];
 
         // Read controller.parts reactively so Obx rebuilds when parts change
         final rawMessageParts = widget.isReplyThread && widget.replyPart != null

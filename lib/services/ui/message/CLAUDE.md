@@ -15,7 +15,7 @@ One instance per chat GUID. Accessed via `MessagesSvc(chatGuid)`.
 
 **What it owns:**
 - `messageStates` — `Map<String, MessageState>` keyed by message GUID
-- `messageUpdateTrigger` — `RxMap<String, int>` timestamps; widgets watch a message's entry here to know when to rebuild
+- `messageUpdateTrigger` — `RxMap<String, int>` revision counters; widgets watch a message's entry here to know when to rebuild
 - `struct` — in-memory `MessageStruct` for ordered access and range queries
 
 **Key methods:**
@@ -37,3 +37,13 @@ One instance per chat GUID. Accessed via `MessagesSvc(chatGuid)`.
 - For bulk initial load, use `addMessages()` which skips per-field update overhead
 
 **For the full update flow**, see `docs/MESSAGE_RECEIVE_FLOW.md`.
+
+## Reply parent availability
+
+Live arrivals and history pages share persisted parent hydration. A parent loaded
+only for quoting is held as a thread originator, not inserted into the timeline.
+Late parent arrival and relation metadata invalidate dependent reply rows through
+their revision counters; MessageHolder observes that revision even when its own
+text/parts are unchanged. Sparse snapshots retain known reply GUID/part metadata
+through both persistence and cache merges. Closing/recovery invalidates pending
+hydration before it can recreate state or publish stale work.

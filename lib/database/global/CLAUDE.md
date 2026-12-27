@@ -11,6 +11,12 @@ Plain Dart classes — not stored as tables. Safe to use on web. All have `fromM
 | `message_summary_info.dart` | Reply/thread preview metadata |
 | `chat_messages.dart` | In-memory chat ↔ message list mapping (used by `MessagesService`) |
 
+The attachment cache records each loaded parent's indexed attachment keys.
+Promotion replaces the old parent's entries, even if AttachmentState has already
+mutated the Attachment objects' GUIDs. Entries are removed by parent/attachment
+identity, never by filename, size or image content; separate repeated selections
+remain separate. Flush and removal also release the ownership index.
+
 ## Server Communication
 | File | Purpose |
 |------|---------|

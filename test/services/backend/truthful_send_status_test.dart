@@ -62,6 +62,7 @@ class _TrackingChats extends ChatsService {
     Message message, {
     bool allowOlder = false,
     bool repositionImmediate = true,
+    String? replacingGuid,
   }) => state!.updateLatestMessageInternal(message);
 }
 

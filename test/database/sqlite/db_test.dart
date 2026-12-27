@@ -48,6 +48,7 @@ void main() {
     expect(events.single.tables, {
       'chats': {1, 2},
       'handles': {5},
+      'chat_threads': {1, 2},
     });
   });
 
@@ -69,6 +70,7 @@ void main() {
     await db.write((tx) => _insertChat(tx, 3));
     expect(events.single.tables, {
       'chats': {3},
+      'chat_threads': {3},
     });
   });
 

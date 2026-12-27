@@ -1,7 +1,7 @@
 // dbChanged events (SQLITE-PLAN-2 section 4, risk R11): each committed
 // Db.write change set is posted as IsolateEvent.dbChanged on the isolate event
 // channel, and DbChangeEvents on the main isolate hands it to subscribers.
-// Not subscribed by any service yet (slice B2).
+// Chat/thread projections subscribe to the committed change sets.
 import 'dart:io';
 import 'dart:isolate';
 
@@ -51,7 +51,7 @@ void main() {
   tearDownAll(() => GetIt.I.reset());
 
   test('DbChanges survive the trip as an event payload', () {
-    final changes = DbChanges({'messages': {1, 2}, 'chat_handles': {7}});
+    final changes = DbChanges({'messages': {1, 2}, 'chat_handles': {7}, 'chat_threads': {7}});
     final back = DbChanges.fromMap(IsolateEventMessage<dynamic>.fromMap(
       IsolateEventMessage(type: IsolateEvent.dbChanged, data: changes.toMap()).toMap(),
     ).data as Map);
@@ -85,6 +85,7 @@ void main() {
       'handles': {anaId, boId},
       'chats': {chatId},
       'chat_handles': {chatId},
+      'chat_threads': {chatId},
     });
   });
 

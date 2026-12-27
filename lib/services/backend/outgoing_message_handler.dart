@@ -743,7 +743,12 @@ class OutgoingMessageHandler {
           onFinalizationError?.call();
           Logger.warn('Send success handler threw for $tempGuid', error: ex, trace: st, tag: _tag);
           try {
-            await onError(ex, st);
+            // The server returned a success response. A local acceptance
+            // exception cannot establish terminal transport failure.
+            await onError(
+              const SendTransportFailure('The send response could not be reconciled locally. It may have gone through.'),
+              st,
+            );
           } catch (finalizationError, finalizationStack) {
             Logger.warn(
               'Send reconciliation failure finalizer threw for $tempGuid',
@@ -1426,7 +1431,14 @@ class OutgoingMessageHandler {
       );
     }
 
-    final accepted = await reconcileAcceptedMultipart(chat, tempGuid, newMessage, attachmentGuids, responseAttachments);
+    final echoedTempGuid = data['data']?['tempGuid'];
+    if (echoedTempGuid != null && echoedTempGuid != tempGuid) {
+      throw const SendTransportFailure('Multipart confirmation names a different send attempt.');
+    }
+    final accepted = await reconcileAcceptedMultipart(
+      chat, tempGuid, newMessage, attachmentGuids, responseAttachments,
+      confirmedTempGuid: echoedTempGuid is String ? echoedTempGuid : null,
+    );
     for (int i = 0; i < responseAttachments.length; i++) {
       final localGuid = attachmentGuids[i];
       final confirmed = responseAttachments[i];
@@ -1784,7 +1796,7 @@ class OutgoingMessageHandler {
     }
     final latestGuid = ChatsSvc.getChatState(chat.guid)?.latestMessage.value?.guid;
     if (latestGuid == existingGuid || latestGuid == accepted.guid) {
-      ChatsSvc.updateChatLatestMessage(chat.guid, accepted);
+      ChatsSvc.updateChatLatestMessage(chat.guid, accepted, replacingGuid: existingGuid);
     }
   }
 

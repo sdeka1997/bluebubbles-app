@@ -117,14 +117,18 @@ Future<Message> reconcileAcceptedMultipart(
   String existingGuid,
   Message replacement,
   List<String> existingAttachmentGuids,
-  List<Attachment> replacementAttachments,
-) {
+  List<Attachment> replacementAttachments, {
+  String? confirmedTempGuid,
+}) {
   if (existingAttachmentGuids.length != replacementAttachments.length) {
     throw ArgumentError('Multipart attachment identity counts do not match');
   }
   final parentGuid = replacement.guid;
   final store = MessagingStore.current;
   return store.db.write((tx) async {
+    if (confirmedTempGuid != null && confirmedTempGuid != existingGuid) {
+      throw StateError('Multipart confirmation names another temporary attempt');
+    }
     if (parentGuid == null || parentGuid.trim().isEmpty || parentGuid.startsWith('temp-')) {
       throw StateError('Multipart confirmation contained an invalid permanent parent GUID');
     }
@@ -146,14 +150,16 @@ Future<Message> reconcileAcceptedMultipart(
     if (temporaryParent?.id != null &&
         permanentParent?.id != null &&
         temporaryParent!.id != permanentParent!.id) {
-      final corroboratesAlias = existingGuid.startsWith('temp-') &&
+      // HTTP and socket deliveries can persist the permanent row first. The
+      // producer's echoed request identity establishes the alias; a local
+      // preparation date or body is not an Apple message identity witness.
+      final corroboratesAlias = confirmedTempGuid == existingGuid &&
+          existingGuid.startsWith('temp-') &&
           temporaryParent.guid == existingGuid &&
           temporaryParent.isFromMe == true &&
           permanentParent.isFromMe == true &&
-          temporaryParent.chat.targetId == permanentParent.chat.targetId &&
-          temporaryParent.dateCreated == permanentParent.dateCreated &&
-          temporaryParent.text == permanentParent.text &&
-          temporaryParent.subject == permanentParent.subject;
+          temporaryParent.dateDeleted == null && permanentParent.dateDeleted == null &&
+          temporaryParent.chat.targetId == chat.id && permanentParent.chat.targetId == chat.id;
       if (!corroboratesAlias) {
         throw StateError('Multipart permanent parent GUID already belongs to another row');
       }

@@ -75,6 +75,13 @@ msvc.renameAttachmentState(msgGuid, oldAttGuid, newAttGuid);
 ## Bulk Update
 `updateFromChat(Chat)` and `updateFromMessage(Message)` update all fields at once from a freshly fetched DB object.  `updateFromMessage` also calls `_syncAttachmentStates` to reconcile the attachment map.
 
+Passive chat snapshots cannot rewind the latest preview to an older message.
+Copies of the same message reconcile known fields/attachments instead of
+replacing a rich preview with sparse metadata. Ordinary preview advancement uses
+the persisted transcript order; an explicit temporary alias can acquire Apple's
+own chronology without a clock tolerance. Authoritative deletion/recovery and
+regroup projections can accept a stored older or empty pointer explicitly.
+
 ## Redaction
 Both `ChatState` and `MessageState` support `redactFields()` / `unredactFields()` — called by the service layer when the setting changes.
 

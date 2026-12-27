@@ -1,11 +1,14 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 // Native window chrome is not available in flutter_tester.
 // ignore: depend_on_referenced_packages
 import 'package:bitsdojo_window_platform_interface/bitsdojo_window_platform_interface.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/pages/messages_view.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/message_holder.dart';
+import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/message_holder/reply_bubble_section.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/timestamp/timestamp_separator.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/timestamp/transport_separator.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/timestamp/separator_spacing.dart';
@@ -19,6 +22,8 @@ import 'package:bluebubbles/env.dart';
 import 'package:bluebubbles/helpers/types/constants.dart';
 import 'package:bluebubbles/services/backend/settings/actions/shared_preferences_theme_actions.dart';
 import 'package:bluebubbles/services/services.dart';
+import 'package:bluebubbles/services/network/api/chat_api.dart';
+import 'package:dio/dio.dart' as dio;
 import 'package:bluebubbles/utils/logger/logger.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart' hide EventDispatcher;
@@ -35,6 +40,7 @@ class _Preferences extends SharedPreferencesThemeActions {
 }
 
 class _Chats extends ChatsService {
+  bool realHistoryApi = false;
   Completer<List<dynamic>>? heldResponse;
   Completer<void>? requestStarted;
   int requests = 0;
@@ -51,10 +57,37 @@ class _Chats extends ChatsService {
     int? before,
   }) {
     requests++;
+    if (realHistoryApi) {
+      return super.getMessages(guid, withAttachment: withAttachment, withHandle: withHandle,
+          offset: offset, limit: limit, sort: sort, after: after, before: before);
+    }
     if (heldResponse == null) return Future.value([]);
     if (!(requestStarted?.isCompleted ?? true)) requestStarted!.complete();
     return heldResponse!.future;
   }
+}
+
+class _HistoryAdapter implements dio.HttpClientAdapter {
+  final requests = <dio.RequestOptions>[];
+  final started = Completer<void>();
+  Completer<dio.ResponseBody>? pending = Completer<dio.ResponseBody>();
+
+  static dio.ResponseBody response(int status) => dio.ResponseBody.fromString(
+    jsonEncode({'status': status, 'data': [], 'metadata': {'count': 0, 'total': 0},
+      if (status != 200) 'error': {'message': 'Synthetic history failure'}}), status,
+    headers: {dio.Headers.contentTypeHeader: [dio.Headers.jsonContentType]},
+  );
+
+  @override
+  Future<dio.ResponseBody> fetch(dio.RequestOptions options, Stream<Uint8List>? stream,
+      Future<void>? cancelFuture) {
+    requests.add(options);
+    if (!started.isCompleted) started.complete();
+    return pending?.future ?? Future.value(response(500));
+  }
+
+  @override
+  void close({bool force = false}) {}
 }
 
 class _WindowPlatform extends BitsdojoWindowPlatform {
@@ -97,6 +130,11 @@ void main() {
     'short history keeps header gap with keyboard',
     'long history stays lazy with keyboard',
     'cached history background paging',
+    'history page errors require retry',
+    'history page timeout requires retry',
+    'history page failure before user scroll',
+    'history page stale failure after recovery',
+    'late reply parent',
     'transport/date day boundary',
     'transport/date same day gap',
     'transport/date same run',
@@ -106,7 +144,10 @@ void main() {
     'transport/date 24-hour',
   ]) {
     testWidgets('$scenario follows finalized chronology without remounting its holder', (tester) async {
-      final pagingCase = scenario == 'cached history background paging';
+      final errorCase = scenario.startsWith('history page');
+      final timeoutCase = scenario == 'history page timeout requires retry';
+      final quietError = scenario == 'history page failure before user scroll';
+      final pagingCase = scenario == 'cached history background paging' || errorCase;
       final headerCase = scenario.startsWith('transport/date');
       final layoutCase = scenario.contains('history ') || headerCase;
       final longLayout = scenario.startsWith('long history');
@@ -132,7 +173,15 @@ void main() {
       GetIt.I.registerSingleton<FilesystemService>(FilesystemService()..appDocDir = dir);
       GetIt.I.registerSingleton<BaseLogger>(BaseLogger());
       final chats = _Chats();
-      if (pagingCase) {
+      final history = errorCase ? _HistoryAdapter() : null;
+      if (errorCase) {
+        chats.realHistoryApi = true;
+        final http = HttpService()..originOverride = 'http://history-fixture.invalid';
+        http.dio = dio.Dio()..httpClientAdapter = history!;
+        http.chat = ChatApi(http);
+        GetIt.I.registerSingleton<HttpService>(http);
+      }
+      if (pagingCase && !errorCase) {
         chats.heldResponse = Completer<List<dynamic>>();
         chats.requestStarted = Completer<void>();
       }
@@ -162,6 +211,7 @@ void main() {
             'apple_chat_guid': 'shown',
             'text': 'chronology fixture $i',
             'is_from_me': 1,
+            if (scenario == 'late reply parent' && i == 3) 'thread_originator_guid': 'late-parent',
             'has_dd_results': 0,
             if (layoutCase)
               'service': headerCase && i == 1 && scenario != 'transport/date same run' ? 'RCS' : 'iMessage',
@@ -209,12 +259,125 @@ void main() {
           ),
         );
         if (pagingCase) {
-          await tester.runAsync(() => chats.requestStarted!.future.timeout(const Duration(seconds: 3)));
+          if (errorCase) {
+            for (var i = 0; i < 100 && !history!.started.isCompleted; i++) {
+              await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+              await tester.pump(const Duration(milliseconds: 20));
+            }
+            expect(history!.started.isCompleted, isTrue, reason: 'history calls=${chats.requests}');
+          } else {
+            await tester.runAsync(() => chats.requestStarted!.future.timeout(const Duration(seconds: 3)));
+          }
           await tester.pump();
         } else {
           await tester.pumpAndSettle();
         }
         expect(tester.takeException(), isNull);
+        if (scenario == 'late reply parent') {
+          final reply = row('m3');
+          final quote = find.descendant(of: reply, matching: find.byType(ReplyBubbleSection));
+          expect(quote, findsNothing);
+          final retained = tester.element(reply);
+          final parent = Message(guid: 'late-parent', text: 'late parent context',
+              dateCreated: DateTime.fromMillisecondsSinceEpoch(1), isFromMe: true);
+          await tester.runAsync(() => MessagingStore.current.saveMessage(parent, chat: chat, updateIsBookmarked: false));
+          // Isolate the dependent-row invalidation from list insertion. The
+          // actual reply widget must react even without rebuilding its sliver.
+          service.newFunc = (_) {};
+          await tester.runAsync(() => service.addNewMessage(parent));
+          await tester.pumpAndSettle();
+          expect(quote, findsOneWidget);
+          expect(tester.element(reply), same(retained));
+          return;
+        }
+        if (errorCase) {
+          final loader = find.text('Loading more messages...');
+          if (scenario == 'history page stale failure after recovery') {
+            final stale = history!.pending!;
+            history.pending = Completer<dio.ResponseBody>();
+            service.acceptRecoveredAssociations([]);
+            for (var i = 0; i < 100 && history.requests.length < 2; i++) {
+              await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+              await tester.pump(const Duration(milliseconds: 20));
+            }
+            expect(history.requests, hasLength(2));
+            stale.complete(_HistoryAdapter.response(500));
+            for (var i = 0; i < 8; i++) {
+              await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+              await tester.pump(const Duration(milliseconds: 20));
+            }
+            expect(viewKey.currentState!.fetching, isTrue,
+                reason: 'a superseded request cannot settle the refreshed view request');
+            expect(find.text('Retry'), findsNothing);
+            history.pending!.complete(_HistoryAdapter.response(200));
+            await tester.pumpAndSettle();
+            expect(viewKey.currentState!.noMoreMessages, isTrue);
+            return;
+          }
+          if (!quietError) {
+            await tester.drag(row('m3'), const Offset(0, 80));
+            await tester.pump();
+          }
+          expect(loader, quietError ? findsNothing : findsOneWidget);
+          final failed = history!.pending!;
+          history.pending = null;
+          if (timeoutCase) {
+            failed.completeError(dio.DioException(
+              requestOptions: history.requests.single,
+              type: dio.DioExceptionType.receiveTimeout,
+            ));
+          } else {
+            failed.complete(_HistoryAdapter.response(500));
+          }
+          for (var i = 0; i < 8; i++) {
+            await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+            await tester.pump(const Duration(milliseconds: 100));
+          }
+          expect(history.requests, hasLength(1), reason: 'a failed history request must not loop from build');
+          expect(loader, findsNothing);
+          expect(viewKey.currentState!.fetching, isFalse);
+          expect(viewKey.currentState!.noMoreMessages, isFalse, reason: 'a failed page is not exhaustion');
+          expect(find.text('Could not load older messages.'), findsOneWidget);
+          expect(find.text('Retry'), findsOneWidget);
+          expect(service.struct.messages, hasLength(3));
+          expect(history.requests.single.path, endsWith('/chat/shown/message'));
+          expect(history.requests.single.queryParameters['offset'], 3);
+          history.pending = Completer<dio.ResponseBody>();
+          await tester.tap(find.text('Retry'));
+          for (var i = 0; i < 100 && history.requests.length < 2; i++) {
+            await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+            await tester.pump(const Duration(milliseconds: 20));
+          }
+          expect(history.requests, hasLength(2));
+          expect(viewKey.currentState!.fetching, isTrue);
+          expect(loader, findsOneWidget);
+          // A failed explicit retry remains retryable, without automatic loops.
+          final retry = history.pending!;
+          history.pending = null;
+          retry.complete(_HistoryAdapter.response(500));
+          for (var i = 0; i < 8; i++) {
+            await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+            await tester.pump(const Duration(milliseconds: 100));
+          }
+          expect(history.requests, hasLength(2));
+          expect(viewKey.currentState!.fetching, isFalse);
+          expect(viewKey.currentState!.noMoreMessages, isFalse);
+          expect(find.text('Retry'), findsOneWidget);
+          history.pending = Completer<dio.ResponseBody>();
+          await tester.tap(find.text('Retry'));
+          for (var i = 0; i < 100 && history.requests.length < 3; i++) {
+            await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+            await tester.pump(const Duration(milliseconds: 20));
+          }
+          expect(history.requests, hasLength(3));
+          history.pending!.complete(_HistoryAdapter.response(200));
+          await tester.pumpAndSettle();
+          expect(viewKey.currentState!.noMoreMessages, isTrue);
+          expect(loader, findsNothing);
+          expect(find.text('Retry'), findsNothing);
+          expect(service.struct.messages, hasLength(3));
+          return;
+        }
         if (headerCase) {
           final target = row('m2');
           final transport = find.descendant(of: target, matching: find.byType(TransportSeparator));
@@ -452,6 +615,10 @@ void main() {
         expect(tester.element(row(finalGuid)), same(retainedElement));
         expect(find.byType(MessageHolder), findsNWidgets(3));
       } finally {
+        if (history?.pending != null && !history!.pending!.isCompleted) {
+          history.pending!.complete(_HistoryAdapter.response(200));
+          await tester.pumpAndSettle();
+        }
         if (chats.heldResponse != null && !chats.heldResponse!.isCompleted) {
           chats.heldResponse!.complete([]);
           await tester.pumpAndSettle();
