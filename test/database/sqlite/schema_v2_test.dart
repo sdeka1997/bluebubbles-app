@@ -74,7 +74,7 @@ void main() {
     tearDown(() => db.close());
 
     test('opens at schema v2 with foreign keys on', () async {
-      expect(db.database.schemaVersion, 14);
+      expect(db.database.schemaVersion, 15);
       expect((await rows(db, 'PRAGMA foreign_keys')).single.values.single, 1);
     });
 
@@ -204,6 +204,9 @@ void main() {
           'chats_native_origin_update',
           'chats_regroup_insert',
           'chats_regroup_update',
+        'chats_unread_revision_delete',
+        'chats_unread_revision_insert',
+        'chats_unread_revision_update',
           'contact_handles_regroup_delete',
           'contact_handles_regroup_insert',
           'message_attachments_flag_delete',
@@ -275,7 +278,7 @@ void main() {
 
         final db = Db.file(file);
         addTearDown(db.close);
-        expect((await rows(db, 'PRAGMA user_version')).single.values.single, 14);
+        expect((await rows(db, 'PRAGMA user_version')).single.values.single, 15);
         expect(await schema(db), await schema(fresh), reason: 'a migrated file has exactly the schema of a new one');
         for (final table in ['messages', 'attachments', 'chat_handles', 'contact_handles', 'custom_group_chats']) {
           expect(await foreignKeys(db, table), await foreignKeys(fresh, table), reason: table);

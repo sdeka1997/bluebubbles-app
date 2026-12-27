@@ -28,6 +28,7 @@ mixin SqliteStorageStore implements StorageStore, SqliteStorePart {
           'chat_handles',
           'chats',
           'handles',
+          'unread_state_revisions',
         ]) {
           await tx.execute('DELETE FROM $table');
         }

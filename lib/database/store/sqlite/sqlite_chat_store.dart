@@ -34,6 +34,14 @@ mixin SqliteChatStore implements ChatStore, MessageStore, SqliteStorePart {
       db.write((tx) => ChatRepo(tx).consumeLiveUnreadArrival(tx, chatGuid, messageGuid, generation));
 
   @override
+  Future<NotificationReadSnapshot?> snapshotNotificationRead(String chatGuid, String presentedMessageGuid) =>
+      db.write((tx) => ChatRepo(tx).snapshotNotificationRead(tx, chatGuid, presentedMessageGuid));
+
+  @override
+  Future<String?> consumeNotificationRead(NotificationReadSnapshot snapshot) =>
+      db.write((tx) => ChatRepo(tx).consumeNotificationRead(tx, snapshot));
+
+  @override
   Future<bool?> chatUnread(int id, String guid) async {
     final rows = await db.select(
       'SELECT has_unread_message FROM chats WHERE id = ? AND guid = ? AND date_deleted_us IS NULL',

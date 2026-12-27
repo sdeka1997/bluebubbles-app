@@ -90,12 +90,13 @@ void main() {
     expect(_read('lib/main.dart'), isNot(contains('BubbleBeamIntro')));
   });
 
-  test('the app ends the opening once the chat list has loaded, and the activity listens for it', () {
-    final chats = _read('lib/services/ui/chat/chats_service.dart');
-    final loaded = chats.indexOf('loadedAllChats.complete();');
-    expect(loaded, isNot(-1));
-    expect(chats.indexOf('MethodChannelSvc.actions.endOpening()', loaded), isNot(-1));
-    expect(_read('lib/services/network/method_channel_actions.dart'), contains("invokeMethod('opening-done')"));
+  test('usable first-batch content ends the opening after a frame and native acknowledgment', () {
+    final main = _read('lib/main.dart');
+    expect(main, contains('ever(ChatsSvc.loadedFirstChatBatch'));
+    final presentation = _read('lib/utils/startup_presentation.dart');
+    expect(presentation, contains('addPostFrameCallback'));
+    expect(presentation, contains("invokeMethod<void>('opening-done')"));
+    expect(_read('lib/services/ui/chat/chats_service.dart'), isNot(contains('actions.endOpening()')));
     expect(_read('$_kotlin/services/backend_ui_interop/MethodCallHandler.kt'),
         contains('"opening-done" -> {'));
     final activity = _read('$_kotlin/MainActivity.kt');

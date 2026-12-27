@@ -27,3 +27,10 @@ Advanced color space math for theme generation — not for direct use in widgets
 - `startup_timeline.dart` — `StartupTimeline.mark(step)`: launch/chat-list/sync timeline in logcat under `BBTIME` (Android only), read by the phone timing scripts
 - `window_effects.dart` — desktop window transparency (Mica, acrylic) via `flutter_acrylic`
 - `media_kit_hot_restart_fix.dart` / `media_kit_hot_restart_fix_web.dart` — workaround for `media_kit` player state surviving Flutter hot restart
+
+`startup_presentation.dart` is a platform presentation coordinator without service
+dependencies: usable content → after-frame callback → native overlay removal
+acknowledgment. Activity epochs fence old frames/acknowledgments and focus
+waiters follow the current epoch. It imposes no animation-duration delay.
+`target_message_export.dart` requires the compile-time `BB_MESSAGE_DIAGNOSTICS`
+opt-in for ordinary thread-header controls; supplying targets alone is insufficient.

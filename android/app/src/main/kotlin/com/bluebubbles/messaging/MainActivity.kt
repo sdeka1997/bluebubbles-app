@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import com.bluebubbles.messaging.services.backend_ui_interop.MethodCallHandler
 import com.bluebubbles.messaging.services.foreground.ForegroundServiceBroadcastReceiver
@@ -67,13 +68,31 @@ class MainActivity : FlutterFragmentActivity() {
         val prefs = applicationContext.getSharedPreferences("FlutterSharedPreferences", 0)
         val finishedSetup = runCatching { prefs.getBoolean("finishedSetup", false) }.getOrDefault(false)
         if (savedInstanceState == null && finishedSetup) {
-            opening = Opening(this) { opening = null }.also { it.show() }
+            val previousInputMode = window.attributes.softInputMode
+            window.setSoftInputMode((previousInputMode and WindowManager.LayoutParams.SOFT_INPUT_MASK_STATE.inv()) or
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
+            opening = Opening(this) {
+                window.setSoftInputMode(previousInputMode)
+                opening = null
+            }.also { it.show() }
+            notifyOpeningStarted()
         }
     }
 
-    /** The chat list has loaded (Dart's "opening-done"). */
-    fun endOpening() {
-        runOnUiThread { opening?.end() }
+    fun notifyOpeningStarted() {
+        if (opening == null) return
+        getEngine()?.let { engine ->
+            MethodChannel(engine.dartExecutor.binaryMessenger, Constants.methodChannel)
+                .invokeMethod("opening-started", null)
+        }
+    }
+
+    /** A usable destination has painted. Acknowledge after removing the overlay. */
+    fun endOpening(onGone: () -> Unit) {
+        runOnUiThread {
+            opening?.dispose()
+            onGone()
+        }
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {

@@ -12,6 +12,7 @@ import 'package:bluebubbles/app/layouts/conversation_view/widgets/effects/screen
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/services/services.dart';
 import 'package:bluebubbles/utils/logger/logger.dart';
+import 'package:bluebubbles/utils/startup_presentation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_acrylic/window_effect.dart';
@@ -79,6 +80,9 @@ class ConversationViewState extends State<ConversationView> with ThemeHelpers<Co
     // Cache the stable appBar and body subtrees. See field comments above.
     _appBar = _buildAppBar();
     _bodyContent = _buildBodyContent();
+    controller.messagesViewReady.then((_) {
+      if (mounted && (ModalRoute.of(context)?.isCurrent ?? true)) startupPresentation.contentReady();
+    });
 
     // Warm the image cache for the custom background so it's ready on first paint.
     final bgPath = ChatsSvc.getChatState(chat.guid)?.customBackgroundPath.value;

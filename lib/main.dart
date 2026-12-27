@@ -9,6 +9,7 @@ import 'package:bitsdojo_window/bitsdojo_window.dart';
 import 'package:bluebubbles/app/wrappers/bb_scaffold.dart';
 import 'package:bluebubbles/app/components/custom/custom_error_box.dart';
 import 'package:bluebubbles/helpers/backend/startup_tasks.dart';
+import 'package:bluebubbles/utils/startup_presentation.dart';
 import 'package:bluebubbles/helpers/helpers.dart';
 import 'package:bluebubbles/services/network/http_overrides.dart';
 import 'package:bluebubbles/utils/logger/logger.dart';
@@ -103,18 +104,16 @@ Future<Null> initApp(bool bubble, List<String> arguments) async {
       };
     }
 
-    await StartupTasks.initStartupServices(isBubble: bubble);
-
     /* ----- RANDOM STUFF INITIALIZATION ----- */
     HttpOverrides.global = CustomHttpContext();
     dynamic exception;
     StackTrace? stacktrace;
 
-    FlutterError.onError = (details) {
-      Logger.error("Rendering Error: ${details.exceptionAsString()}", error: details.exception, trace: details.stack);
-    };
-
     try {
+      await StartupTasks.initStartupServices(isBubble: bubble);
+      FlutterError.onError = (details) {
+        Logger.error("Rendering Error: ${details.exceptionAsString()}", error: details.exception, trace: details.stack);
+      };
       // Once all the services are initialized, we need to perform some
       // startup tasks to ensure that the app has the information it needs.
       StartupTasks.onStartup().then((_) {
@@ -227,7 +226,9 @@ Future<Null> initApp(bool bubble, List<String> arguments) async {
       Future.microtask(() => FilesystemSvc.checkFont());
     } catch (e, s) {
       print(s.toString());
-      Logger.error("Failure during app initialization!", error: e, trace: s);
+      if (GetIt.I.isRegistered<BaseLogger>()) {
+        Logger.error("Failure during app initialization!", error: e, trace: s);
+      }
       exception = e;
       stacktrace = s;
     }
@@ -412,6 +413,7 @@ class Main extends StatelessWidget {
                           blurr: 5,
                           opacity: 0,
                           lockedBuilder: (context, controller) {
+                            startupPresentation.contentReady();
                             final localAuth = LocalAuthentication();
                             if (!isAuthing) {
                               isAuthing = true;
@@ -505,10 +507,18 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, TrayListener {
   final ReceivePort port = ReceivePort();
   bool serverCompatible = true;
   bool fullyLoaded = false;
+  Worker? _firstChatBatch;
 
   @override
   void initState() {
     super.initState();
+
+    _firstChatBatch = ever(ChatsSvc.loadedFirstChatBatch, (bool loaded) {
+      if (mounted && loaded) startupPresentation.contentReady();
+    });
+    if (SettingsSvc.settings.finishedSetup.value && ChatsSvc.loadedFirstChatBatch.value) {
+      startupPresentation.contentReady();
+    }
 
     // Bind the lifecycle events
     WidgetsBinding.instance.addObserver(this);
@@ -595,6 +605,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, TrayListener {
         setState(() {
           fullyLoaded = true;
         });
+        startupPresentation.contentReady();
       } else {
         if ((FilesystemSvc.androidInfo?.version.sdkInt ?? 0) >= 33) {
           Permission.notification.request();
@@ -632,6 +643,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, TrayListener {
 
   @override
   void dispose() {
+    _firstChatBatch?.dispose();
     // Clean up observer when app is fully closed
     WidgetsBinding.instance.removeObserver(this);
     windowManager.removeListener(DesktopWindowListener.instance);
@@ -676,6 +688,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver, TrayListener {
             body: Builder(
               builder: (BuildContext context) {
                 if (SettingsSvc.settings.finishedSetup.value) {
+                  final failure = ChatsSvc.initialLoadFailure.value;
+                  if (failure != null) {
+                    return FailureToStart(otherTitle: 'Unable to load conversations', e: failure);
+                  }
                   if (!serverCompatible && kIsWeb) {
                     return const FailureToStart(
                       otherTitle: "Server version too low, please upgrade!",

@@ -12,7 +12,6 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.os.Handler
 import android.os.HandlerThread
-import android.os.Looper
 import android.os.SystemClock
 import android.view.Choreographer
 import android.view.SurfaceHolder
@@ -28,7 +27,7 @@ import kotlin.math.sin
 
 /**
  * BubbleBeam's opening: the glass message bubble on the BubbleBeam gradient while bubbles rise past
- * it, from Android's launch screen until the chat list has loaded.
+ * it, from Android's launch screen until a usable destination has painted.
  *
  * Drawn into its own surface from its own thread. The app's Dart code runs on the main thread, and
  * an opening drawn by Flutter stalled whenever startup work did; this one keeps moving however busy
@@ -39,9 +38,6 @@ class Opening(private val activity: Activity, private val onGone: () -> Unit) :
     companion object {
         private const val loopMs = 3000L
         private const val easeMs = 250L
-        private const val minimumMs = 1200L
-        private const val maximumMs = 4000L
-        private const val fadeMs = 350L
 
         // (x across the screen, phase offset, radius as a fraction of its width, sideways sway)
         private val bubbles = arrayOf(
@@ -56,7 +52,6 @@ class Opening(private val activity: Activity, private val onGone: () -> Unit) :
     }
 
     private val view = SurfaceView(activity)
-    private val main = Handler(Looper.getMainLooper())
     private val thread = HandlerThread("BubbleBeamOpening").apply { start() }
     private val render = Handler(thread.looper)
     private val bubble = BitmapFactory.decodeResource(activity.resources, R.drawable.opening_bubble)
@@ -67,11 +62,7 @@ class Opening(private val activity: Activity, private val onGone: () -> Unit) :
     private val start = SystemClock.uptimeMillis()
 
     // Main thread only.
-    private var ending = false
     private var gone = false
-
-    // When the fade began, 0 while showing. Set on the main thread, read on the render thread.
-    @Volatile private var fadeFrom = 0L
 
     // Render thread only.
     private var surface: SurfaceHolder? = null
@@ -85,26 +76,12 @@ class Opening(private val activity: Activity, private val onGone: () -> Unit) :
         view.isClickable = true
         (activity.window.decorView as ViewGroup).addView(
             view, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        main.postDelayed({ end() }, maximumMs)
-    }
-
-    /** The app has something to show: fades out once the opening has played for at least [minimumMs]. */
-    fun end() {
-        if (ending || gone) return
-        ending = true
-        main.removeCallbacksAndMessages(null)
-        val wait = max(0L, start + minimumMs - SystemClock.uptimeMillis())
-        main.postDelayed({
-            fadeFrom = SystemClock.uptimeMillis()
-            main.postDelayed({ dispose() }, fadeMs + 50)
-        }, wait)
     }
 
     /** Removes the opening at once (also when the activity goes away). */
     fun dispose() {
         if (gone) return
         gone = true
-        main.removeCallbacksAndMessages(null)
         (view.parent as? ViewGroup)?.removeView(view)
         thread.quitSafely()
         onGone()
@@ -155,10 +132,6 @@ class Opening(private val activity: Activity, private val onGone: () -> Unit) :
         val w = canvas.width.toFloat()
         val h = canvas.height.toFloat()
         canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-        val fadeStart = fadeFrom
-        val opacity = if (fadeStart == 0L) 1f else (1f - (now - fadeStart).toFloat() / fadeMs).coerceIn(0f, 1f)
-        if (opacity < 1f) canvas.saveLayerAlpha(0f, 0f, w, h, (255 * opacity).roundToInt())
-
         // Eases from Android's flat launch colour into the gradient.
         val t = ((now - start).toFloat() / easeMs).coerceIn(0f, 1f)
         paint.shader = LinearGradient(0f, 0f, w, h, lerp(launch, top, t), lerp(launch, bottom, t), Shader.TileMode.CLAMP)
@@ -172,7 +145,6 @@ class Opening(private val activity: Activity, private val onGone: () -> Unit) :
         paint.alpha = 255
         canvas.drawBitmap(bubble, null, RectF((w - bw) / 2, (h - bh) / 2, (w + bw) / 2, (h + bh) / 2), paint)
 
-        if (opacity < 1f) canvas.restore()
     }
 
     /** RisingBubblesPainter.paint, in white. */

@@ -225,6 +225,8 @@ class ReleaseTool:
 
     def build_environment(self):
         environment = os.environ.copy()
+        # Ordinary releases never inherit a diagnostic build's encoded targets.
+        environment.pop("DART_DEFINES", None)
         home = Path.home()
         tool_paths = [
             home / "BlueBubbles-Alpha-Build/toolchain/flutter/bin",
@@ -270,6 +272,7 @@ class ReleaseTool:
         self.runner.run(
             [
                 "flutter", "build", "apk", "--flavor", "alpha", "--release",
+                "--dart-define=BB_MESSAGE_DIAGNOSTICS=false",
                 "--build-name={}".format(self.config.version_name),
                 "--build-number={}".format(self.config.build_number),
             ],

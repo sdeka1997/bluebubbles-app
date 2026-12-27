@@ -60,6 +60,7 @@ class ChatsService {
   final RxBool hasChats = false.obs;
   Completer<void> loadedAllChats = Completer();
   final RxBool loadedFirstChatBatch = false.obs;
+  final Rxn<Object> initialLoadFailure = Rxn<Object>();
 
   /// Global unread count across all chats
   final RxInt unreadCount = 0.obs;
@@ -463,6 +464,16 @@ class ChatsService {
   }
 
   Future<void> init({bool force = false, bool headless = false}) async {
+    initialLoadFailure.value = null;
+    try {
+      await _loadInitialChats(force: force, headless: headless);
+    } catch (error) {
+      if (!headless && !loadedFirstChatBatch.value) initialLoadFailure.value = error;
+      rethrow;
+    }
+  }
+
+  Future<void> _loadInitialChats({required bool force, required bool headless}) async {
     this.headless = headless;
     if ((!force && !SettingsSvc.settings.finishedSetup.value) || headless) return;
     Logger.info("Fetching chats...", tag: "ChatBloc");
@@ -537,10 +548,6 @@ class ChatsService {
     }
 
     loadedAllChats.complete();
-    // Android plays the opening over the app until now.
-    if (!kIsWeb && !kIsDesktop && GetIt.I.isRegistered<MethodChannelService>()) {
-      unawaited(MethodChannelSvc.actions.endOpening());
-    }
     Logger.info("Finished fetching chats (${chatStates.length}).", tag: "ChatBloc");
     StartupTimeline.mark('chat list loaded (${chatStates.length} chats)');
     if (!kIsWeb) {

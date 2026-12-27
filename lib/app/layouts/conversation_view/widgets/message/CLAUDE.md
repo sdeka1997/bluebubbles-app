@@ -56,3 +56,13 @@ revision alongside part/status observables. A quoted parent can become available
 without changing the reply's text or parts; dependent-row invalidation must
 render that context without remounting the holder or waiting for an unrelated
 list rebuild. The late-parent chronology widget test covers that contract.
+
+## Pending and quoted palettes
+iOS outgoing text, quoted text and reaction badges use the shared
+`ColorSchemeHelpers.outgoingPalette` with the message's recorded service. Known
+transports keep their configured fill while pending; unknown pending transport
+uses the theme loading surface without inferring service from its filing chat.
+Quoted rendering observes later hydration. TailPainter invalidates color and
+geometry changes. In-thread reaction badges do not paint a flat surface-colored
+backing rim over the conversation backdrop; the settings picker retains its
+separate selection styling.

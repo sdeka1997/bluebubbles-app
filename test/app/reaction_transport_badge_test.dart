@@ -1,3 +1,4 @@
+import 'dart:ui' as ui;
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/reaction/reaction.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/reaction/reaction_clipper.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/reaction/reaction_glyph.dart';
@@ -7,6 +8,7 @@ import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/helpers/helpers.dart';
 import 'package:bluebubbles/services/services.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart';
 import 'package:get_it/get_it.dart';
@@ -37,6 +39,8 @@ Future<MessageState> _mount(
   String targetService = 'iMessage',
   Skins skin = Skins.iOS,
   bool scoped = true,
+  ThemeData? themeOverride,
+  GlobalKey? imageKey,
 }) async {
   final settings = SettingsService()..settings = Settings();
   settings.settings.skin.value = skin;
@@ -52,9 +56,23 @@ Future<MessageState> _mount(
   final badge = ReactionWidget(reaction: reaction);
   await tester.pumpWidget(
     MaterialApp(
-      theme: _theme,
+      theme: themeOverride ?? _theme,
       home: Center(
-        child: scoped ? MessageStateScope(messageState: state, child: badge) : badge,
+        child: imageKey == null
+            ? (scoped ? MessageStateScope(messageState: state, child: badge) : badge)
+            : RepaintBoundary(
+                key: imageKey,
+                child: ColoredBox(
+                  color: Colors.white,
+                  child: SizedBox(
+                    width: 100,
+                    height: 100,
+                    child: Center(
+                      child: MessageStateScope(messageState: state, child: badge),
+                    ),
+                  ),
+                ),
+              ),
       ),
     ),
   );
@@ -85,15 +103,15 @@ void main() {
 
   testWidgets('a mounted outgoing badge updates its color as its service is confirmed', (tester) async {
     final state = await _mount(tester, _reaction(null, sent: false));
-    _expectBadge(tester, _colors.receivedBubbleColor!.darkenAmount(0.2), _colors.onReceivedBubbleColor);
+    _expectBadge(tester, _theme.colorScheme.surfaceContainerHighest, _theme.colorScheme.onSurfaceVariant);
     state.updateAssociatedMessageInternal(_reaction('RCS', sent: true));
     await tester.pumpAndSettle();
     _expectBadge(tester, _colors.smsBubbleColor, _colors.onSmsBubbleColor);
   });
 
-  testWidgets('pending darkens the outgoing fill and love retains its pink glyph', (tester) async {
+  testWidgets('pending preserves the outgoing fill and love retains its pink glyph', (tester) async {
     await _mount(tester, _reaction('RCS', sent: false, type: 'love'));
-    _expectBadge(tester, _colors.smsBubbleColor!.darkenAmount(0.2), Colors.pink);
+    _expectBadge(tester, _colors.smsBubbleColor, Colors.pink);
   });
 
   testWidgets('an outgoing emoji retains its original colors', (tester) async {
@@ -118,5 +136,23 @@ void main() {
   testWidgets('the unscoped settings picker retains its selection style', (tester) async {
     await _mount(tester, _reaction(null), scoped: false);
     _expectBadge(tester, _theme.colorScheme.primary, _theme.colorScheme.onPrimary);
+  });
+
+  testWidgets('reaction badge does not paint a black rim over a different conversation backdrop', (tester) async {
+    final key = GlobalKey();
+    await _mount(
+      tester,
+      _reaction('iMessage'),
+      imageKey: key,
+      themeOverride: _theme.copyWith(colorScheme: _theme.colorScheme.copyWith(surface: Colors.black)),
+    );
+    final clip = find.byWidgetPredicate((widget) => widget is ClipPath && widget.clipper is ReactionClipper);
+    final boundary = key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
+    final point = tester.getTopLeft(clip) - tester.getTopLeft(find.byKey(key)) + const Offset(28.5, 13.5);
+    final image = (await tester.runAsync(() => boundary.toImage()))!;
+    final bytes = (await tester.runAsync(() => image.toByteData(format: ui.ImageByteFormat.rawRgba)))!;
+    final index = (point.dy.floor() * image.width + point.dx.floor()) * 4;
+    expect([bytes.getUint8(index), bytes.getUint8(index + 1), bytes.getUint8(index + 2)], [255, 255, 255]);
+    image.dispose();
   });
 }

@@ -10,6 +10,7 @@ import 'package:bluebubbles/services/services.dart';
 import 'package:bluebubbles/services/backend/actions/chat_actions.dart';
 import '../notification_reply.dart';
 import 'package:bluebubbles/utils/logger/logger.dart';
+import 'package:bluebubbles/utils/startup_presentation.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
@@ -45,6 +46,10 @@ class MethodChannelHandlers {
     this.markNotificationChatRead,
   }) {
     _handlers = {
+      'opening-started': (_, _) async {
+        if (!service.headless) startupPresentation.begin();
+        return _ok();
+      },
       MethodChannelInboundMethods.newServerUrl: _handleNewServerUrl,
       MethodChannelInboundMethods.newMessage: _handleNewMessage,
       MethodChannelInboundMethods.updatedMessage: _handleUpdatedMessage,
@@ -350,31 +355,28 @@ class MethodChannelHandlers {
     }
 
     await Database.waitForInit();
-    final authorizedGuid = await MessagingStore.current.authorizeLiveUnreadArrival(chatGuid, messageGuid, generation);
-    final usedActivePresentationFallback = authorizedGuid == null;
-    final LiveUnreadArrivalSnapshot snapshot;
-    final String consumeChatGuid;
-    if (authorizedGuid != null) {
-      snapshot = (shownChatGuid: authorizedGuid, messageGuid: messageGuid, generation: generation);
-      consumeChatGuid = chatGuid;
-    } else {
-      if (arguments?[activePresentationValidated] != true) return markReadStale;
-      final current = await MessagingStore.current.currentLiveUnreadArrival(chatGuid);
-      if (current == null) return markReadStale;
-      snapshot = current;
-      consumeChatGuid = current.shownChatGuid;
+    if (arguments?[activePresentationValidated] == true) {
+      final snapshot = await MessagingStore.current.snapshotNotificationRead(chatGuid, messageGuid);
+      if (snapshot == null) return markReadStale;
+      final serverConfirmed = markNotificationChatRead != null
+          ? await markNotificationChatRead!(snapshot.shownChatGuid)
+          : await ChatActions.markChatReadOnServer(
+              snapshot.shownChatGuid,
+              capturedGuids: snapshot.copies.map((copy) => copy.guid).toList(),
+            );
+      if (!serverConfirmed) return _retry();
+      final changedGuid = await MessagingStore.current.consumeNotificationRead(snapshot);
+      if (changedGuid == null) return markReadStale;
+      if (GetIt.I.isRegistered<ChatsService>()) await ChatsSvc.refreshMountedUnread(changedGuid);
+      return _ok();
     }
-
-    final serverConfirmed = await (markNotificationChatRead ?? _markNotificationChatRead)(snapshot.shownChatGuid);
+    final authorizedGuid = await MessagingStore.current.authorizeLiveUnreadArrival(chatGuid, messageGuid, generation);
+    if (authorizedGuid == null) return markReadStale;
+    final serverConfirmed = await (markNotificationChatRead ?? _markNotificationChatRead)(authorizedGuid);
     if (!serverConfirmed) return _retry();
-    final changedGuid = await MessagingStore.current.consumeLiveUnreadArrival(
-      consumeChatGuid,
-      snapshot.messageGuid,
-      snapshot.generation,
-    );
+    final changedGuid = await MessagingStore.current.consumeLiveUnreadArrival(chatGuid, messageGuid, generation);
     // A newer arrival can supersede the action while the server request is in flight.
     // Project only the exact generation that is still authorized after confirmation.
-    if (usedActivePresentationFallback && changedGuid == null) return markReadStale;
     if (changedGuid != null && GetIt.I.isRegistered<ChatsService>()) {
       await ChatsSvc.refreshMountedUnread(changedGuid);
     }

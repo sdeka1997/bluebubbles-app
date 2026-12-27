@@ -1,4 +1,6 @@
 import 'package:bluebubbles/database/store/message_local_patch.dart';
+import 'package:bluebubbles/database/store/notification_read_snapshot.dart';
+export 'package:bluebubbles/database/store/notification_read_snapshot.dart';
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/database/sqlite/db.dart';
 import 'package:bluebubbles/database/sqlite/message_repo.dart' show MessageKey;
@@ -496,6 +498,14 @@ abstract interface class ChatStore {
   /// Clears local unread and consumes the matching admission in one write.
   /// Returns the changed shown chat GUID, or null for a stale action.
   Future<String?> consumeLiveUnreadArrival(String chatGuid, String messageGuid, String generation);
+
+  /// Only for an exact active presentation validated by the native worker.
+  /// Captures current unread intent independently of live-arrival admission.
+  Future<NotificationReadSnapshot?> snapshotNotificationRead(String chatGuid, String presentedMessageGuid);
+
+  /// After server confirmation, consumes only an unchanged snapshot. A server
+  /// read push that already cleared unread may acknowledge without another write.
+  Future<String?> consumeNotificationRead(NotificationReadSnapshot snapshot);
 
   /// Current unread bit of an exact live local chat, without hydrating relations.
   Future<bool?> chatUnread(int id, String guid);

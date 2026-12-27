@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:bluebubbles/utils/startup_timeline.dart';
+import 'package:bluebubbles/utils/startup_presentation.dart';
 import 'package:bluebubbles/env.dart';
 import 'package:bluebubbles/helpers/helpers.dart';
 import 'package:bluebubbles/database/database.dart';
@@ -433,7 +434,11 @@ class StartupTasks {
 
     if (!kIsDesktop) {
       Logger.info("Initializing ChatsService and SocketService...");
-      ChatsSvc.init(headless: false);
+      unawaited(
+        ChatsSvc.init(headless: false).catchError((Object error, StackTrace stack) {
+          Logger.error('Initial conversation loading failed', error: error, trace: stack);
+        }),
+      );
       SocketSvc.init();
     }
 
@@ -497,7 +502,20 @@ class StartupTasks {
         ConversationViewController _cvc = cvc(activeChat.chat);
         if (!_cvc.showingOverlays && !_cvc.showingSubRoute && _cvc.editing.isEmpty) {
           if (kIsDesktop || SettingsSvc.settings.autoOpenKeyboard.value) {
-            _cvc.lastFocusedNode.requestFocus();
+            unawaited(
+              startupPresentation.waitUntilDismissed().then((_) {
+                if (ChatsSvc.activeChat?.chat.guid == _cvc.chat.guid &&
+                    !_cvc.showingOverlays &&
+                    !_cvc.showingSubRoute &&
+                    _cvc.editing.isEmpty) {
+                  if (_cvc.lastFocusedNode.hasFocus) {
+                    SystemChannels.textInput.invokeMethod('TextInput.show');
+                  } else {
+                    _cvc.lastFocusedNode.requestFocus();
+                  }
+                }
+              }),
+            );
           } else if (_cvc.lastFocusedNode.hasFocus) {
             // The field keeps its focus across a background/resume cycle, but
             // the Android engine fails to restore the keyboard on resume: the
@@ -511,8 +529,10 @@ class StartupTasks {
             // once the engine fix (https://github.com/flutter/flutter/pull/187778)
             // ships in the Flutter version we build with, this block becomes a
             // no-op and can be removed.
-            Future.delayed(const Duration(milliseconds: 200), () {
-              if (_cvc.lastFocusedNode.hasFocus && !_cvc.showingOverlays && !_cvc.showingSubRoute) {
+            Future.delayed(const Duration(milliseconds: 200), () async {
+              await startupPresentation.waitUntilDismissed();
+              if (ChatsSvc.activeChat?.chat.guid == _cvc.chat.guid &&
+                  _cvc.lastFocusedNode.hasFocus && !_cvc.showingOverlays && !_cvc.showingSubRoute) {
                 SystemChannels.textInput.invokeMethod('TextInput.show');
               }
             });

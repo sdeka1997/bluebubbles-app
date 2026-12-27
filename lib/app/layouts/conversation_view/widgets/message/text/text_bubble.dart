@@ -84,25 +84,13 @@ class _TextBubbleState extends State<TextBubble> with ThemeHelpers {
     super.dispose();
   }
 
-  ({Color fill, Color ink}) _outgoingPalette(BuildContext context) {
+  ({Color fill, Color ink}) _outgoingPalette(BuildContext context, {required bool pending}) {
     final theme = context.theme;
     final scheme = theme.colorScheme;
     // In a merged transcript the filing chat can differ from this message's transport.
-    final isIMessage = iOS
-        ? switch (controller.service?.toUpperCase()) {
-            'IMESSAGE' => true,
-            'SMS' || 'RCS' => false,
-            _ => null,
-          }
-        : message.chat.target?.isIMessage ?? true;
-    if (isIMessage != null) {
-      return (fill: scheme.bubble(context, isIMessage), ink: scheme.onBubble(context, isIMessage));
-    }
-    final colors = theme.extension<BubbleColors>();
-    return (
-      fill: colors?.receivedBubbleColor ?? scheme.surfaceContainerHighest,
-      ink: colors?.onReceivedBubbleColor ?? scheme.onSurfaceVariant,
-    );
+    if (iOS) return scheme.outgoingPalette(context, controller.service, pending: pending);
+    final isIMessage = message.chat.target?.isIMessage ?? true;
+    return (fill: scheme.bubble(context, isIMessage), ink: scheme.onBubble(context, isIMessage));
   }
 
   List<Color> getBubbleColors(bool selected) {
@@ -136,7 +124,7 @@ class _TextBubbleState extends State<TextBubble> with ThemeHelpers {
       // Use MessageState observables for proper reactivity
       final isTempMessage = controller.isSending.value;
       final isFromMe = controller.isFromMe.value;
-      final outgoing = isFromMe ? _outgoingPalette(context) : null;
+      final outgoing = isFromMe ? _outgoingPalette(context, pending: isTempMessage) : null;
       final ink = selected
           ? context.theme.colorScheme.onTertiaryContainer
           : iOS && outgoing != null
@@ -157,7 +145,7 @@ class _TextBubbleState extends State<TextBubble> with ThemeHelpers {
         color: outgoing != null && !message.isBigEmoji
             ? (selected
                 ? context.theme.colorScheme.tertiaryContainer
-                : outgoing.fill.darkenAmount(isTempMessage ? 0.2 : 0))
+                : outgoing.fill)
             : null,
         decoration: isFromMe || message.isBigEmoji
             ? null

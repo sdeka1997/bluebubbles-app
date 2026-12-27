@@ -20,6 +20,7 @@ import 'package:bluebubbles/helpers/helpers.dart';
 import 'package:bluebubbles/services/services.dart';
 import 'package:bluebubbles/services/ui/chat/send_data.dart';
 import 'package:bluebubbles/utils/logger/logger.dart';
+import 'package:bluebubbles/utils/startup_presentation.dart';
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -78,11 +79,10 @@ class ConversationTextFieldState extends CustomState<ConversationTextField, void
     // Save state
     localController.oldTextFieldSelection.value = controller.textController.selection;
 
-    if (controller.fromChatCreator) {
-      controller.focusNode.requestFocus();
-    } else if (SettingsSvc.settings.autoOpenKeyboard.value && !controller.fromSearchResult) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        controller.focusNode.requestFocus();
+    if (controller.fromChatCreator || (SettingsSvc.settings.autoOpenKeyboard.value && !controller.fromSearchResult)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        await startupPresentation.waitUntilDismissed();
+        if (mounted && (ModalRoute.of(context)?.isCurrent ?? true)) controller.focusNode.requestFocus();
       });
     }
 

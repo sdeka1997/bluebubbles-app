@@ -82,6 +82,17 @@ class ReleaseAndroidTest(unittest.TestCase):
         with self.assertRaisesRegex(release_android.ReleaseError, "15 GiB"):
             tool.check_disk_space()
 
+    def test_ordinary_release_cannot_inherit_diagnostic_defines(self):
+        runner = FakeRunner()
+        tool = release_android.ReleaseTool(self.config(), runner=runner)
+        with mock.patch.dict(os.environ, {"DART_DEFINES": "synthetic-diagnostic-defines"}):
+            self.assertNotIn("DART_DEFINES", tool.build_environment())
+            tool.run_quality_and_build()
+        build_calls = [call for call in runner.calls if call[0][:3] == ("flutter", "build", "apk")]
+        self.assertEqual(len(build_calls), 1)
+        self.assertIn("--dart-define=BB_MESSAGE_DIAGNOSTICS=false", build_calls[0][0])
+        self.assertNotIn("DART_DEFINES", build_calls[0][1])
+
     def test_apk_metadata_and_signer_are_exact(self):
         runner = FakeRunner({
             ("aapt2", "dump", "badging", "app.apk"): (
@@ -135,6 +146,7 @@ class ReleaseAndroidTest(unittest.TestCase):
         self.assertEqual(commands[1], ("flutter", "analyze", "--no-fatal-infos"))
         self.assertEqual(commands[2], (
             "flutter", "build", "apk", "--flavor", "alpha", "--release",
+            "--dart-define=BB_MESSAGE_DIAGNOSTICS=false",
             "--build-name=2.1.2-seq.56", "--build-number=60008999",
         ))
         self.assertEqual(runner.calls[2][1]["BB_REQUIRE_RELEASE_SIGNING"], "true")

@@ -1,4 +1,6 @@
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/text/text_bubble.dart';
+import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/reply/reply_bubble.dart';
+import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/misc/tail_clipper.dart';
 import 'package:bluebubbles/app/state/message_state.dart';
 import 'package:bluebubbles/app/state/message_state_scope.dart';
 import 'package:bluebubbles/database/models.dart';
@@ -37,6 +39,10 @@ void main() {
     String filingChat = 'iMessage;-;fixture',
     bool outgoing = true,
     Skins skin = Skins.iOS,
+    bool pending = false,
+    bool quote = false,
+    BubbleColors colors = _colors,
+    ColorScheme? scheme,
   }) async {
     final settings = SettingsService()..settings = Settings();
     settings.settings
@@ -45,28 +51,40 @@ void main() {
       ..colorfulBubbles.value = false;
     GetIt.I.registerSingleton<SettingsService>(settings);
     GetIt.I.registerSingleton<FilesystemService>(FilesystemService());
+    GetIt.I.registerSingleton<ThemesService>(ThemesService());
     addTearDown(() => GetIt.I.unregister<SettingsService>());
     addTearDown(() => GetIt.I.unregister<FilesystemService>());
+    addTearDown(() => GetIt.I.unregister<ThemesService>());
     addTearDown(() => Get.reset());
 
     final chat = Chat(guid: filingChat);
     Get.put<ConversationViewController>(_RenderOnlyConversation(chat), tag: chat.guid);
     addTearDown(() => Get.delete<ConversationViewController>(tag: chat.guid, force: true));
-    final message = Message(guid: 'bubble-fixture', text: 'Fixture body', isFromMe: outgoing, service: service)
+    final message = Message(guid: pending ? 'temp-bubble-fixture' : 'bubble-fixture', text: 'Fixture body', isFromMe: outgoing, service: service,
+      isSent: pending ? false : null,
+    )
       ..chat.target = chat;
     final state = MessageState(message);
+    if (quote) state.buildMessageParts();
     await tester.pumpWidget(
       MaterialApp(
         theme: ThemeData(
-          extensions: const [
-            _colors,
-            BubbleText(bubbleText: TextStyle(fontSize: 16)),
+          colorScheme: scheme,
+          extensions: [
+            colors,
+            const BubbleText(bubbleText: TextStyle(fontSize: 16)),
           ],
         ),
         home: Center(
           child: MessageStateScope(
             messageState: state,
-            child: TextBubble(message: MessagePart(part: 0, text: message.text)),
+            child: quote
+                ? ReplyBubble(
+                    part: 0,
+                    showAvatar: false,
+                    cvController: Get.find<ConversationViewController>(tag: chat.guid),
+                  )
+                : TextBubble(message: MessagePart(part: 0, text: message.text)),
           ),
         ),
       ),
@@ -127,5 +145,46 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.widget<Container>(box).color, _colors.iMessageBubbleColor);
     expectInk(tester, _colors.oniMessageBubbleColor);
+  });
+
+  testWidgets('unconfirmed pending transport uses the neutral loading surface, never a black received fill', (
+    tester,
+  ) async {
+    final colors = _colors.copyWith(receivedBubbleColor: Colors.black);
+    final scheme = ColorScheme.fromSeed(seedColor: Colors.blue, brightness: Brightness.dark);
+    final state = await mount(tester, service: null, pending: true, colors: colors, scheme: scheme);
+    expect(tester.widget<Container>(box).color, scheme.surfaceContainerHighest);
+    expect(state.service, isNull, reason: 'presentation must not invent a confirmed transport');
+  });
+
+  testWidgets('a pending known transport keeps its configured bubble color', (tester) async {
+    await mount(tester, service: 'iMessage', pending: true);
+    expect(tester.widget<Container>(box).color, _colors.iMessageBubbleColor);
+  });
+
+  testWidgets('quoted reply uses the recorded transport palette instead of a black primary', (tester) async {
+    final scheme = ColorScheme.fromSeed(seedColor: Colors.blue).copyWith(primary: Colors.black);
+    await mount(tester, service: 'iMessage', quote: true, scheme: scheme);
+    Color color() => tester
+        .widgetList<CustomPaint>(find.byType(CustomPaint))
+        .map((widget) => widget.painter)
+        .whereType<TailPainter>()
+        .single
+        .color;
+    expect(color(), _colors.iMessageBubbleColor);
+  });
+
+  testWidgets('quoted reply refreshes after previously unknown transport hydrates', (tester) async {
+    final state = await mount(tester, service: null, quote: true);
+    Color color() => tester
+        .widgetList<CustomPaint>(find.byType(CustomPaint))
+        .map((widget) => widget.painter)
+        .whereType<TailPainter>()
+        .single
+        .color;
+    expect(color(), _colors.receivedBubbleColor);
+    state.updateFromMessage(Message(guid: state.message.guid, service: 'RCS', isFromMe: true));
+    await tester.pumpAndSettle();
+    expect(color(), _colors.smsBubbleColor);
   });
 }

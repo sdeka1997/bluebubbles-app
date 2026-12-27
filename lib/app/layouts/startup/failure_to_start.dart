@@ -1,4 +1,5 @@
 import 'package:bluebubbles/app/wrappers/bb_scaffold.dart';
+import 'package:bluebubbles/utils/startup_presentation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -10,6 +11,7 @@ class FailureToStart extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    startupPresentation.contentReady();
     return MaterialApp(
       title: 'BubbleBeam',
       home: AnnotatedRegion<SystemUiOverlayStyle>(

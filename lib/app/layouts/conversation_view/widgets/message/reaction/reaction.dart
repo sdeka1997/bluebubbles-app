@@ -99,7 +99,7 @@ class ReactionWidgetState extends State<ReactionWidget> with ThemeHelpers {
 
   static const double iosSize = 35;
 
-  ({Color fill, Color ink}) _iosBadgePalette(BuildContext context, Message reaction) {
+  ({Color fill, Color ink}) _iosBadgePalette(BuildContext context, Message reaction, {required bool pending}) {
     final theme = context.theme;
     final scheme = theme.colorScheme;
     final colors = theme.extension<BubbleColors>();
@@ -109,15 +109,7 @@ class ReactionWidgetState extends State<ReactionWidget> with ThemeHelpers {
     }
 
     // The Tapback can travel on a different transport from its target message.
-    switch (reaction.service?.toUpperCase()) {
-      case 'IMESSAGE':
-        return (fill: scheme.bubble(context, true), ink: scheme.onBubble(context, true));
-      case 'SMS':
-      case 'RCS':
-        return (fill: scheme.bubble(context, false), ink: scheme.onBubble(context, false));
-      default:
-        return (fill: neutralFill, ink: colors?.onReceivedBubbleColor ?? scheme.onSurfaceVariant);
-    }
+    return scheme.outgoingPalette(context, reaction.service, pending: pending);
   }
 
   @override
@@ -228,19 +220,6 @@ class ReactionWidgetState extends State<ReactionWidget> with ThemeHelpers {
         fit: StackFit.passthrough,
         clipBehavior: Clip.none,
         children: [
-          Positioned(
-            top: -1,
-            left: messageIsFromMe ? 0 : -1,
-            right: !messageIsFromMe ? 0 : -1,
-            child: ClipPath(
-              clipper: ReactionBorderClipper(tailDirection: _effectiveTailDirection, tail: widget.showTail),
-              child: Container(
-                width: iosSize + 2,
-                height: iosSize + 2,
-                color: context.theme.colorScheme.surface,
-              ),
-            ),
-          ),
           ClipPath(
               clipper: ReactionClipper(tailDirection: _effectiveTailDirection, tail: widget.showTail),
               child: Obx(() {
@@ -249,11 +228,11 @@ class ReactionWidgetState extends State<ReactionWidget> with ThemeHelpers {
                 final current = reaction;
                 final isSending = reactionController?.isSending.value ??
                     (current.sendStatus == MessageSendStatus.pending);
-                final palette = _iosBadgePalette(context, current);
+                final palette = _iosBadgePalette(context, current, pending: isSending);
                 return Container(
                     width: iosSize,
                     height: iosSize,
-                    color: current.isFromMe == true && isSending ? palette.fill.darkenAmount(0.2) : palette.fill,
+                    color: palette.fill,
                     alignment: messageIsFromMe ? Alignment.topRight : Alignment.topLeft,
                     child: SizedBox(
                       width: iosSize * 0.8,

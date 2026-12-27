@@ -1,4 +1,5 @@
 import 'package:bluebubbles/utils/target_message_capture.dart';
+import 'package:bluebubbles/utils/target_message_export.dart';
 import 'dart:ui';
 
 import 'package:bluebubbles/app/layouts/conversation_details/conversation_details.dart';
@@ -161,7 +162,7 @@ class CupertinoHeader extends StatelessWidget implements PreferredSizeWidget {
                           child: Align(alignment: Alignment.topRight, child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              TargetMessageCaptureButton(chat: controller.chat.guid),
+                              if (TargetMessageExport.enabled) TargetMessageCaptureButton(chat: controller.chat.guid),
                               ManualMark(controller: controller),
                             ],
                           ))),

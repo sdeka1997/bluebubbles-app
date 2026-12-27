@@ -74,3 +74,9 @@ reads from overwriting newer live pointers or publishing after reset/close.
 Ordinary same-GUID DTO updates merge known content; authoritative stored-parent
 refresh and explicit deletion/recovery paths can clear it. No recipient-specific
 rule, guessed photo count or whole-list database reload is used.
+
+Initial startup presentation observes `loadedFirstChatBatch`, including an empty
+list, rather than waiting for `loadedAllChats`. Before the first batch, a failed
+load sets `initialLoadFailure`; Home renders failure content and releases the
+overlay after paint. Target conversation readiness and lock/setup/error screens
+also release presentation independently of the full chat-list load.

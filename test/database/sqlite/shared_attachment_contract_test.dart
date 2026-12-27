@@ -249,7 +249,7 @@ void main() {
     expect(unchanged.select("SELECT name FROM sqlite_master WHERE name = 'attachments_flag_insert'"), hasLength(1));
     unchanged.dispose();
     db = Db.file(file);
-    expect((await db.select('PRAGMA user_version')).single.values.single, 14);
+    expect((await db.select('PRAGMA user_version')).single.values.single, 15);
     expect(await db.select('SELECT id, guid FROM attachments ORDER BY id'), before);
     expect((await db.select('SELECT count(*) AS n FROM message_attachments')).single['n'], 2,
         reason: 'migration must not invent links the v13 file already lost');

@@ -28,3 +28,11 @@ Targeting API 36 means Android 16 behavior changes apply: edge-to-edge is mandat
 (no opt-out), predictive back is on by default, and on `sw600dp`+ screens the system
 ignores orientation/resizability restrictions — including
 `SystemChrome.setPreferredOrientations` from Dart.
+
+## Opening presentation
+`Opening` draws while necessary startup loading runs, with no minimum duration,
+fade gate or fixed readiness timeout. MainActivity announces `opening-started`
+for each overlay, including a retained Dart engine. Dart sends `opening-done`
+after a usable destination paints; native acknowledges only after removal.
+Temporary initial IME suppression is restored when the overlay is disposed.
+Automatic Dart composer focus waits for this acknowledgment.

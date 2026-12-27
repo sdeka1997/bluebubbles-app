@@ -50,3 +50,9 @@ silently skipping.
 `pubspec.yaml`'s `version:` (Flutter version+build) is bumped separately, by hand. The flatpak
 `<url>` and screenshots key off *that* value, not the 4-digit desktop version, so bump
 pubspec first and this script will pick it up — or pass `--tag` when the desktop release has its own.
+
+## Ordinary Android diagnostic controls
+`release_android.py` removes inherited encoded `DART_DEFINES` and explicitly passes
+`BB_MESSAGE_DIAGNOSTICS=false`. Thread-header diagnostic capture controls require
+an explicit opt-in in dedicated diagnostic builds; targets alone cannot enable
+them. Keep the dedicated capture helpers testable with synthetic targets.

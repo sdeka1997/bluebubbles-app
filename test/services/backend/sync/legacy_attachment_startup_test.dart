@@ -190,7 +190,7 @@ void main() {
     http.server = ServerApi(http);
     GetIt.I.registerSingleton<HttpService>(http);
     try {
-      expect((await db.select('PRAGMA user_version')).single.values.single, 14);
+      expect((await db.select('PRAGMA user_version')).single.values.single, 15);
       final before = (await ChatRepo(db).byGuid('iMessage;-;legacy@example.test'))!.dbLatestMessage.target!;
       expect(before.guid, 'legacy-sent');
       expect(before.dbAttachments, isEmpty);

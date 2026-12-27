@@ -687,7 +687,7 @@ void main() {
       expect(find.textContaining('Sent', findRichText: true), findsNothing);
       await tester.pumpWidget(const SizedBox());
     });
-    testWidgets('reaction pending tint uses evidence on a real GUID and preserves incoming', (tester) async {
+    testWidgets('unknown pending reaction uses a neutral fill and preserves incoming', (tester) async {
       SettingsSvc.settings.skin.value = Skins.iOS;
       final parent = MessageState(Message(guid: 'parent'));
       Get.put<MessagesService>(_Messages('reaction-chat', parent), tag: 'reaction-chat');
@@ -716,10 +716,10 @@ void main() {
             .widgetList<Container>(find.byType(Container))
             .singleWhere((c) => c.constraints?.maxWidth == ReactionWidgetState.iosSize);
         final context = tester.element(find.byType(ReactionWidget));
-        // No service was recorded for this reaction, so its base is neutral.
-        // A real GUID alone must not remove pending dimming from outgoing badges.
+        // No service was recorded: pending outgoing uses the same neutral
+        // loading surface as the incoming badge without inventing transport.
         final neutral = Theme.of(context).colorScheme.surfaceContainerHighest;
-        expect(badge.color, incoming ? neutral : neutral.darkenAmount(0.2));
+        expect(badge.color, neutral);
         await tester.pumpWidget(const SizedBox());
       }
     });

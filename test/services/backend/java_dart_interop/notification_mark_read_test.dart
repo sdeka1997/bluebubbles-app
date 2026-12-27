@@ -344,6 +344,72 @@ void main() {
       });
     }
 
+    test('active presentation: production server path awaits the real HTTP mark-read confirmation', () async {
+      GetIt.I.registerSingleton<LifecycleService>(_Lifecycle(isAlive: false, isForeground: false));
+      final settings = Settings()..enablePrivateAPI.value = true;
+      GetIt.I.registerSingleton<SettingsService>(SettingsService()..settings = settings);
+      final adapter = _ControlledHttpAdapter();
+      final api = _ControlledApi(Dio()..httpClientAdapter = adapter);
+      GetIt.I.registerSingleton<HttpService>(HttpService()..chat = ChatApi(api));
+      final target = await fixture().chat('iMessage;+;production-path', unread: true);
+      final payload = await admit(target);
+      payload[MethodChannelHandlers.activePresentationValidated] = true;
+      final action = MethodChannelHandlers(_Delegate(true)).handle(const MethodCall('MarkChatRead'), payload);
+
+      final request = await adapter.request.future;
+      expect(request.method, 'POST');
+      expect(request.path, contains('/api/v1/chat/'));
+      expect(request.path, endsWith('/read'));
+      expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isTrue);
+      expect(await tokens(), isNotEmpty);
+
+      adapter.response.complete(
+        ResponseBody.fromString(
+          jsonEncode({'status': 200, 'data': {}}),
+          200,
+          headers: {
+            Headers.contentTypeHeader: [Headers.jsonContentType],
+          },
+        ),
+      );
+      expect(await action, isTrue);
+      expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isFalse);
+      expect(await tokens(), isEmpty);
+    });
+
+    test('active presentation: production server path rejects disabled Private API without consuming unread', () async {
+      GetIt.I.registerSingleton<LifecycleService>(_Lifecycle(isAlive: false, isForeground: false));
+      GetIt.I.registerSingleton<SettingsService>(SettingsService()..settings = Settings());
+      final target = await fixture().chat('iMessage;+;private-api-disabled', unread: true);
+      final payload = await admit(target);
+      payload[MethodChannelHandlers.activePresentationValidated] = true;
+      final before = await tokens();
+
+      expect(await MethodChannelHandlers(_Delegate(true)).handle(const MethodCall('MarkChatRead'), payload), isFalse);
+      expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isTrue);
+      expect(await tokens(), before);
+    });
+
+    test('active presentation: production HTTP failure preserves unread authority for retry', () async {
+      GetIt.I.registerSingleton<LifecycleService>(_Lifecycle(isAlive: false, isForeground: false));
+      final settings = Settings()..enablePrivateAPI.value = true;
+      GetIt.I.registerSingleton<SettingsService>(SettingsService()..settings = settings);
+      final adapter = _ControlledHttpAdapter();
+      final api = _ControlledApi(Dio()..httpClientAdapter = adapter);
+      GetIt.I.registerSingleton<HttpService>(HttpService()..chat = ChatApi(api));
+      final target = await fixture().chat('iMessage;+;http-failure', unread: true);
+      final payload = await admit(target);
+      payload[MethodChannelHandlers.activePresentationValidated] = true;
+      final before = await tokens();
+      final action = MethodChannelHandlers(_Delegate(true)).handle(const MethodCall('MarkChatRead'), payload);
+      await adapter.request.future;
+      adapter.response.complete(ResponseBody.fromString('server error', 500));
+
+      await expectLater(action, throwsA(anything));
+      expect((await fixture().store.chatByGuid(target.guid))!.hasUnreadMessage, isTrue);
+      expect(await tokens(), before);
+    });
+
     test('authorized MarkChatRead awaits server confirmation before acknowledging locally', () async {
       GetIt.I.registerSingleton<LifecycleService>(_Lifecycle(isAlive: false, isForeground: false));
       final target = await fixture().chat('iMessage;+;action-target', unread: true);

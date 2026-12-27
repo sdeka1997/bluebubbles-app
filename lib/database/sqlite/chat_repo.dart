@@ -1,4 +1,5 @@
 import 'package:bluebubbles/database/models.dart';
+import 'package:bluebubbles/database/store/notification_read_snapshot.dart';
 import 'package:bluebubbles/helpers/types/helpers/service_twin_helpers.dart'
     show assignThreadKeys, canonicalTwinFor, carryOverThreadSettings;
 import 'package:bluebubbles/database/sqlite/app_database.dart' show shownChatIdSql;
@@ -183,11 +184,108 @@ class ChatRepo {
         ...chunk,
       ]);
       if (supersedesAuthority) await retireUnreadAuthority(tx, chunk);
+      if (!supersedesAuthority) await _advanceUnreadState(tx, chunk);
     }
   }
 
-  Future<void> retireUnreadAuthority(WriteTx tx, List<int> chatIds) =>
-      tx.execute('DELETE FROM live_unread_arrivals WHERE chat_id IN (${sqlPlaceholders(chatIds.length)})', chatIds);
+  Future<void> retireUnreadAuthority(WriteTx tx, List<int> chatIds) async {
+    await _advanceUnreadState(tx, chatIds);
+    await tx.execute('DELETE FROM live_unread_arrivals WHERE chat_id IN (${sqlPlaceholders(chatIds.length)})', chatIds);
+  }
+
+  // An explicit same-bit read/unread intent and each live arrival still change
+  // authority. Ordinary metadata saves do not. The schema triggers cover actual
+  // bit/filing/presence changes, including writers on other connections.
+  Future<void> _advanceUnreadState(WriteTx tx, List<int> chatIds) => tx.execute(
+    'INSERT INTO unread_state_revisions (guid, generation) '
+    'SELECT guid, lower(hex(randomblob(16))) FROM chats WHERE id IN (${sqlPlaceholders(chatIds.length)}) '
+    'ON CONFLICT(guid) DO UPDATE SET generation = excluded.generation',
+    chatIds,
+  );
+
+  Future<NotificationReadSnapshot?> snapshotNotificationRead(
+    WriteTx tx,
+    String chatGuid,
+    String messageGuid, {
+    bool requireUnread = true,
+  }) async {
+    await regroupIfPending(tx);
+    final rows = await tx.select(
+      'SELECT owner.id, owner.guid, owner.thread_key, owner.has_unread_message, '
+      'm.id AS message_id, m.apple_chat_guid AS origin_guid '
+      'FROM chats requested '
+      'JOIN chats owner ON owner.id = ${shownChatIdSql('requested.id')} '
+      'JOIN messages m ON m.guid = ? AND m.chat_id = owner.id '
+      'JOIN chats origin ON origin.guid = m.apple_chat_guid '
+      'WHERE requested.guid = ? AND requested.date_deleted_us IS NULL '
+      'AND owner.date_deleted_us IS NULL AND origin.date_deleted_us IS NULL '
+      'AND m.date_deleted_us IS NULL AND m.is_from_me = 0 '
+      'AND owner.id = ${shownChatIdSql('origin.id')}',
+      [messageGuid, chatGuid],
+    );
+    if (rows.isEmpty) return null;
+    final row = rows.single;
+    final unread = row['has_unread_message'] == 1;
+    if (requireUnread && !unread) return null;
+    final id = row['id'] as int;
+    final key = row['thread_key'] as String?;
+    final copies = await tx.select(
+      key == null || key.isEmpty
+          ? 'SELECT id, guid FROM chats WHERE id = ? ORDER BY id'
+          : 'SELECT id, guid FROM chats WHERE thread_key = ? ORDER BY id',
+      [key == null || key.isEmpty ? id : key],
+    );
+    final versions = <({int id, String guid, String generation})>[];
+    for (final copy in copies) {
+      final guid = copy['guid'] as String;
+      // Existing schema14 chats are seeded lazily; this grants no arrival token.
+      await tx.execute(
+        'INSERT OR IGNORE INTO unread_state_revisions (guid, generation) '
+        'VALUES (?, lower(hex(randomblob(16))))',
+        [guid],
+      );
+      final revision = await tx.select('SELECT generation FROM unread_state_revisions WHERE guid = ?', [guid]);
+      versions.add((id: copy['id'] as int, guid: guid, generation: revision.single['generation'] as String));
+    }
+    return NotificationReadSnapshot(
+      requestedChatGuid: chatGuid,
+      presentedMessageGuid: messageGuid,
+      messageId: row['message_id'] as int,
+      originGuid: row['origin_guid'] as String,
+      shownChatId: id,
+      shownChatGuid: row['guid'] as String,
+      unread: unread,
+      copies: List.unmodifiable(versions),
+    );
+  }
+
+  Future<String?> consumeNotificationRead(WriteTx tx, NotificationReadSnapshot snapshot) async {
+    final current = await snapshotNotificationRead(
+      tx,
+      snapshot.requestedChatGuid,
+      snapshot.presentedMessageGuid,
+      requireUnread: false,
+    );
+    if (current == null ||
+        current.shownChatId != snapshot.shownChatId ||
+        current.shownChatGuid != snapshot.shownChatGuid ||
+        current.messageId != snapshot.messageId ||
+        current.originGuid != snapshot.originGuid ||
+        current.copies.length != snapshot.copies.length) {
+      return null;
+    }
+    for (var i = 0; i < current.copies.length; i++) {
+      if (current.copies[i].id != snapshot.copies[i].id || current.copies[i].guid != snapshot.copies[i].guid) {
+        return null;
+      }
+    }
+    // A confirmed server read can reach the socket before its HTTP response.
+    // Acknowledge an already-read conversation without rewriting newer intent.
+    if (!current.unread) return current.shownChatGuid;
+    if (!const ListEquality().equals(current.copies, snapshot.copies)) return null;
+    await setUnread(tx, snapshot.copies.map((copy) => copy.id), false);
+    return current.shownChatGuid;
+  }
 
   /// Permanently retire authority that lost its filing in
   /// this write, before a later transaction can put the message back.

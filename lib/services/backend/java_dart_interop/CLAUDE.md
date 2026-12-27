@@ -43,3 +43,10 @@ Listens to `ReceiveIntent.receivedIntentStream` and routes by action:
 Minimal setup for the Android background isolate (used when the app is killed but a Firebase push arrives). Stores a callback handle to `SharedPreferences` and defines the `@pragma('vm:entry-point')` entry point that initializes HTTP overrides and calls `StartupTasks.initBackgroundIsolate()`.
 
 This is distinct from `GlobalIsolate` (see `lib/services/isolates/CLAUDE.md`) — it's the Android-specific background execution path, not the in-process Dart isolate used for DB operations.
+
+A natively validated exact active Mark-read presentation uses the persisted
+`NotificationReadSnapshot` contract rather than requiring a surviving live-arrival
+token. The real HTTP path receives only captured copy GUIDs. It must confirm
+before conditional consumption and mounted unread refresh. Unvalidated/legacy
+actions still require exact live-arrival authority; server failure remains retryable.
+`opening-started` begins the current startup presentation epoch in the main UI.

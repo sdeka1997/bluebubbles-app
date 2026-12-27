@@ -201,6 +201,23 @@ extension BuildContextThemeHelpers on BuildContext {
 }
 
 extension ColorSchemeHelpers on ColorScheme {
+  /// A pending unknown transport is a neutral loading surface, not the
+  /// received-message fill and not an invented iMessage/SMS classification.
+  ({Color fill, Color ink}) outgoingPalette(BuildContext context, String? service, {bool pending = false}) {
+    final kind = switch (service?.toUpperCase()) {
+      'IMESSAGE' => true,
+      'SMS' || 'RCS' => false,
+      _ => null,
+    };
+    if (kind != null) return (fill: bubble(context, kind), ink: onBubble(context, kind));
+    if (pending) return (fill: surfaceContainerHighest, ink: onSurfaceVariant);
+    final colors = context.theme.extension<BubbleColors>();
+    return (
+      fill: colors?.receivedBubbleColor ?? surfaceContainerHighest,
+      ink: colors?.onReceivedBubbleColor ?? onSurfaceVariant,
+    );
+  }
+
   Color get iMessageBubble =>
       HSLColor.fromColor(primary).colorfulness < HSLColor.fromColor(primaryContainer).colorfulness
           ? primary

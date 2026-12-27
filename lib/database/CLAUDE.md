@@ -83,3 +83,14 @@ non-deleted messages; it never imports messages/assets or changes their content,
 chronology, send/download state or deletion. The opaque versioned `storage_meta`
 checkpoint commits with each page, survives restart and uses compare-and-set to
 fence stale runners. No schema/table change is required.
+
+Schema15 adds metadata-only `unread_state_revisions` keyed by chat GUID. Chat
+insert/delete and actual unread/presence/thread-key transitions rotate random
+epochs in SQLite triggers across connections. Explicit same-bit read/unread
+intent and each accepted live arrival rotate epochs in ChatRepo as well.
+`NotificationReadSnapshot` captures the presented incoming identity, stored
+owner and exact copy membership under the write lock. After server confirmation,
+consumption compares that state; changed intent stays unread. An already-read
+owner is acknowledged without rewriting it. No historical live-arrival token is
+created. Messaging reset clears this metadata after deleting chats. A compatible
+recovery writer must maintain these epochs and schema14 shared attachments.

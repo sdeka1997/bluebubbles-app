@@ -108,6 +108,7 @@ class MethodCallHandler {
                 // DartWorker.initNewEngine), so this always reflects the main engine.
                 MainActivity.setDartReady(true, context)
                 result.success(null)
+                (context as? MainActivity)?.notifyOpeningStarted()
             }
             ReplyHandoff.EPOCH_METHOD -> result.success(ReplyHandoff.processEpoch)
             "composer-editor-snapshot" -> {
@@ -129,8 +130,9 @@ class MethodCallHandler {
                 result.success(listOf(saver, percent))
             }
             "opening-done" -> {
-                (context as? MainActivity)?.endOpening()
-                result.success(null)
+                val activity = context as? MainActivity
+                if (activity == null) result.success(null)
+                else activity.endOpening { result.success(null) }
             }
             UnifiedPushHandler.tag -> UnifiedPushHandler().handleMethodCall(call, result, context)
             FirebaseAuthHandler.tag -> FirebaseAuthHandler().handleMethodCall(call, result, context)

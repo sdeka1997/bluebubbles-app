@@ -56,6 +56,10 @@ class _ReplyBubbleState extends State<ReplyBubble> with ThemeHelpers {
     return bubbleColor;
   }
 
+  Color quotedBubbleColor() => message.isFromMe == true
+      ? context.theme.colorScheme.outgoingPalette(context, controller.service, pending: controller.isSending.value).fill
+      : getBubbleColor();
+
   @override
   Widget build(BuildContext context) {
     final chatGuid = widget.cvController.chat.guid;
@@ -105,6 +109,11 @@ class _ReplyBubbleState extends State<ReplyBubble> with ThemeHelpers {
       );
     }
 
+    return Obx(() => _buildIOS(context, hasBackground));
+  }
+
+  Widget _buildIOS(BuildContext context, bool hasBackground) {
+    final chatGuid = widget.cvController.chat.guid;
     final iOSContent = Padding(
       padding: const EdgeInsets.symmetric(horizontal: 10.0, vertical: 10.0),
       child: SizeTransition(
@@ -181,7 +190,7 @@ class _ReplyBubbleState extends State<ReplyBubble> with ThemeHelpers {
                                 : part.attachments.isEmpty
                                     ? Container(
                                         color: hasBackground
-                                            ? (message.isFromMe! ? context.theme.colorScheme.primary : getBubbleColor())
+                                            ? quotedBubbleColor()
                                                 .withValues(alpha: 0.4)
                                             : null,
                                         constraints: BoxConstraints(
@@ -193,9 +202,7 @@ class _ReplyBubbleState extends State<ReplyBubble> with ThemeHelpers {
                                           painter: TailPainter(
                                             isFromMe: message.isFromMe!,
                                             showTail: true,
-                                            color: message.isFromMe!
-                                                ? context.theme.colorScheme.primary
-                                                : getBubbleColor(),
+                                            color: quotedBubbleColor(),
                                           ),
                                           child: Padding(
                                             padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 15).add(
@@ -207,18 +214,14 @@ class _ReplyBubbleState extends State<ReplyBubble> with ThemeHelpers {
                                                   context,
                                                   part,
                                                   message,
-                                                  colorOverride: (message.isFromMe!
-                                                          ? context.theme.colorScheme.primary
-                                                          : getBubbleColor())
+                                                  colorOverride: quotedBubbleColor()
                                                       .themeLightenOrDarken(context, hasBackground ? 70 : 30),
                                                 ),
                                                 initialData: buildMessageSpans(
                                                   context,
                                                   part,
                                                   message,
-                                                  colorOverride: (message.isFromMe!
-                                                          ? context.theme.colorScheme.primary
-                                                          : getBubbleColor())
+                                                  colorOverride: quotedBubbleColor()
                                                       .themeLightenOrDarken(context, hasBackground ? 70 : 30),
                                                 ),
                                                 builder: (context, snapshot) {

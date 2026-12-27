@@ -9,7 +9,8 @@ import 'package:bluebubbles/utils/target_message_runtime.dart';
 /// JSON array: [{"guid":"<exact message UUID>","chat":"<exact Apple chat GUID>"}].
 /// Empty in ordinary builds. No network, UI creation, store opening or migration.
 class TargetMessageExport {
-  static const configured = String.fromEnvironment('BB_DIAGNOSTIC_TARGETS');
+  static const enabled = bool.fromEnvironment('BB_MESSAGE_DIAGNOSTICS');
+  static const configured = enabled ? String.fromEnvironment('BB_DIAGNOSTIC_TARGETS') : '';
   static Future<List<Map<String, Object?>>> capture(
     String config,
     DbReader db, {

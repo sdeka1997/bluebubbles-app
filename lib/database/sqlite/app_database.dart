@@ -390,6 +390,28 @@ const appleReadCutoffsTable = 'CREATE TABLE IF NOT EXISTS apple_read_cutoffs ('
     'chat_id INTEGER NOT NULL PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE, '
     'read_at_us INTEGER NOT NULL)';
 
+// Independent unread writes need a fence even when no live-arrival row exists.
+// Preserve tombstones so deleting/recreating a GUID cannot revive a snapshot.
+const unreadStateRevisionsTable =
+    'CREATE TABLE IF NOT EXISTS unread_state_revisions ('
+    'guid TEXT NOT NULL PRIMARY KEY, generation TEXT NOT NULL) WITHOUT ROWID';
+
+String _advanceUnreadState(String guid) =>
+    'INSERT INTO unread_state_revisions (guid, generation) VALUES ($guid, lower(hex(randomblob(16)))) '
+    'ON CONFLICT(guid) DO UPDATE SET generation = excluded.generation;';
+
+final unreadStateRevisionTriggers = [
+  'CREATE TRIGGER IF NOT EXISTS chats_unread_revision_insert AFTER INSERT ON chats BEGIN '
+      '${_advanceUnreadState('NEW.guid')} END',
+  'CREATE TRIGGER IF NOT EXISTS chats_unread_revision_delete AFTER DELETE ON chats BEGIN '
+      '${_advanceUnreadState('OLD.guid')} END',
+  'CREATE TRIGGER IF NOT EXISTS chats_unread_revision_update '
+      'AFTER UPDATE OF guid, has_unread_message, date_deleted_us, thread_key ON chats '
+      'WHEN OLD.guid IS NOT NEW.guid OR OLD.has_unread_message IS NOT NEW.has_unread_message '
+      'OR OLD.date_deleted_us IS NOT NEW.date_deleted_us OR OLD.thread_key IS NOT NEW.thread_key BEGIN '
+      '${_advanceUnreadState('OLD.guid')} ${_advanceUnreadState('NEW.guid')} END',
+];
+
 // An origin's revision changes in the same SQLite transaction as its cached
 // state, including writes from other isolates. Keep deleted origins' revisions
 // so a delete/recreate cannot make an old capture valid again. WITHOUT ROWID
@@ -658,7 +680,24 @@ class AppDatabase extends _$AppDatabase {
   AppDatabase.file(File file) : this(NativeDatabase.createInBackground(file));
 
   @override
-  int get schemaVersion => 14;
+  int get schemaVersion => 15;
+
+  Future<void> _upgradeUnreadStateRevisions() async {
+    await customStatement('BEGIN IMMEDIATE');
+    try {
+      for (final statement in [unreadStateRevisionsTable, ...unreadStateRevisionTriggers]) {
+        await customStatement(statement);
+      }
+      await customStatement('COMMIT');
+    } catch (_) {
+      try {
+        await customStatement('ROLLBACK');
+      } on SqliteException {
+        // A failed DDL statement may already have rolled back the migration.
+      }
+      rethrow;
+    }
+  }
 
   Future<void> _shareAttachments() async {
     await customStatement('BEGIN IMMEDIATE');
@@ -771,6 +810,7 @@ class AppDatabase extends _$AppDatabase {
         await customStatement(statement);
       }
       await _shareAttachments();
+      await _upgradeUnreadStateRevisions();
       await rebuildFts(customStatement);
     },
     onUpgrade: (m, from, to) async {
@@ -817,6 +857,7 @@ class AppDatabase extends _$AppDatabase {
         }
       }
       if (from < 14) await _shareAttachments();
+      if (from < 15) await _upgradeUnreadStateRevisions();
     },
     beforeOpen: (_) async {
       await customStatement('PRAGMA foreign_keys = ON');
