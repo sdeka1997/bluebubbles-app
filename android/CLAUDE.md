@@ -30,9 +30,10 @@ ignores orientation/resizability restrictions — including
 `SystemChrome.setPreferredOrientations` from Dart.
 
 ## Opening presentation
-Android's initial launch theme and `Opening` show the existing static vector
-logo on `opening_launch` blue. Android12+ uses the system's icon area; the app
-cover matches its288dp drawable bounds. There is no animated surface, rendering
+Android's initial launch theme and `Opening` show the existing full-color launcher foreground
+logo (speech bubble, blue highlight and small bubbles) on `opening_launch` blue. Android12+ uses the system's icon area; the app
+cover matches its288dp drawable bounds. The PNG foreground is reused directly; the themed monochrome launcher icon is
+not the startup artwork. There is no animated surface, rendering
 thread, duration or timer. MainActivity announces `opening-started`; Dart sends
 `opening-done` after usable content paints and native acknowledges removal.
 Automatic keyboard focus still waits for acknowledgment. Android13+ prefers

@@ -14,7 +14,7 @@ class Opening(private val activity: Activity, private val onGone: () -> Unit) {
         isClickable = true
         val logoSize = (288 * resources.displayMetrics.density).toInt()
         addView(ImageView(activity).apply {
-            setImageResource(R.drawable.ic_launcher_monochrome)
+            setImageResource(R.mipmap.ic_launcher_foreground)
             scaleType = ImageView.ScaleType.FIT_CENTER
         }, FrameLayout.LayoutParams(logoSize, logoSize, Gravity.CENTER))
     }

@@ -10,19 +10,19 @@ String _read(String path) => File(path).readAsStringSync();
 void main() {
   test('system and app-owned startup covers use the existing static logo', () {
     final opening = _read('$_kotlin/Opening.kt');
-    expect(opening, contains('R.drawable.ic_launcher_monochrome'));
+    expect(opening, contains('R.mipmap.ic_launcher_foreground'));
     expect(opening, contains('R.color.opening_launch'));
     expect(opening, isNot(contains('SurfaceView')));
     expect(opening, isNot(contains('HandlerThread')));
     for (final file in _res.listSync(recursive: true).whereType<File>()) {
       if (file.path.endsWith('/launch_background.xml')) {
-        expect(file.readAsStringSync(), contains('@drawable/ic_launcher_monochrome'));
+        expect(file.readAsStringSync(), contains('@mipmap/ic_launcher_foreground'));
         expect(file.readAsStringSync(), contains('@color/opening_launch'));
       }
     }
     for (final mode in ['values-v31', 'values-night-v31']) {
       final theme = _read('${_res.path}/$mode/styles.xml');
-      expect(theme, contains('@drawable/ic_launcher_monochrome'));
+      expect(theme, contains('@mipmap/ic_launcher_foreground'));
       expect(theme, contains('icon_preferred'));
     }
   });
