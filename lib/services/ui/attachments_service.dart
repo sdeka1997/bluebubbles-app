@@ -1,3 +1,4 @@
+import 'package:bluebubbles/utils/performance_diagnostics.dart';
 import 'dart:convert';
 
 import 'package:bluebubbles/database/models.dart';
@@ -59,7 +60,68 @@ class AttachmentsService extends GetxService {
     return File(pathName).existsSync() || _existingConvertedPath(attachment, pathName) != null;
   }
 
-  dynamic getContent(Attachment attachment, {String? path, bool? autoDownload, Function(PlatformFile)? onComplete}) {
+  /// Keeps immediate-result callers compatible. Async render loading should use
+  /// [getContentForRendering] so the last-resort directory walk yields to the UI.
+  dynamic getContent(Attachment attachment, {String? path, bool? autoDownload, Function(PlatformFile)? onComplete}) =>
+      _getContent(attachment, path: path, autoDownload: autoDownload, onComplete: onComplete);
+
+  /// Same result variants as [getContent], with a Future only when a missing
+  /// temporary attachment needs the directory fallback. Existing files and
+  /// active transfers remain immediate; callers must handle the Future branch.
+  dynamic getContentForRendering(
+    Attachment attachment, {
+    String? path,
+    bool? autoDownload,
+    Function(PlatformFile)? onComplete,
+  }) {
+    final trace = PerformanceDiagnostics.instance.begin(PerformanceOperation.attachmentLookup);
+    try {
+      final content = _getContent(
+        attachment,
+        path: path,
+        autoDownload: autoDownload,
+        onComplete: onComplete,
+        searchDirectories: false,
+      );
+      if (!kIsWeb && content is Attachment && (attachment.guid?.startsWith('temp') ?? false)) {
+        return _findTemporaryAttachment(attachment).then((file) => file ?? content).whenComplete(() => trace.finish());
+      }
+      trace.finish();
+      return content;
+    } catch (_) {
+      trace.finish(outcome: 1);
+      rethrow;
+    }
+  }
+
+  Future<PlatformFile?> _findTemporaryAttachment(Attachment attachment) async {
+    final fileName = attachment.transferName;
+    final expectedBytes = attachment.totalBytes;
+    if (fileName == null) return null;
+    try {
+      final root = Directory(FilesystemSvc.attachmentsPath);
+      if (await root.exists()) {
+        await for (final entry in root.list()) {
+          if (entry is! Directory) continue;
+          final candidate = File("${entry.path}/$fileName");
+          if (await candidate.exists() && (expectedBytes == null || await candidate.length() == expectedBytes)) {
+            return PlatformFile(name: fileName, path: candidate.path, size: expectedBytes ?? 0);
+          }
+        }
+      }
+    } catch (_) {
+      // Match the immediate resolver's missing/inaccessible-file behavior.
+    }
+    return null;
+  }
+
+  dynamic _getContent(
+    Attachment attachment, {
+    String? path,
+    bool? autoDownload,
+    Function(PlatformFile)? onComplete,
+    bool searchDirectories = true,
+  }) {
     if (attachment.guid?.startsWith("temp") ?? false) {
       final sendProgress = OutgoingMsgHandler.attachmentProgress.firstWhereOrNull((e) => e.guid == attachment.guid);
       if (sendProgress != null) {
@@ -111,6 +173,7 @@ class AttachmentsService extends GetxService {
 
           // Last resort: search for file by name in attachment directories
           // This is less precise but handles edge cases
+          if (!searchDirectories) return attachment;
           try {
             final attachmentsDir = Directory(FilesystemSvc.attachmentsPath);
             if (attachmentsDir.existsSync()) {

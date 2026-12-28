@@ -72,6 +72,23 @@ class ChatState {
   /// Updated when contact data changes — drives subtitle and avatar recomputes.
   final RxList<HandleState> participants = <HandleState>[].obs;
   final List<Worker> _participantWorkers = [];
+  bool _disposeRequested = false;
+  bool _disposed = false;
+  int _viewLeases = 0;
+
+  /// A displayed scope may outlive its entry in the chat list during a reset.
+  /// The final scope release ends its participant workers once the map retires it.
+  VoidCallback retainForView() {
+    if (_disposed) throw StateError('Cannot retain a disposed ChatState');
+    _viewLeases++;
+    var released = false;
+    return () {
+      if (released) return;
+      released = true;
+      _viewLeases--;
+      _finishDisposal();
+    };
+  }
 
   /// Fake name generated once at construction. Reused on every redact toggle
   /// so the displayed name stays consistent for the lifetime of this state.
@@ -128,6 +145,7 @@ class ChatState {
     for (final hs in participants) {
       _participantWorkers.add(
         ever(hs.displayName, (_) {
+          if (_disposed) return;
           updateChatCreatorSubtitleInternal(_computeCreatorSubtitle());
           updateTitleInternal(_computeTitle());
         }),
@@ -151,8 +169,9 @@ class ChatState {
   /// once the store answers; until then it shows the chat's own name. Kept
   /// back while contact info is redacted.
   Future<void> _refreshThreadName(Chat source) async {
-    if (kIsWeb) return;
+    if (kIsWeb || _disposed) return;
     final name = await MessagingStore.current.threadNameOf(source);
+    if (_disposed) return;
     if (SettingsSvc.settings.redactedMode.value && SettingsSvc.settings.hideContactInfo.value) return;
     updateDisplayNameInternal(name);
     updateTitleInternal(_computeTitle());
@@ -374,6 +393,7 @@ class ChatState {
   /// then recompute subtitle. Pass [handles] when calling from [updateFromChat] so
   /// the fresh DB handles are used instead of the potentially stale cached [ToMany].
   void _updateParticipantsInternal([List<Handle>? handles]) {
+    if (_disposed) return;
     final newHandles = Chat.peopleIn(handles ?? chat.handles);
 
     // Skip the RxList rebuild when the participant set is unchanged — clearing
@@ -398,7 +418,10 @@ class ChatState {
       ..addAll(newHandles.map((h) => HandleSvc.getOrCreateHandleState(h)));
     for (final hs in participants) {
       _participantWorkers.add(
-        ever(hs.displayName, (_) => updateChatCreatorSubtitleInternal(_computeCreatorSubtitle())),
+        ever(hs.displayName, (_) {
+          if (_disposed) return;
+          updateChatCreatorSubtitleInternal(_computeCreatorSubtitle());
+        }),
       );
     }
     updateChatCreatorSubtitleInternal(_computeCreatorSubtitle());
@@ -406,6 +429,13 @@ class ChatState {
 
   /// Release [ever()] workers for participants. Call when this [ChatState] is no longer needed.
   void dispose() {
+    _disposeRequested = true;
+    _finishDisposal();
+  }
+
+  void _finishDisposal() {
+    if (!_disposeRequested || _disposed || _viewLeases != 0) return;
+    _disposed = true;
     for (final w in _participantWorkers) {
       w.dispose();
     }
@@ -445,6 +475,7 @@ class ChatState {
 
   /// Update the state from a chat object (useful when chat is updated from DB)
   void updateFromChat(Chat updatedChat, {bool updateUnread = true}) {
+    if (_disposed) return;
     // Update observables using internal methods
     updateIsPinnedInternal(updatedChat.isPinned ?? false);
     updatePinIndexInternal(updatedChat.pinIndex);
@@ -649,4 +680,3 @@ class ChatState {
     updateShouldHideAttachmentsInternal(false);
   }
 }
-

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:bluebubbles/services/backend/lifecycle/performance_monitor.dart';
 import 'dart:io';
 
 import 'package:bluebubbles/utils/startup_timeline.dart';
@@ -187,6 +188,10 @@ class StartupTasks {
     debugPrint("Initializing startup services...");
     StartupTimeline.start();
     await _initCoreServices(headless: false);
+    if (!isBubble) {
+      PerformanceMonitor.instance.start(logsDirectory: FilesystemSvc.logsPath,
+        version: '${FilesystemSvc.packageInfo.version}+${FilesystemSvc.packageInfo.buildNumber}');
+    }
 
     final startupInteropReady = _preRegisterInteropServices(
       headless: false,

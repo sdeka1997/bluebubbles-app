@@ -1,3 +1,4 @@
+import 'package:bluebubbles/utils/performance_diagnostics.dart';
 import 'dart:async';
 
 import 'package:audio_waveforms/audio_waveforms.dart';
@@ -13,6 +14,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_keyboard_visibility/flutter_keyboard_visibility.dart';
 import 'package:get/get.dart';
+import 'package:get_it/get_it.dart';
 import 'package:google_mlkit_entity_extraction/google_mlkit_entity_extraction.dart';
 import 'package:scroll_to_index/scroll_to_index.dart';
 import 'package:bluebubbles/services/ui/chat/send_data.dart';
@@ -395,10 +397,7 @@ class ConversationViewController extends StatefulController with GetSingleTicker
     for (Player a in audioPlayersDesktop.values) {
       a.dispose();
     }
-    for (VideoController a in videoPlayers.values) {
-      a.player.pause();
-      a.player.dispose();
-    }
+    disposeVideoPlayers();
     scrollController.dispose();
     emojiScrollController.dispose();
     focusNode.dispose();
@@ -417,6 +416,13 @@ class ConversationViewController extends StatefulController with GetSingleTicker
   void invalidateVideoPlayer(String attachmentGuid) {
     final controller = videoPlayers.remove(attachmentGuid);
     if (controller == null) return;
+    _releaseVideoPlayer(controller);
+  }
+
+  void _releaseVideoPlayer(VideoController controller) {
+    if (GetIt.I.isRegistered<EventDispatcher>()) {
+      EventDispatcherSvc.emit(kVideoPlayersEvictedEvent, controller);
+    }
     controller.player.pause();
     controller.player.dispose();
   }
@@ -427,13 +433,12 @@ class ConversationViewController extends StatefulController with GetSingleTicker
   /// `VideoPlayer` widget still holding one of these listens for the
   /// `video-players-evicted` event and falls back to its thumbnail.
   int disposeVideoPlayers() {
-    final released = videoPlayers.length;
-    for (final controller in videoPlayers.values) {
-      controller.player.pause();
-      controller.player.dispose();
-    }
+    final controllers = videoPlayers.values.toSet().toList();
     videoPlayers.clear();
-    return released;
+    for (final controller in controllers) {
+      _releaseVideoPlayer(controller);
+    }
+    return controllers.length;
   }
 
   Future<void> scrollToBottom() async {
@@ -451,7 +456,9 @@ class ConversationViewController extends StatefulController with GetSingleTicker
   }
 
   Future<void> send(SendData data) async {
-    await sendFunc?.call(data);
+    await PerformanceDiagnostics.instance.measure(PerformanceOperation.sendAdmission, () async {
+      await sendFunc?.call(data);
+    });
   }
 
   bool isSelected(String guid) {

@@ -38,6 +38,52 @@ class _SuspendedListing implements Directory {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+// Hold only deletion of a real attempt directory, after the receive deadline fires.
+// This lets the test observe timeout and cleanup as separate lifecycle boundaries.
+class _SuspendedDeleteDirectory implements Directory {
+  _SuspendedDeleteDirectory(this.directory, this.entered, this.release);
+
+  final Directory directory;
+  final Completer<void> entered;
+  final Completer<void> release;
+
+  @override
+  String get path => directory.path;
+
+  @override
+  Future<bool> exists() => directory.exists();
+
+  @override
+  Future<Directory> create({bool recursive = false}) async {
+    await directory.create(recursive: recursive);
+    return this;
+  }
+
+  @override
+  Future<Directory> createTemp([String? prefix]) async =>
+      _SuspendedDeleteDirectory(await directory.createTemp(prefix), entered, release);
+
+  @override
+  Stream<FileSystemEntity> list({bool recursive = false, bool followLinks = true}) =>
+      directory.list(recursive: recursive, followLinks: followLinks);
+
+  @override
+  Future<Directory> delete({bool recursive = false}) async {
+    if (!entered.isCompleted) entered.complete();
+    await release.future;
+    await directory.delete(recursive: recursive);
+    return this;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+// Host I/O and cleanup use a test watchdog distinct from the real receive deadline.
+// A short wall-clock wait races host scheduling under the full suite; the service
+// must still enforce the 350ms/600ms network deadlines supplied by each test.
+const _integrationWatchdog = Duration(seconds: 30);
+
 void main() {
   late Directory root;
   late _TestFilesystem filesystem;
@@ -115,7 +161,7 @@ void main() {
     late String handedOffPath;
     final oldFile = File('${temp.path}/BubbleBeam-update-old.apk');
     try {
-      await listing.entered.future.timeout(const Duration(seconds: 2));
+      await listing.entered.future.timeout(_integrationWatchdog);
       filesystem.tempOverride = null;
       await attempt(
         installer: (path) async {
@@ -164,9 +210,24 @@ void main() {
   });
 
   test('a body stalled after bytes clears progress and can be retried from scratch', () async {
+    final temp = await filesystem.appTemp.create();
+    final unrelated = await File('${temp.path}/unrelated.png').writeAsBytes([42]);
+    final cleanupEntered = Completer<void>();
+    final cleanupRelease = Completer<void>();
+    addTearDown(() {
+      if (!cleanupRelease.isCompleted) cleanupRelease.complete();
+    });
+    filesystem.tempOverride = _SuspendedDeleteDirectory(temp, cleanupEntered, cleanupRelease);
     final bytesObserved = Completer<void>();
+    final overlappingTap = Completer<void>();
+    late List<FileSystemEntity> inFlightFiles;
     final progress = settings.updateProgress.listen((value) {
-      if (value == 0.25 && !bytesObserved.isCompleted) bytesObserved.complete();
+      if (value != 0.25 || bytesObserved.isCompleted) return;
+      // The synchronous progress callback runs while the first attempt owns the transfer.
+      // A later continuation or directory listing could resume after its deadline instead.
+      inFlightFiles = temp.listSync(recursive: true).whereType<File>().toList();
+      bytesObserved.complete();
+      overlappingTap.complete(attempt());
     });
     addTearDown(progress.cancel);
     int requests = 0;
@@ -186,31 +247,30 @@ void main() {
       await response.close();
     });
 
-    final temp = await filesystem.appTemp.create();
-    final unrelated = await File('${temp.path}/unrelated.png').writeAsBytes([42]);
     final stalled = attempt();
-    late final List<FileSystemEntity> inFlightFiles;
     try {
-      await bytesObserved.future.timeout(const Duration(seconds: 2));
-      inFlightFiles = await temp.list(recursive: true).where((entity) => entity is File).toList();
-      await attempt(); // Ignore an overlapping tap while the first attempt owns the transfer.
+      await bytesObserved.future;
+      await overlappingTap.future;
       expect(requests, 1);
-      await stalled.timeout(
-        const Duration(seconds: 2),
-        onTimeout: () {
-          fail('The stalled Android download still holds progress at ${settings.updateProgress.value}');
-        },
-      );
+      await cleanupEntered.future;
+      // The real receive timeout has fired. Pending file cleanup still owns the attempt.
+      expect(settings.updateProgress.value, 0.25);
+      expect(installedPaths, isEmpty);
+      expect(inFlightFiles.where((entity) => entity.path != unrelated.path).single.path, endsWith('.apk.part'));
+      expect(await temp.list(recursive: true).where((entity) => entity is File).length, 2);
+      await attempt();
+      expect(requests, 1);
+      cleanupRelease.complete();
+      await stalled;
     } finally {
-      if (settings.updateProgress.value != null) {
-        await server.close(force: true);
-        await stalled;
-      }
+      if (!cleanupRelease.isCompleted) cleanupRelease.complete();
+      if (settings.updateProgress.value != null) await server.close(force: true);
+      await stalled;
+      filesystem.tempOverride = null;
     }
     expect(settings.updateProgress.value, isNull);
     expect(settings.updateFailed.value, isTrue);
     expect(installedPaths, isEmpty);
-    expect(inFlightFiles.where((entity) => entity.path != unrelated.path).single.path, endsWith('.apk.part'));
     expect(await temp.list(recursive: true).map((entity) => entity.path).toList(), [unrelated.path]);
     expect(await unrelated.readAsBytes(), [42]);
 
@@ -222,15 +282,15 @@ void main() {
       [2, 3, 4, 5],
     ]);
     expect(installedPaths.single, endsWith('.apk'));
-  });
+  }, timeout: const Timeout(_integrationWatchdog));
 
   test('a server that accepts the request but sends no headers times out', () async {
     final requestReceived = Completer<void>();
     server.listen((_) => requestReceived.complete());
     final stalled = attempt();
     try {
-      await requestReceived.future.timeout(const Duration(seconds: 2));
-      await stalled.timeout(const Duration(seconds: 2));
+      await requestReceived.future.timeout(_integrationWatchdog);
+      await stalled.timeout(_integrationWatchdog);
     } finally {
       await server.close(force: true);
       await stalled;
@@ -250,9 +310,9 @@ void main() {
       headersSent.complete(socket);
     });
     final stalled = attempt();
-    final socket = await headersSent.future.timeout(const Duration(seconds: 2));
+    final socket = await headersSent.future.timeout(_integrationWatchdog);
     try {
-      await stalled.timeout(const Duration(seconds: 2));
+      await stalled.timeout(_integrationWatchdog);
     } finally {
       socket.destroy();
       await stalled;

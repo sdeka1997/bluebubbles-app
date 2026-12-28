@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:bluebubbles/app/layouts/conversation_list/pages/conversation_list.dart';
 import 'package:bluebubbles/app/wrappers/stateful_boilerplate.dart';
 import 'package:bluebubbles/app/wrappers/theme_switcher.dart';
@@ -17,6 +19,8 @@ class ConversationListFAB extends CustomStateful<ConversationListController> {
 }
 
 class _ConversationListFABState extends CustomState<ConversationListFAB, void, ConversationListController> {
+  StreamSubscription? _navigationSubscription;
+
   // Cache these values to prevent rebuild on every scroll event
   double _lastScrollOffset = 0;
   ScrollDirection _lastScrollDirection = ScrollDirection.idle;
@@ -25,10 +29,13 @@ class _ConversationListFABState extends CustomState<ConversationListFAB, void, C
   void initState() {
     super.initState();
 
+    // This child borrows the conversation list controller.
+    forceDelete = false;
+
     // Optimize scroll listener to reduce setState calls
     controller.materialScrollController.addListener(_handleScroll);
 
-    NavigationSvc.listener.stream.listen((event) {
+    _navigationSubscription = NavigationSvc.listener.stream.listen((event) {
       if (!mounted) return;
       if (NavigationSvc.isAvatarOnly(context) && controller.showMaterialFABText) {
         setState(() {
@@ -67,6 +74,7 @@ class _ConversationListFABState extends CustomState<ConversationListFAB, void, C
 
   @override
   void dispose() {
+    _navigationSubscription?.cancel();
     controller.materialScrollController.removeListener(_handleScroll);
     super.dispose();
   }
@@ -89,6 +97,7 @@ class _ConversationListFABState extends CustomState<ConversationListFAB, void, C
             duration: const Duration(milliseconds: 300),
             curve: Curves.easeOut,
           );
+          if (!mounted) return;
           setState(() {
             controller.showMaterialFABText = true;
           });

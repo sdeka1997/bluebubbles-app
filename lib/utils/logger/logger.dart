@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:bluebubbles/services/backend/lifecycle/performance_monitor.dart';
 import 'package:bluebubbles/utils/target_message_capture.dart';
 import 'package:bluebubbles/database/store/messaging_store.dart';
 import 'package:bluebubbles/utils/target_message_export.dart';
@@ -238,7 +239,9 @@ class BaseLogger {
       final List<FileSystemEntity> files = logDir.listSync();
       final List<FileSystemEntity> logFiles = files.where((file) => file.path.endsWith(".log")).toList();
 
-      if (logFiles.isEmpty) {
+      final performance = await PerformanceMonitor.instance.snapshot();
+      checkEpoch();
+      if (logFiles.isEmpty && !performance.keys.any((name) => name.endsWith('.jsonl'))) {
         throw Exception("No log files found to compress");
       }
 
@@ -249,6 +252,9 @@ class BaseLogger {
       for (final logPath in logPaths) {
         await encoder.addFile(File(logPath));
         checkEpoch();
+      }
+      for (final entry in performance.entries) {
+        encoder.addArchiveFile(ArchiveFile('performance/${entry.key}', entry.value.length, entry.value));
       }
       final diagnostics = utf8.encode(ComposerDiagnostics.instance.exportJson());
       encoder.addArchiveFile(ArchiveFile('composer-diagnostics-v2.json', diagnostics.length, diagnostics));
@@ -429,6 +435,7 @@ class BaseLogger {
 
   void clearLogs() {
     _clearEpoch++;
+    unawaited(PerformanceMonitor.instance.clear());
     TargetMessageCapture.clear();
     ComposerDiagnostics.instance.clear();
     ComposerEditorDiagnostics.instance.clear();

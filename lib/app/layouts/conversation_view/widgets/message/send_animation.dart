@@ -1,5 +1,7 @@
+import 'dart:async';
+
 import 'package:async_task/async_task_extension.dart';
-import 'package:audio_waveforms/audio_waveforms.dart';
+import 'package:bluebubbles/helpers/backend/short_sound.dart';
 import 'package:bluebubbles/app/components/custom_text_editing_controllers.dart';
 import 'package:bluebubbles/app/wrappers/stateful_boilerplate.dart';
 import 'package:bluebubbles/helpers/helpers.dart';
@@ -99,13 +101,10 @@ class _SendAnimationState extends CustomState<SendAnimation, SendData, Conversat
             .firstWhere((completed) => completed)
             .then((_) async => Future.delayed(const Duration(milliseconds: 450), () async => await player.dispose()));
       } else {
-        PlayerController controller = PlayerController();
-        controller
-            .preparePlayer(
-              path: SettingsSvc.settings.sendSoundPath.value!,
-              volume: SettingsSvc.settings.soundVolume.value / 100,
-            )
-            .then((_) => controller.startPlayer());
+        unawaited(playShortSound(
+          path: SettingsSvc.settings.sendSoundPath.value!,
+          volume: SettingsSvc.settings.soundVolume.value / 100,
+        ));
       }
     }
 

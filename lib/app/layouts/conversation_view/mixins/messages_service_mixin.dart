@@ -2,7 +2,6 @@ import 'package:bluebubbles/app/state/message_state.dart';
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/helpers/types/constants.dart';
 import 'package:bluebubbles/services/services.dart';
-import 'package:bluebubbles/utils/logger/logger.dart';
 import 'package:flutter/material.dart';
 
 /// Mixin for initializing and managing MessagesService with proper message controllers and states.
@@ -48,36 +47,25 @@ mixin MessagesServiceMixin<T extends StatefulWidget> on State<T> {
     void Function(Message)? onDeletedMessage,
     void Function(String)? onJumpToMessage,
     List<Message>? messagesRef,
+    List<Message> Function()? messagesProvider,
+    void Function()? onRecoveryChanged,
   }) {
     // Use custom service or get/create singleton
     _messageService = customService != null ? registerMessagesSvc(customService) : ensureMessagesSvc(chat.guid);
 
-    // Take ownership: if another view for this chat is still mounted (duplicate
-    // ConversationView), its dispose must leave the service alone from now on.
-    _messageService!.owner = this;
-
-    // Only initialize handlers if this is NOT a customService
-    // CustomService is already initialized by the caller, don't reinitialize
-    // to avoid triggering Get.reload() which deletes and recreates the service
-    if (customService == null) {
-      _messageService!.init(
+    final service = _messageService!;
+    service.attachView(this, () {
+      service.init(
         chat,
         onNewMessage ?? (_) {},
         onUpdatedMessage ?? (_, {String? oldGuid}) {},
         onDeletedMessage ?? (_) {},
         onJumpToMessage ?? (_) {},
-        messagesRef ?? messages,
+        messagesProvider?.call() ?? messagesRef ?? messages,
       );
-    } else {
-      // For customService, just update the handlers without reinitializing,
-      // but always ensure chat is set (may not be if caller skipped init).
-      _messageService!.chat = chat;
-      _messageService!.updateFunc = onUpdatedMessage ?? (_, {String? oldGuid}) {};
-      _messageService!.removeFunc = onDeletedMessage ?? (_) {};
-      _messageService!.newFunc = onNewMessage ?? (_) {};
-      _messageService!.jumpToMessage = onJumpToMessage ?? (_) {};
-      _messageService!.messagesRef = messagesRef ?? messages;
-    }
+      service.recoveryChanged = onRecoveryChanged;
+      _createControllers(service.struct.messages, cvController);
+    });
 
     // Add messages to struct (required for MessageState creation)
     final messagesToAdd =
@@ -168,27 +156,11 @@ mixin MessagesServiceMixin<T extends StatefulWidget> on State<T> {
     _createControllers(messages, cvController);
   }
 
-  /// Dispose the messages service and clean up resources.
-  ///
-  /// Set [onlyDetach] to true to clear the mixin's local reference without
-  /// calling [MessagesService.close]. Use this when the service is being
-  /// "transferred" to another widget (e.g. a customService passed from
-  /// ChatCreator to ConversationView) so the service stays alive in GetX's
-  /// registry and [prepMessage] can still reach it via [addNewMessage].
+  /// Release this view's callback binding. Borrowed composer previews detach
+  /// across a handoff gap; a final owning view requests close after all other
+  /// mounted borrowers finish. A predecessor is restored when a newer view pops.
   void disposeMessagesService({bool force = false, bool onlyDetach = false}) {
-    if (!onlyDetach) {
-      if (_messageService != null && _messageService!.owner != null && _messageService!.owner != this) {
-        // A newer view for the same chat took ownership (duplicate ConversationView,
-        // e.g. via notification tap) — deleting the shared tagged service here would
-        // crash the successor's MessageHolders with "not registered".
-        Logger.debug('Skipping MessagesService close for ${_messageService!.tag} — owned by a newer view',
-            tag: 'MessagesServiceMixin');
-      } else {
-        _messageService?.close(force: force);
-        if (_messageService?.owner == this) _messageService?.owner = null;
-      }
-    }
-
+    _messageService?.detachView(this, force: force, onlyDetach: onlyDetach);
     _messageService = null;
   }
 }

@@ -180,6 +180,7 @@ class _ContentArea extends StatelessWidget {
           child: ChatStateScope(
             chatState: ChatsSvc.getOrCreateChatState(activeCVC.chat),
             child: MessagesView(
+              keepServiceForTransfer: true,
               customService: controller.messagesService,
               controller: activeCVC,
             ),

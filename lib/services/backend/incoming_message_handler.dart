@@ -3,7 +3,7 @@ import 'package:bluebubbles/services/backend/accepted_message.dart';
 import 'dart:collection';
 import 'dart:io';
 
-import 'package:audio_waveforms/audio_waveforms.dart';
+import 'package:bluebubbles/helpers/backend/short_sound.dart';
 import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/database/store/messaging_store.dart';
 import 'package:bluebubbles/env.dart';
@@ -966,17 +966,10 @@ class IncomingMessageHandler {
       await player.setVolume(SettingsSvc.settings.soundVolume.value.toDouble());
       await player.open(Media(SettingsSvc.settings.receiveSoundPath.value!));
     } else if (!kIsWeb) {
-      final controller = PlayerController();
-      await controller.preparePlayer(
+      unawaited(playShortSound(
         path: SettingsSvc.settings.receiveSoundPath.value!,
         volume: SettingsSvc.settings.soundVolume.value / 100,
-      );
-      await controller.startPlayer();
-      // Dispose the controller once playback finishes to avoid leaking native
-      // audio resources.  Uses onCompletion (Stream<void>) rather than
-      // onPlayerStateChanged so we don't need to reference PlayerState, which
-      // is defined in both audio_waveforms and media_kit.
-      unawaited(controller.onCompletion.first.whenComplete(controller.dispose).catchError((Object _) {}));
+      ));
     }
   }
 }

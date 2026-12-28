@@ -11,9 +11,9 @@ import 'package:flutter/painting.dart';
 import 'package:get/get.dart';
 import 'package:get_it/get_it.dart';
 
-/// Event emitted (with the chat GUID as data) after [VideoPlayerCache] disposes
-/// a conversation's inline video players, so widgets holding one can fall back
-/// to their thumbnail instead of driving a disposed controller.
+/// Event emitted with the exact VideoController being released as data. A view
+/// holding that instance must detach before using another player. This covers
+/// per-attachment invalidation, cache purge and conversation shutdown alike.
 const String kVideoPlayersEvictedEvent = 'video-players-evicted';
 
 /// Keys in `Settings` that drive the automatic purges. The developer tools
@@ -122,9 +122,6 @@ class VideoPlayerCache extends ClearableCache {
       final released = controller.disposeVideoPlayers();
       if (released == 0) continue;
       Logger.debug('Released $released video player(s) for chat ${controller.chat.guid}', tag: 'CacheService');
-      if (GetIt.I.isRegistered<EventDispatcher>()) {
-        EventDispatcherSvc.emit(kVideoPlayersEvictedEvent, controller.chat.guid);
-      }
     }
   }
 

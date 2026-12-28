@@ -15,6 +15,8 @@ import 'package:bluebubbles/database/models.dart';
 import 'package:bluebubbles/services/services.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
+import 'package:bluebubbles/app/state/chat_state_scope.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
 import 'package:universal_html/html.dart' as html;
@@ -22,7 +24,29 @@ import 'package:universal_html/html.dart' as html;
 class ConversationTileController extends StatefulController {
   final RxBool shouldHighlight = false.obs;
   final RxBool shouldPartialHighlight = false.obs;
-  final ChatState chatState;
+  final Rx<ChatState> _chatState;
+  ChatState get chatState => _chatState.value;
+  Object? _stateBindingRequest;
+
+  void bindChatState(ChatState state) {
+    if (identical(_chatState.value, state)) return;
+    final request = _stateBindingRequest = Object();
+    void bind() {
+      if (isClosed ||
+          !identical(_stateBindingRequest, request) ||
+          !identical(ChatsSvc.getChatState(state.chat.guid), state)) {
+        return;
+      }
+      _chatState.value = state;
+    }
+
+    if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks) {
+      SchedulerBinding.instance.addPostFrameCallback((_) => bind());
+    } else {
+      bind();
+    }
+  }
+
   /// Not final, with [onSelect]: tiles reuse a controller registered under the
   /// chat's guid, so one created by another list (the iOS skin, or the main list
   /// before the chat was archived) must pick up the selecting list's handler and
@@ -38,12 +62,12 @@ class ConversationTileController extends StatefulController {
 
   ConversationTileController({
     Key? key,
-    required this.chatState,
+    required ChatState chatState,
     required this.listController,
     this.onSelect,
     this.inSelectMode = false,
     this.subtitle,
-  });
+  }) : _chatState = chatState.obs;
 
   void onTap(BuildContext context) {
     if ((inSelectMode || listController.selectedChats.isNotEmpty) && onSelect != null) {
@@ -105,18 +129,25 @@ class ConversationTile extends CustomStateful<ConversationTileController> {
     bool inSelectMode = false,
     Widget? subtitle,
   }) : super(
-            parentController: !inSelectMode && Get.isRegistered<ConversationTileController>(tag: chat.guid)
-                ? adoptSelectHandler(Get.find<ConversationTileController>(tag: chat.guid), onSelect, controller)
-                : Get.put(
-                    ConversationTileController(
-                      chatState: ChatsSvc.getOrCreateChatState(chat),
-                      listController: controller,
-                      onSelect: onSelect,
-                      inSelectMode: inSelectMode,
-                      subtitle: subtitle,
-                    ),
-                    tag: inSelectMode ? randomString(8) : chat.guid,
-                    permanent: kIsDesktop || kIsWeb));
+         parentController: !inSelectMode && Get.isRegistered<ConversationTileController>(tag: chat.guid)
+             ? adoptSelectHandler(
+                 Get.find<ConversationTileController>(tag: chat.guid),
+                 onSelect,
+                 controller,
+                 chatState: ChatsSvc.getOrCreateChatState(chat),
+               )
+             : Get.put(
+                 ConversationTileController(
+                   chatState: ChatsSvc.getOrCreateChatState(chat),
+                   listController: controller,
+                   onSelect: onSelect,
+                   inSelectMode: inSelectMode,
+                   subtitle: subtitle,
+                 ),
+                 tag: inSelectMode ? randomString(8) : chat.guid,
+                 permanent: kIsDesktop || kIsWeb,
+               ),
+       );
 
   /// Gives a reused controller this tile's selection handler and the list it
   /// selects into, so the highlight and tap-to-toggle read the same selection the
@@ -124,8 +155,10 @@ class ConversationTile extends CustomStateful<ConversationTileController> {
   static ConversationTileController adoptSelectHandler(
     ConversationTileController controller,
     Function(bool)? onSelect,
-    ConversationListController listController,
-  ) {
+    ConversationListController listController, {
+    ChatState? chatState,
+  }) {
+    if (chatState != null) controller.bindChatState(chatState);
     if (onSelect == null) return controller;
     controller.onSelect = onSelect;
     controller.listController = listController;
@@ -179,16 +212,15 @@ class _ConversationTileState extends CustomState<ConversationTile, void, Convers
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    return MouseRegion(
-      child: ThemeSwitcher(
-        iOSSkin: CupertinoConversationTile(
-          parentController: controller,
-        ),
-        materialSkin: MaterialConversationTile(
-          parentController: controller,
-        ),
-        samsungSkin: SamsungConversationTile(
-          parentController: controller,
+    return Obx(
+      () => ChatStateScope(
+        chatState: controller.chatState,
+        child: MouseRegion(
+          child: ThemeSwitcher(
+            iOSSkin: CupertinoConversationTile(parentController: controller),
+            materialSkin: MaterialConversationTile(parentController: controller),
+            samsungSkin: SamsungConversationTile(parentController: controller),
+          ),
         ),
       ),
     );
@@ -284,16 +316,15 @@ class _ChatSubtitleState extends CustomState<ChatSubtitle, void, ConversationTil
       final TextSpan subtitleSpan;
       if (hasDraft) {
         final draftBody = hasDraftText ? draftText : 'Attachment';
-        subtitleSpan = TextSpan(children: [
-          TextSpan(
-            text: 'Draft: ',
-            style: widget.style.copyWith(
-              color: context.theme.colorScheme.error,
-              fontStyle: FontStyle.normal,
+        subtitleSpan = TextSpan(
+          children: [
+            TextSpan(
+              text: 'Draft: ',
+              style: widget.style.copyWith(color: context.theme.colorScheme.error, fontStyle: FontStyle.normal),
             ),
-          ),
-          ...MessageHelper.buildEmojiText(draftBody, widget.style),
-        ]);
+            ...MessageHelper.buildEmojiText(draftBody, widget.style),
+          ],
+        );
       } else {
         // Previews the app writes ("1 Photo", "You loved …") are italic so they
         // don't read like typed text; the "You: " prefix stays upright.
@@ -419,7 +450,7 @@ class ChatLeadingState extends State<ChatLeading> with ThemeHelpers {
                 ),
             ],
           );
-        })
+        }),
       ],
     );
   }

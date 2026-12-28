@@ -62,3 +62,10 @@ view-local `noMoreMessages` network result. Background paging and the server
 exhaustion flag retain their own behavior. Unknown real-message transport gaps
 remain unknown. The held-response/reopen test verifies the label is present
 with cached bubbles and that completion does not move them.
+
+MessagesView claims its service before initial I/O and ignores completion after
+disposal or ownership transfer. Full/search views release ownership on disposal;
+inline composer previews explicitly use keepServiceForTransfer. Composer clients
+and transfer reservations supply the lifetime across that gap. Shared ready/read
+state is changed only by the current view owner. Restored views refresh after
+widget disposal safely, retaining the shared controller.

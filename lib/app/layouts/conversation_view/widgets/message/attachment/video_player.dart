@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/attachment/parts/media_corner_badge.dart';
 import 'package:bluebubbles/app/layouts/conversation_view/widgets/message/reply/reply_bubble.dart';
 import 'package:bluebubbles/app/layouts/fullscreen_media/conversation_fullscreen_holder.dart';
+import 'package:bluebubbles/app/layouts/fullscreen_media/video_widget_binding.dart';
 import 'package:bluebubbles/app/state/chat_state_scope.dart';
 import 'package:bluebubbles/app/wrappers/theme_switcher.dart';
 import 'package:bluebubbles/helpers/helpers.dart';
@@ -53,15 +54,18 @@ class VideoPlayer extends StatefulWidget {
   final bool isFromMe;
   final List<Attachment>? galleryAttachments;
 
-  const VideoPlayer(
-      {super.key,
-      required this.file,
-      required this.attachment,
-      required this.controller,
-      required this.isFromMe,
-      this.galleryAttachments});
+  const VideoPlayer({
+    super.key,
+    required this.file,
+    required this.attachment,
+    required this.controller,
+    required this.isFromMe,
+    this.createController,
+    this.galleryAttachments,
+  });
 
   final ConversationViewController? controller;
+  final VideoController Function()? createController;
 
   @override
   State<StatefulWidget> createState() => _VideoPlayerState();
@@ -94,8 +98,8 @@ class PlayPauseButton extends StatelessWidget {
             opacity: _hover.value
                 ? 1
                 : showPlayPauseOverlay.value && ReplyScope.maybeOf(context) == null
-                    ? 0.5
-                    : 0,
+                ? 0.5
+                : 0,
             duration: const Duration(milliseconds: 100),
             child: Material(
               color: Colors.transparent,
@@ -161,12 +165,13 @@ class PlayPauseButton extends StatelessWidget {
 }
 
 class MuteButton extends StatelessWidget {
-  const MuteButton(
-      {super.key,
-      required this.showPlayPauseOverlay,
-      required this.muted,
-      required this.controller,
-      required this.isFromMe});
+  const MuteButton({
+    super.key,
+    required this.showPlayPauseOverlay,
+    required this.muted,
+    required this.controller,
+    required this.isFromMe,
+  });
 
   final RxBool showPlayPauseOverlay;
   final RxBool muted;
@@ -176,46 +181,48 @@ class MuteButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Positioned(
-        bottom: 8,
-        right: (isFromMe) ? 15 : 8,
-        child: Obx(() {
-          return AnimatedOpacity(
-              opacity: showPlayPauseOverlay.value && ReplyScope.maybeOf(context) == null ? 1 : 0,
-              duration: const Duration(milliseconds: 250),
-              child: AbsorbPointer(
-                absorbing: !showPlayPauseOverlay.value,
-                child: Material(
-                  color: Colors.transparent,
-                  child: InkWell(
+      bottom: 8,
+      right: (isFromMe) ? 15 : 8,
+      child: Obx(() {
+        return AnimatedOpacity(
+          opacity: showPlayPauseOverlay.value && ReplyScope.maybeOf(context) == null ? 1 : 0,
+          duration: const Duration(milliseconds: 250),
+          child: AbsorbPointer(
+            absorbing: !showPlayPauseOverlay.value,
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                borderRadius: BorderRadius.circular(40),
+                onTap: () async {
+                  muted.value = !muted.value;
+                  await controller?.player.setVolume(muted.value ? 0.0 : 100.0);
+                },
+                child: Container(
+                  height: 30,
+                  width: 30,
+                  decoration: BoxDecoration(
+                    color: context.theme.colorScheme.surface.withValues(alpha: 0.5),
                     borderRadius: BorderRadius.circular(40),
-                    onTap: () async {
-                      muted.value = !muted.value;
-                      await controller?.player.setVolume(muted.value ? 0.0 : 100.0);
-                    },
-                    child: Container(
-                      height: 30,
-                      width: 30,
-                      decoration: BoxDecoration(
-                        color: context.theme.colorScheme.surface.withValues(alpha: 0.5),
-                        borderRadius: BorderRadius.circular(40),
-                      ),
-                      padding: const EdgeInsets.all(5),
-                      child: Icon(
-                        muted.value
-                            ? SettingsSvc.settings.skin.value == Skins.iOS
-                                ? CupertinoIcons.volume_mute
-                                : Icons.volume_mute
-                            : SettingsSvc.settings.skin.value == Skins.iOS
-                                ? CupertinoIcons.volume_up
-                                : Icons.volume_up,
-                        color: Colors.white,
-                        size: 15,
-                      ),
-                    ),
+                  ),
+                  padding: const EdgeInsets.all(5),
+                  child: Icon(
+                    muted.value
+                        ? SettingsSvc.settings.skin.value == Skins.iOS
+                              ? CupertinoIcons.volume_mute
+                              : Icons.volume_mute
+                        : SettingsSvc.settings.skin.value == Skins.iOS
+                        ? CupertinoIcons.volume_up
+                        : Icons.volume_up,
+                    color: Colors.white,
+                    size: 15,
                   ),
                 ),
-              ));
-        }));
+              ),
+            ),
+          ),
+        );
+      }),
+    );
   }
 }
 
@@ -228,8 +235,11 @@ class _VideoPlayerState extends State<VideoPlayer> with ThemeHelpers {
 
   ConversationViewController? get cvController => widget.controller;
 
-  bool hasListener = false;
+  VideoWidgetBinding? _videoBinding;
   VideoController? videoController;
+  VideoController? _pendingController;
+  Future<void>? _initialization;
+  Object? _initializationToken;
 
   final RxBool showPlayPauseOverlay = true.obs;
   final RxBool muted = SettingsSvc.settings.startVideosMuted.value.obs;
@@ -252,7 +262,7 @@ class _VideoPlayerState extends State<VideoPlayer> with ThemeHelpers {
     // backgrounded; drop back to the thumbnail rather than drive a dead player.
     _evictionSubscription = EventDispatcherSvc.stream.listen((event) {
       if (event.type != kVideoPlayersEvictedEvent) return;
-      if (cvController != null && event.data != cvController!.chat.guid) return;
+      if (!identical(event.data, videoController)) return;
       _onControllerEvicted();
     });
 
@@ -271,7 +281,7 @@ class _VideoPlayerState extends State<VideoPlayer> with ThemeHelpers {
       createListener(cachedController);
     } else if (kIsDesktop || kIsWeb) {
       // Desktop/web: eager init (no thumbnail support there)
-      initializeController();
+      unawaited(initializeController().catchError(_logInitializationError));
     }
     // Mobile with no cached controller: stay lazy, the thumbnail renders until the user taps play
 
@@ -289,6 +299,13 @@ class _VideoPlayerState extends State<VideoPlayer> with ThemeHelpers {
 
   @override
   void dispose() {
+    _initializationToken = null;
+    final pending = _pendingController;
+    _pendingController = null;
+    if (pending != null) unawaited(pending.player.dispose());
+    if (cvController == null) unawaited(videoController?.player.dispose() ?? Future<void>.value());
+    _videoBinding?.dispose();
+    _videoBinding = null;
     _evictionSubscription?.cancel();
     super.dispose();
   }
@@ -299,18 +316,23 @@ class _VideoPlayerState extends State<VideoPlayer> with ThemeHelpers {
   void _onControllerEvicted() {
     if (videoController == null) return;
     videoController = null;
-    hasListener = false;
+    _videoBinding?.dispose();
+    _videoBinding = null;
     firstFrameReady.value = false;
     showPlayPauseOverlay.value = true;
     if (!mounted) return;
     setState(() {});
-    if (kIsDesktop || kIsWeb) initializeController();
+    if (kIsDesktop || kIsWeb) unawaited(initializeController().catchError(_logInitializationError));
   }
 
   Future<void> _playInline() async {
     await initializeController();
-    await videoController?.player.setVolume(muted.value ? 0.0 : 100.0);
-    await videoController?.player.play();
+    final current = videoController;
+    if (!mounted || current == null) return;
+    await current.player.setVolume(muted.value ? 0.0 : 100.0);
+    if (!mounted || !identical(current, videoController)) return;
+    await current.player.play();
+    if (!mounted || !identical(current, videoController)) return;
     showPlayPauseOverlay.value = false;
   }
 
@@ -332,34 +354,63 @@ class _VideoPlayerState extends State<VideoPlayer> with ThemeHelpers {
     } catch (_) {}
   }
 
-  Future<void> initializeController() async {
-    // Don't initialize if we already have a controller
-    if (videoController != null) return;
+  void _logInitializationError(Object error, StackTrace stack) {
+    Logger.error('VideoPlayer initialization failed', error: error, trace: stack);
+  }
 
-    late final Media media;
-    if (widget.file.path == null) {
-      final blob = html.Blob([widget.file.bytes]);
-      final url = html.Url.createObjectUrlFromBlob(blob);
-      media = Media(url);
-    } else {
-      media = Media(widget.file.path!);
-    }
+  Future<void> initializeController() {
+    if (!mounted || videoController != null) return Future<void>.value();
+    if (_initialization != null) return _initialization!;
+    final token = _initializationToken = Object();
+    return _initialization = Future<void>.microtask(() => _initializeController(token));
+  }
 
-    final player = Player();
-    videoController = VideoController(player);
-    await videoController!.player.setPlaylistMode(PlaylistMode.none);
-    await videoController!.player.open(media, play: false);
-    await _configureAndroidVideoColorPipeline(videoController!.player);
-    await videoController!.player.setVolume(muted.value ? 0 : 100);
-    createListener(videoController!);
+  bool _isInitializing(Object token) =>
+      mounted && identical(_initializationToken, token) && !(cvController?.isClosed ?? false);
 
-    // Cache the controller for reuse
-    if (cvController != null) {
-      cvController!.videoPlayers[attachment.guid!] = videoController!;
-    }
+  Future<void> _initializeController(Object token) async {
+    VideoController? created;
+    try {
+      if (!_isInitializing(token)) return;
+      final controller = created = widget.createController?.call() ?? VideoController(Player());
+      _pendingController = controller;
+      late final Media media;
+      if (widget.file.path == null) {
+        final blob = html.Blob([widget.file.bytes]);
+        media = Media(html.Url.createObjectUrlFromBlob(blob));
+      } else {
+        media = Media(widget.file.path!);
+      }
+      await controller.player.setPlaylistMode(PlaylistMode.none);
+      if (!_isInitializing(token)) return;
+      await controller.player.open(media, play: false);
+      if (!_isInitializing(token)) return;
+      await _configureAndroidVideoColorPipeline(controller.player);
+      if (!_isInitializing(token)) return;
+      await controller.player.setVolume(muted.value ? 0 : 100);
+      if (!_isInitializing(token)) return;
 
-    if (mounted) {
+      // Another live view may have initialized this attachment while we awaited.
+      final cached = cvController?.videoPlayers[attachment.guid];
+      final accepted = cached ?? controller;
+      if (cached == null) {
+        cvController?.videoPlayers[attachment.guid!] = controller;
+        _pendingController = null; // ownership transfers to cache or this widget
+      }
+      videoController = accepted;
+      createListener(accepted);
       setState(() {});
+    } catch (_) {
+      if (_isInitializing(token)) rethrow;
+    } finally {
+      if (created != null && identical(_pendingController, created)) {
+        _pendingController = null;
+        await created.player.dispose();
+      }
+      if (identical(_initializationToken, token)) {
+        _initializationToken = null;
+        _initialization = null;
+      }
     }
   }
 
@@ -383,38 +434,25 @@ class _VideoPlayerState extends State<VideoPlayer> with ThemeHelpers {
   }
 
   void createListener(VideoController controller) {
-    if (hasListener) return;
-
-    controller.rect.addListener(() {
-      // A null rect reports a 1.0 aspect ratio; don't clobber the DB-seeded value with it
-      if (controller.rect.value == null) return;
-      final ratio = controller.aspectRatio;
-      if (aspectRatio.value != ratio) aspectRatio.value = ratio;
-    });
-
-    // `waitUntilFirstFrameRendered` sounds like the right signal, but on Android (and
-    // desktop) media_kit_video actually completes it from the same native video-geometry
-    // ("first frame rendered" / `VideoOutput.Resize`) event that also updates `rect` -- it
-    // fires once the decoder reports frame dimensions, not once the platform surface has
-    // actually presented a frame. That gap is small but visible as a black flash once the
-    // thumbnail fades. There's no more precise "pixel actually on screen" signal exposed by
-    // the package, so add a short grace delay before trusting it.
-    controller.waitUntilFirstFrameRendered.then((_) async {
-      if (!kIsWeb) await Future.delayed(const Duration(milliseconds: 400));
-      if (mounted && !firstFrameReady.value) firstFrameReady.value = true;
-    });
-
-    controller.player.stream.completed.listen((completed) async {
-      // If the status is ended, restart
-      if (completed) {
-        await controller.player.pause();
-        await controller.player.seek(Duration.zero);
-        await controller.player.pause();
+    _videoBinding?.dispose();
+    _videoBinding = VideoWidgetBinding(
+      controller: controller,
+      onGeometry: () {
+        if (controller.rect.value == null) return;
+        final ratio = controller.aspectRatio;
+        if (aspectRatio.value != ratio) aspectRatio.value = ratio;
+      },
+      // Preserve the existing Android surface-presentation grace interval.
+      firstFrameDelay: kIsWeb ? Duration.zero : const Duration(milliseconds: 400),
+      onFirstFrame: () {
+        if (!firstFrameReady.value) firstFrameReady.value = true;
+      },
+      onRewound: () {
         showPlayPauseOverlay.value = true;
         showPlayPauseOverlay.refresh();
-      }
-    });
-    hasListener = true;
+      },
+      onError: (error, stack) => Logger.error('VideoPlayer callback failed', error: error, trace: stack),
+    );
   }
 
   /// Renders the current [thumbnail] bytes, or a plain themed background when
@@ -430,8 +468,13 @@ class _VideoPlayerState extends State<VideoPlayer> with ThemeHelpers {
       return Container(color: context.theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.3));
     }
 
-    return Image.file(File(thumbnailPath!),
-        fit: fit, filterQuality: filterQuality, gaplessPlayback: true, frameBuilder: frameBuilder);
+    return Image.file(
+      File(thumbnailPath!),
+      fit: fit,
+      filterQuality: filterQuality,
+      gaplessPlayback: true,
+      frameBuilder: frameBuilder,
+    );
   }
 
   void getThumbnail() async {
@@ -480,7 +523,9 @@ class _VideoPlayerState extends State<VideoPlayer> with ThemeHelpers {
                       ),
                     );
                     // Sync overlay state with actual playing state when returning from fullscreen
-                    showPlayPauseOverlay.value = !videoController!.player.state.playing;
+                    if (mounted && videoController != null) {
+                      showPlayPauseOverlay.value = !videoController!.player.state.playing;
+                    }
                   }
                 }
               : () async {
@@ -498,7 +543,9 @@ class _VideoPlayerState extends State<VideoPlayer> with ThemeHelpers {
                     ),
                   );
                   // Sync overlay state with actual playing state when returning from fullscreen
-                  showPlayPauseOverlay.value = !videoController!.player.state.playing;
+                  if (mounted && videoController != null) {
+                    showPlayPauseOverlay.value = !videoController!.player.state.playing;
+                  }
                 },
           onDoubleTap: () {
             // Stub to prevent doubleTap events on parent from happening
@@ -506,39 +553,47 @@ class _VideoPlayerState extends State<VideoPlayer> with ThemeHelpers {
           child: Stack(
             alignment: Alignment.center,
             children: <Widget>[
-              Obx(() => _boundedAspectRatio(
-                    ratio: aspectRatio.value,
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        Video(
-                          controller: videoController!,
-                          controls: null,
-                          fit: BoxFit.cover,
+              Obx(
+                () => _boundedAspectRatio(
+                  ratio: aspectRatio.value,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      Video(
+                        key: ObjectKey(videoController),
+                        controller: videoController!,
+                        controls: null,
+                        fit: BoxFit.cover,
+                      ),
+                      // Keep the thumbnail painted over the black surface until the first frame decodes
+                      if (!kIsDesktop && !kIsWeb && thumbnailPath != null)
+                        Obx(
+                          () => IgnorePointer(
+                            child: AnimatedOpacity(
+                              opacity: firstFrameReady.value ? 0 : 1,
+                              duration: const Duration(milliseconds: 150),
+                              child: _buildThumbnailImage(context, fit: BoxFit.cover),
+                            ),
+                          ),
                         ),
-                        // Keep the thumbnail painted over the black surface until the first frame decodes
-                        if (!kIsDesktop && !kIsWeb && thumbnailPath != null)
-                          Obx(() => IgnorePointer(
-                                child: AnimatedOpacity(
-                                  opacity: firstFrameReady.value ? 0 : 1,
-                                  duration: const Duration(milliseconds: 150),
-                                  child: _buildThumbnailImage(context, fit: BoxFit.cover),
-                                ),
-                              )),
-                      ],
-                    ),
-                  )),
+                    ],
+                  ),
+                ),
+              ),
               PlayPauseButton(showPlayPauseOverlay: showPlayPauseOverlay, controller: videoController),
               MuteButton(
-                  showPlayPauseOverlay: showPlayPauseOverlay,
-                  muted: muted,
-                  controller: videoController,
-                  isFromMe: widget.isFromMe),
+                showPlayPauseOverlay: showPlayPauseOverlay,
+                muted: muted,
+                controller: videoController,
+                isFromMe: widget.isFromMe,
+              ),
               if (kIsDesktop) FullscreenButton(attachment: attachment, isFromMe: widget.isFromMe, muted: muted),
               if (!kIsDesktop && !kIsWeb && thumbnailFailed)
-                Obx(() => firstFrameReady.value
-                    ? const SizedBox.shrink()
-                    : MediaCornerBadge(label: "Preview Unavailable", alignLeft: widget.isFromMe)),
+                Obx(
+                  () => firstFrameReady.value
+                      ? const SizedBox.shrink()
+                      : MediaCornerBadge(label: "Preview Unavailable", alignLeft: widget.isFromMe),
+                ),
             ],
           ),
         ),
@@ -547,115 +602,128 @@ class _VideoPlayerState extends State<VideoPlayer> with ThemeHelpers {
     final RxBool hover = false.obs;
     return Obx(
       () => InkWell(
-          hoverColor: hover.value ? Colors.transparent : null,
-          focusColor: hover.value ? Colors.transparent : null,
-          onTap: () async {
-            if (attachment.id == null) return;
-            await Navigator.of(Get.context!).push(
-              ThemeSwitcher.buildPageRoute(
-                builder: (context) => ConversationFullscreenHolder(
-                  currentChat: currentChat,
-                  attachment: attachment,
-                  showInteractions: true,
-                  mute: muted,
-                  videoController: videoController,
-                  galleryAttachments: widget.galleryAttachments,
-                ),
+        hoverColor: hover.value ? Colors.transparent : null,
+        focusColor: hover.value ? Colors.transparent : null,
+        onTap: () async {
+          if (attachment.id == null) return;
+          await Navigator.of(Get.context!).push(
+            ThemeSwitcher.buildPageRoute(
+              builder: (context) => ConversationFullscreenHolder(
+                currentChat: currentChat,
+                attachment: attachment,
+                showInteractions: true,
+                mute: muted,
+                videoController: videoController,
+                galleryAttachments: widget.galleryAttachments,
               ),
-            );
-          },
-          // All mobile states (placeholder → thumbnail → playing) share the same
-          // Obx(AspectRatio(aspectRatio.value)) geometry so state changes never resize the box
-          child: thumbnailPath == null && !thumbnailFailed && !kIsDesktop && !kIsWeb
-              ? Obx(() => _boundedAspectRatio(
-                    ratio: aspectRatio.value,
-                    child: Center(
-                      child: PlayPauseButton(
+            ),
+          );
+        },
+        // All mobile states (placeholder → thumbnail → playing) share the same
+        // Obx(AspectRatio(aspectRatio.value)) geometry so state changes never resize the box
+        child: thumbnailPath == null && !thumbnailFailed && !kIsDesktop && !kIsWeb
+            ? Obx(
+                () => _boundedAspectRatio(
+                  ratio: aspectRatio.value,
+                  child: Center(
+                    child: PlayPauseButton(
+                      showPlayPauseOverlay: showPlayPauseOverlay,
+                      controller: videoController,
+                      customOnTap: _playInline,
+                    ),
+                  ),
+                ),
+              )
+            : thumbnailPath == null && !thumbnailFailed
+            ? Padding(
+                padding: const EdgeInsets.all(15.0),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    PlayPauseButton(
+                      showPlayPauseOverlay: showPlayPauseOverlay,
+                      controller: videoController,
+                      hover: hover,
+                      customOnTap: _playInline,
+                    ),
+                    const SizedBox(width: 10),
+                    Flexible(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            file.name,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: context.theme.textTheme.bodyMedium!.apply(fontWeightDelta: 2),
+                          ),
+                          const SizedBox(height: 2.5),
+                          Text(
+                            "${(mime(file.name)?.split("/").lastOrNull ?? mime(file.name) ?? "file").toUpperCase()} • ${file.size.toDouble().getFriendlySize()}",
+                            style: context.theme.textTheme.labelMedium!.copyWith(
+                              fontWeight: FontWeight.normal,
+                              color: context.theme.colorScheme.outline,
+                            ),
+                            overflow: TextOverflow.clip,
+                            maxLines: 1,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              )
+            : Obx(
+                () => _boundedAspectRatio(
+                  ratio: aspectRatio.value,
+                  child: Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      Positioned.fill(
+                        child: _buildThumbnailImage(
+                          context,
+                          fit: BoxFit.cover,
+                          filterQuality: FilterQuality.medium,
+                          frameBuilder: (context, child, frame, wasSyncLoaded) => wasSyncLoaded
+                              ? child
+                              : AnimatedOpacity(
+                                  opacity: frame == null ? 0 : 1,
+                                  duration: const Duration(milliseconds: 150),
+                                  child: child,
+                                ),
+                        ),
+                      ),
+                      if (thumbnailFailed) MediaCornerBadge(label: "Preview Unavailable", alignLeft: isFromMe),
+                      PlayPauseButton(
                         showPlayPauseOverlay: showPlayPauseOverlay,
                         controller: videoController,
                         customOnTap: _playInline,
                       ),
-                    ),
-                  ))
-              : thumbnailPath == null && !thumbnailFailed
-                  ? Padding(
-                      padding: const EdgeInsets.all(15.0),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          PlayPauseButton(
-                            showPlayPauseOverlay: showPlayPauseOverlay,
-                            controller: videoController,
-                            hover: hover,
-                            customOnTap: _playInline,
-                          ),
-                          const SizedBox(width: 10),
-                          Flexible(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  file.name,
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: context.theme.textTheme.bodyMedium!.apply(fontWeightDelta: 2),
-                                ),
-                                const SizedBox(height: 2.5),
-                                Text(
-                                  "${(mime(file.name)?.split("/").lastOrNull ?? mime(file.name) ?? "file").toUpperCase()} • ${file.size.toDouble().getFriendlySize()}",
-                                  style: context.theme.textTheme.labelMedium!.copyWith(
-                                      fontWeight: FontWeight.normal, color: context.theme.colorScheme.outline),
-                                  overflow: TextOverflow.clip,
-                                  maxLines: 1,
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
+                      MuteButton(
+                        showPlayPauseOverlay: showPlayPauseOverlay,
+                        muted: muted,
+                        controller: videoController,
+                        isFromMe: isFromMe,
                       ),
-                    )
-                  : Obx(() => _boundedAspectRatio(
-                        ratio: aspectRatio.value,
-                        child: Stack(
-                          alignment: Alignment.center,
-                          children: [
-                            Positioned.fill(
-                              child: _buildThumbnailImage(
-                                context,
-                                fit: BoxFit.cover,
-                                filterQuality: FilterQuality.medium,
-                                frameBuilder: (context, child, frame, wasSyncLoaded) => wasSyncLoaded
-                                    ? child
-                                    : AnimatedOpacity(
-                                        opacity: frame == null ? 0 : 1,
-                                        duration: const Duration(milliseconds: 150),
-                                        child: child,
-                                      ),
-                              ),
-                            ),
-                            if (thumbnailFailed) MediaCornerBadge(label: "Preview Unavailable", alignLeft: isFromMe),
-                            PlayPauseButton(
-                              showPlayPauseOverlay: showPlayPauseOverlay,
-                              controller: videoController,
-                              customOnTap: _playInline,
-                            ),
-                            MuteButton(
-                                showPlayPauseOverlay: showPlayPauseOverlay,
-                                muted: muted,
-                                controller: videoController,
-                                isFromMe: isFromMe),
-                          ],
-                        ),
-                      ))),
+                    ],
+                  ),
+                ),
+              ),
+      ),
     );
   }
 }
 
 class FullscreenButton extends StatelessWidget {
-  const FullscreenButton(
-      {super.key, required this.attachment, required this.isFromMe, this.videoController, this.muted});
+  const FullscreenButton({
+    super.key,
+    required this.attachment,
+    required this.isFromMe,
+    this.videoController,
+    this.muted,
+  });
 
   final Attachment attachment;
   final bool isFromMe;
@@ -678,11 +746,12 @@ class FullscreenButton extends StatelessWidget {
               await Navigator.of(Get.context!).push(
                 ThemeSwitcher.buildPageRoute(
                   builder: (context) => ConversationFullscreenHolder(
-                      currentChat: currentChat,
-                      attachment: attachment,
-                      showInteractions: true,
-                      videoController: videoController,
-                      mute: muted),
+                    currentChat: currentChat,
+                    attachment: attachment,
+                    showInteractions: true,
+                    videoController: videoController,
+                    mute: muted,
+                  ),
                 ),
               );
             },

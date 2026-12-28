@@ -79,6 +79,7 @@ class RecorderController extends ChangeNotifier {
   bool _shouldClearLabels = false;
 
   bool _isDisposed = false;
+  Future<void>? _disposeFuture;
 
   /// Provides currently recorded audio duration. Use [onCurrentDuration]
   /// stream to get latest events duration.
@@ -336,14 +337,23 @@ class RecorderController extends ChangeNotifier {
   /// Releases any resources taken by this recorder and with this
   /// controller is also disposed.
   @override
-  void dispose() async {
-    if (recorderState != RecorderState.stopped) await stop();
-    _currentScrolledDuration.dispose();
-    _recorderStateController.close();
-    _recordedFileDurationController.close();
-    _amplitudeStreamSubscription?.cancel();
-    _currentDurationStreamSubscription?.cancel();
+  Future<void> dispose() {
+    if (_disposeFuture != null) return _disposeFuture!;
     _isDisposed = true;
     super.dispose();
+    return _disposeFuture = _disposeRecorder();
+  }
+
+  Future<void> _disposeRecorder() async {
+    try {
+      if (recorderState != RecorderState.stopped) await stop();
+    } finally {
+      _currentScrolledDuration.dispose();
+      _recorderStateController.close();
+      _recordedFileDurationController.close();
+      await _amplitudeStreamSubscription?.cancel();
+      await _currentDurationStreamSubscription?.cancel();
+      _platformStream.disposeIfUnused();
+    }
   }
 }

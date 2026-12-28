@@ -7,6 +7,7 @@
 | `single_attachment_fullscreen_viewer.dart` | Single-item holder for one local/unsent attachment — no paging, reply, or gallery state |
 | `fullscreen_image.dart` | Full-screen image viewer |
 | `fullscreen_video.dart` | Full-screen video player |
+| `video_widget_binding.dart` | Widget-owned video subscriptions, cancellable first-frame wait and guarded completion rewind; never disposes the borrowed player |
 
 ## Usage
 
@@ -28,7 +29,8 @@ Both dispatch on the attachment's mime type and render `FullscreenImage` or `Ful
 - Pinch-to-zoom (in `ConversationFullscreenHolder`) and standard image gestures — child widgets do not need to implement it themselves
 - Tap to toggle the overlay/system UI (hide/show status bar, navigation, and action bars) — handled inside `FullscreenImage`/`FullscreenVideo`, independent of `showInteractions`
 - `showInteractions` gates which action buttons are relevant (download/reply/share/etc.), not whether the overlay can be shown/hidden
-- Video player is disposed when the route is popped
+- A route disposes the players it creates, including replacements after invalidation/redownload. Borrowed conversation-cache players remain owned by that cache.
+- Exact-controller invalidation detaches callbacks and presents an explicit reload action. Redownload uses its returned file, and late initialization/download results cannot revive a closed route.
 - Shares/saves to gallery are triggered from within the action bar
 
 ## Related
@@ -36,3 +38,9 @@ Both dispatch on the attachment's mime type and render `FullscreenImage` or `Ful
 - Attachment download state: `lib/services/ui/attachments_service.dart`
 - Thumbnails in the chat: `lib/app/layouts/conversation_view/widgets/message/attachment/`
 - Composer preview: `lib/app/layouts/conversation_view/widgets/text_field/picked_attachment.dart`
+
+`Video` views use controller identity as their key so media_kit's own subscriptions
+also move when a controller is replaced. Reusing the outer message/route state
+must not leave the library view listening to a retired player. Native controller
+creation is injectable at the widget boundary for host tests; ownership rules
+are identical for injected and default controllers.

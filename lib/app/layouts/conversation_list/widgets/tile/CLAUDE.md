@@ -52,3 +52,9 @@ There is no Delete swipe: Archive is the only way to hide a conversation on Andr
 ## Data Source
 
 Chat data flows from `ChatsSvc` → `ChatState`. The tile observes `ChatState` fields via `Obx()` for the last message preview, unread count, and highlight state.
+
+Reused normal/pinned controllers adopt the current map ChatState through a
+reactive pointer. Adoption during build is deferred and fenced against a newer
+state/reset. Both row entrypoints use ChatStateScope leases, retaining visible
+participant workers during reset and releasing the retired state after rebinding
+or unmount. Selection-handler adoption remains independent.

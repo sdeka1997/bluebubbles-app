@@ -273,6 +273,9 @@ void main() {
       final controller = _Controller(chat);
       Get.put<ConversationViewController>(controller, tag: chat.guid);
       final service = registerMessagesSvc(MessagesService(chat.guid)..chat = chat);
+      // The fixture owns this service across intentional screen remounts.
+      final fixtureOwner = Object();
+      service.retainClient(fixtureOwner);
       await tester.runAsync(() => service.loadOlderPage(limit: longLayout ? 1000 : 25));
       service.messagesLoaded = true;
       final viewKey = GlobalKey<MessagesViewState>();
@@ -717,6 +720,7 @@ void main() {
           await tester.pumpAndSettle();
         }
         await tester.pumpWidget(const SizedBox());
+        service.releaseClient(fixtureOwner);
         state.dispose();
         controller.textController.dispose();
         controller.subjectTextController.dispose();

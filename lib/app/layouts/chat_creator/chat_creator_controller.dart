@@ -38,6 +38,7 @@ class ChatCreatorController extends StatefulController {
   final RxList<Chat> filteredChats = <Chat>[].obs;
   final RxList<ContactV2> filteredContacts = <ContactV2>[].obs;
   final Rxn<ConversationViewController> activeController = Rxn(null);
+
   /// Derived from the recipients' iMessage availability; never picked by hand.
   final Rx<ChatServiceType> selectedService = ChatServiceType.iMessage.obs;
   final RxBool isHeaderVisible = true.obs;
@@ -54,7 +55,17 @@ class ChatCreatorController extends StatefulController {
 
   // ---- Internal ----
   Timer? _debounce;
-  MessagesService? messagesService;
+  MessagesService? _messagesService;
+  MessagesService? get messagesService => _messagesService;
+  set messagesService(MessagesService? service) {
+    if (service != null && isClosed) return;
+    if (identical(service, _messagesService)) return;
+    final previous = _messagesService;
+    _messagesService = service;
+    service?.retainClient(this);
+    previous?.releaseClient(this);
+  }
+
   Completer<void>? _createCompleter;
   final Map<String, Future<void>> _availabilityChecks = {};
   final RxString currentQuery = ''.obs;
@@ -719,19 +730,24 @@ class ChatCreatorController extends StatefulController {
       activeCVC.replyToMessage = null;
     }
 
-    // Always clear text/attachments from the CVC and the persisted draft before navigating.
-    // - pendingSend path: data already captured above; dispose() must not re-save it as a draft.
-    // - messageSentWithChat path: message sent via createChat; nothing left to draft.
-    // Awaiting the DB clear ensures ConversationTextFieldState.getTextDraft() finds '' when
-    // the new ConversationView initialises, so the text field starts empty.
-    // Also clear activeCVC.chat.textFieldText directly: cvc() may return an already-registered
-    // CVC whose .chat is an older object instance than resolvedChat, so setChatTextFieldText
-    // would update state.chat but not the CVC's own .chat — getTextDraft() reads the latter.
-    activeCVC.chat.textFieldText = '';
-    activeCVC.textController.clear();
-    activeCVC.pickedAttachments.clear();
-    await ChatsSvc.setChatTextFieldText(chat, '');
-    await ChatsSvc.setChatTextFieldAttachments(chat, []);
+    // The send is captured. Preserve its service before any draft-write await
+    // can overlap composer disposal; navigation failures cancel this reservation.
+    final serviceForTransfer = messagesService;
+    final cancelTransfer = serviceForTransfer?.prepareTransfer(this);
+    try {
+      // Always clear text/attachments from the CVC and the persisted draft before navigating.
+      // - pendingSend path: data already captured above; dispose() must not re-save it as a draft.
+      // - messageSentWithChat path: message sent via createChat; nothing left to draft.
+      // Awaiting the DB clear ensures ConversationTextFieldState.getTextDraft() finds '' when
+      // the new ConversationView initialises, so the text field starts empty.
+      // Also clear activeCVC.chat.textFieldText directly: cvc() may return an already-registered
+      // CVC whose .chat is an older object instance than resolvedChat, so setChatTextFieldText
+      // would update state.chat but not the CVC's own .chat — getTextDraft() reads the latter.
+      activeCVC.chat.textFieldText = '';
+      activeCVC.textController.clear();
+      activeCVC.pickedAttachments.clear();
+      await ChatsSvc.setChatTextFieldText(chat, '');
+      await ChatsSvc.setChatTextFieldAttachments(chat, []);
 
     FocusManager.instance.primaryFocus?.unfocus();
 
@@ -741,22 +757,25 @@ class ChatCreatorController extends StatefulController {
     // (the shared focusInfoKey on the CVC would otherwise appear in both trees).
     activeController.value = null;
 
-    NavigationSvc.pushAndRemoveUntil(
-      Get.context!,
-      ConversationView(chat: chat, customService: messagesService, fromChatCreator: true),
-      (route) => route.isFirst,
-      closeActiveChat: false,
-      customRoute: PageRouteBuilder(
-        pageBuilder: (_, __, ___) => TitleBarWrapper(
-          child: ConversationView(
-            chat: chat,
-            customService: messagesService,
-            fromChatCreator: true,
+      NavigationSvc.pushAndRemoveUntil(
+        Get.context!,
+        ConversationView(chat: chat, customService: serviceForTransfer, fromChatCreator: true),
+        (route) => route.isFirst,
+        closeActiveChat: false,
+        customRoute: PageRouteBuilder(
+          pageBuilder: (_, __, ___) => TitleBarWrapper(
+            child: ConversationView(chat: chat, customService: serviceForTransfer, fromChatCreator: true),
           ),
+          transitionDuration: Duration.zero,
         ),
-        transitionDuration: Duration.zero,
-      ),
-    );
+      ).catchError((Object error, StackTrace stack) {
+        cancelTransfer?.call();
+        Error.throwWithStackTrace(error, stack);
+      });
+    } catch (error) {
+      cancelTransfer?.call();
+      rethrow;
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -765,6 +784,7 @@ class ChatCreatorController extends StatefulController {
 
   @override
   void onClose() {
+    messagesService = null;
     _debounce?.cancel();
     addressController.removeListener(_onAddressChanged);
     addressController.dispose();

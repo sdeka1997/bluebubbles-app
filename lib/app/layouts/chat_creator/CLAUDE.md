@@ -39,3 +39,10 @@ When ready to replace the legacy creator, update these two call sites:
 5. User types a message in the text field at the bottom; replies + attachments work for existing chats
 6. On send to existing chat: header collapses (AnimatedSize + AnimatedOpacity), then navigates to `ConversationView` with `fromChatCreator: true` and the same `customService`; message is sent in `ConversationView.onInit`
 7. On send to new contact set: waits up to 5 s for pending iMessage answers, then `HttpSvc.createChat(...)` with the derived service → progress dialog → save → navigate
+
+Composer-selected message services are explicit clients, independently of their
+borrowed inline MessagesView. Recipient changes/cancellation release that client.
+Committed navigation captures the service and reserves its transfer before draft
+setter awaits; receiver attachment consumes it. Failed navigation or setter work
+cancels the reservation. A closed composer cannot acquire a late service client.
+Both current and retained legacy creator entrypoints use this ownership rule.

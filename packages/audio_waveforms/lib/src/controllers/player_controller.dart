@@ -31,6 +31,13 @@ class PlayerController extends ChangeNotifier {
 
   bool _isDisposed = false;
 
+  Future<void>? _disposeFuture;
+  StreamController<PlatformException>? _playbackErrors;
+
+  /// Runtime playback failures for this player only (not preparation replies).
+  Stream<PlatformException> get onPlaybackError =>
+      (_playbackErrors ??= StreamController<PlatformException>.broadcast()).stream;
+
   int _maxDuration = -1;
 
   /// Provides [max] duration of currently provided audio file.
@@ -314,16 +321,34 @@ class PlayerController extends ChangeNotifier {
   /// the platform stream. They can be re-initialised by initialising a
   /// new controller.
   @override
-  void dispose() async {
-    if (playerState != PlayerState.stopped) await stopPlayer();
-    await release();
-    await waveformExtraction.stopWaveformExtraction();
-    PlatformStreams.instance.playerControllerFactory.remove(playerKey);
-    if (PlatformStreams.instance.playerControllerFactory.isEmpty) {
-      PlatformStreams.instance.dispose();
-    }
+  Future<void> dispose() {
+    if (_disposeFuture != null) return _disposeFuture!;
     _isDisposed = true;
     super.dispose();
+    return _disposeFuture = _disposePlayer();
+  }
+
+  Future<void> _disposePlayer() async {
+    Object? firstError;
+    StackTrace? firstStack;
+    Future<void> attempt(Future<void> Function() action) async {
+      try {
+        await action();
+      } catch (error, stack) {
+        firstError ??= error;
+        firstStack ??= stack;
+      }
+    }
+    try {
+      if (playerState != PlayerState.stopped) await attempt(stopPlayer);
+      await attempt(release);
+      await attempt(waveformExtraction.stopWaveformExtraction);
+    } finally {
+      _playbackErrors?.close();
+      PlatformStreams.instance.playerControllerFactory.remove(playerKey);
+      PlatformStreams.instance.disposeIfUnused();
+    }
+    if (firstError != null) Error.throwWithStackTrace(firstError!, firstStack!);
   }
 
   /// Frees [resources] used by all players simultaneously.

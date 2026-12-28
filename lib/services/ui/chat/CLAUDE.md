@@ -60,6 +60,13 @@ GetX controller, one instance per open chat. Accessed via `cvc(chat)` helper or 
 
 **Rule:** Never hold a direct reference to `ConversationViewController` across navigations — always re-fetch via `cvc(chat)`.
 
+Video cache ownership ends through `invalidateVideoPlayer`, `disposeVideoPlayers`
+or controller close. These remove entries before release and emit
+`kVideoPlayersEvictedEvent` with the exact released `VideoController` instance.
+Consumers match identity, so one attachment cannot invalidate another player.
+Inline consumers return to the lazy state; fullscreen borrowers detach and offer
+reload. Cache-wide release deduplicates shared controller instances.
+
 ---
 
 ## Committed latest-message content
@@ -80,3 +87,10 @@ list, rather than waiting for `loadedAllChats`. Before the first batch, a failed
 load sets `initialLoadFailure`; Home renders failure content and releases the
 overlay after paint. Target conversation readiness and lock/setup/error screens
 also release presentation independently of the full chat-list load.
+
+State removal, reset and close cancel owned unread subscriptions and retire
+ChatStates without disposing borrowed conversation controllers. Lazy states
+reconcile initial unread counts through the accepted async store read. Initial
+load/add results cannot publish across reset/close. Watcher restart cancels the
+previous subscription while preserving already-admitted work in the same service
+lifetime; reset/close invalidate that work.

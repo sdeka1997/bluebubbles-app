@@ -130,13 +130,15 @@ class _ImageViewerState extends State<ImageViewer> with LivePhotoMixin, ThemeHel
           containerH = maxReplySize;
         }
 
+        // Match the decode to this compact display at the actual screen density.
+        final cacheWidth = max(1, (containerW * MediaQuery.devicePixelRatioOf(context)).ceil());
         Widget imageContent;
         if (needsBlur) {
           imageContent = ImageBlurCanvas(filePath: imagePath, bytes: imageBytes);
         } else if (imagePath != null) {
-          imageContent = Image.file(File(imagePath), fit: BoxFit.contain);
+          imageContent = Image.file(File(imagePath), fit: BoxFit.contain, cacheWidth: cacheWidth);
         } else {
-          imageContent = Image.memory(imageBytes!, fit: BoxFit.contain);
+          imageContent = Image.memory(imageBytes!, fit: BoxFit.contain, cacheWidth: cacheWidth);
         }
 
         return SizedBox(

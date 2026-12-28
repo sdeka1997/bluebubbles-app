@@ -43,3 +43,6 @@ Chat list state: `ChatsSvc` → `lib/services/ui/chat/chats_service.dart`
 ## Search Notes
 - Prefer typed search mode (`SearchMode`) over string literals (`"local"`, `"network"`).
 - Keep SQL query-building and message/chat hydration in `search_query_helper.dart`, not inline in `search_view.dart`.
+
+The compose FAB borrows its parent list controller, cancels its own navigation
+and scroll listeners on disposal, and ignores late scroll-animation completion.

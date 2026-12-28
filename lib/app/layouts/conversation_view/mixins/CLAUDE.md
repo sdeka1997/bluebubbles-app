@@ -11,3 +11,7 @@ This mixin is the **only** place where message list callbacks are registered. Do
 ## Related
 - `MessagesService`: `lib/services/ui/message/messages_service.dart`
 - `MessagesView`: `../pages/messages_view.dart`
+
+The mixin attaches a service callback binding before asynchronous initial loading.
+Disposal releases that binding; a newer route cannot be deleted by its predecessor,
+and Back restores a surviving predecessor. Data reload preserves ownership.

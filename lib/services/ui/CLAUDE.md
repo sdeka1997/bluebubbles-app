@@ -26,3 +26,12 @@ All are GetX singletons. Shorthand getters live in `lib/services/services.dart`.
 ## Key Separation Rule
 `ChatState` / `MessageState` (in `lib/app/state/`) are what widgets **read**.
 `ChatsService` / `MessagesService` call `updateXxxInternal()` on state — **widgets never write state directly**.
+
+## Attachment lookup on message rendering
+
+`AttachmentsService.getContentForRendering` keeps cached files and active
+transfers immediate, but returns a Future for the last-resort missing-temp-file
+directory search. `MessagesService` handles that branch and checks current
+message/attachment identity before accepting it. Synchronous `getContent` callers
+keep their existing contract, including the legacy fallback. Do not assume every
+result is a Future or change menu/gallery callers to asynchronous values blindly.

@@ -55,6 +55,10 @@ class ChatsService {
   Object? _threadProjectionRequest;
   final Map<String, Object> _previewRefreshes = {};
   Object _previewLifetime = Object();
+  Object _stateLifetime = Object();
+  Object? _initialLoadRequest;
+  final Map<String, StreamSubscription<bool>> _unreadSubscriptions = {};
+
   bool headless = false;
 
   final RxBool hasChats = false.obs;
@@ -305,10 +309,15 @@ class ChatsService {
   void initDbWatchers() {
     _previewLifetime = Object();
     _previewRefreshes.clear();
-    if (headless) return;
+    // In-flight chat work belongs to this service state, not the individual
+    // subscription. Restarting a watcher must not drop a valid pending chat.
+    final watcher = _stateLifetime;
+    countSub?.cancel();
+    countSub = null;
     _threadProjectionSub?.cancel();
     _threadProjectionSub = null;
     _threadProjectionRequest = null;
+    if (headless) return;
     if (!kIsWeb) {
       _threadProjectionSub = DbChangeEvents.main.stream.listen((changes) {
         if (!SettingsSvc.settings.finishedSetup.value) return;
@@ -324,19 +333,21 @@ class ChatsService {
       }
       // watch for new chats
       countSub = MessagingStore.current.chatsWritten().listen((chats) async {
-        if (!SettingsSvc.settings.finishedSetup.value) return;
+        if (!identical(watcher, _stateLifetime) || !SettingsSvc.settings.finishedSetup.value) return;
         for (var chat in chats) {
           if (chat.dbOnlyLatestMessageDate == null || chat.dbOnlyLatestMessageDate!.millisecondsSinceEpoch == 0) {
             // wait for the chat.addMessage to go through
             await Future.delayed(const Duration(milliseconds: 500));
+            if (!identical(watcher, _stateLifetime)) return;
             chat = await MessagingStore.current.chatById(chat.id!) ?? chat;
           }
+          if (!identical(watcher, _stateLifetime)) return;
           await addChat(chat, immediate: true);
         }
       });
     } else {
       countSub = WebListeners.newChat.listen((chat) async {
-        if (!SettingsSvc.settings.finishedSetup.value) return;
+        if (!identical(watcher, _stateLifetime) || !SettingsSvc.settings.finishedSetup.value) return;
         await addChat(chat, immediate: true);
       });
     }
@@ -377,46 +388,53 @@ class ChatsService {
     if (headless || kIsWeb || _threadProjectionSub == null) return;
     final guid = state.chat.guid;
     final request = _previewRefreshes[guid] = Object();
-    unawaited(Future<void>.microtask(() async {
-      if (!identical(_previewRefreshes[guid], request)) return;
-      final current = state.latestMessage.value;
-      final id = current?.id;
-      if (id == null) {
-        _previewRefreshes.remove(guid);
-        return;
-      }
-      try {
-        final stored = await MessagingStore.current.messageById(id);
-        if (!identical(_previewRefreshes[guid], request) ||
-            !identical(getChatState(guid), state) ||
-            state.latestMessage.value?.guid != current!.guid ||
-            state.latestMessage.value?.id != id) {
+    unawaited(
+      Future<void>.microtask(() async {
+        if (!identical(_previewRefreshes[guid], request)) return;
+        final current = state.latestMessage.value;
+        final id = current?.id;
+        if (id == null) {
+          _previewRefreshes.remove(guid);
           return;
         }
-        // This hydrates one unchanged pointer. Deletion/recovery/regroup own
-        // changing that pointer; never revive or advance one from this callback.
-        if (stored == null || stored.guid != current.guid || stored.dateDeleted != null ||
-            stored.chat.targetId != state.chat.id) {
-          return;
+        try {
+          final stored = await MessagingStore.current.messageById(id);
+          if (!identical(_previewRefreshes[guid], request) ||
+              !identical(getChatState(guid), state) ||
+              state.latestMessage.value?.guid != current!.guid ||
+              state.latestMessage.value?.id != id) {
+            return;
+          }
+          // This hydrates one unchanged pointer. Deletion/recovery/regroup own
+          // changing that pointer; never revive or advance one from this callback.
+          if (stored == null ||
+              stored.guid != current.guid ||
+              stored.dateDeleted != null ||
+              stored.chat.targetId != state.chat.id) {
+            return;
+          }
+          final positionChanged = Message.sort(stored, current) != 0;
+          state.updateLatestMessageInternal(stored);
+          state.updateSubtitleInternal(
+            stored.getNotificationText(
+              hideContactInfo: SettingsSvc.settings.redactedMode.value && SettingsSvc.settings.hideContactInfo.value,
+              hideMessageContent:
+                  SettingsSvc.settings.redactedMode.value && SettingsSvc.settings.hideMessageContent.value,
+            ),
+          );
+          // Projection is read-only: setLatestMessage would issue another DB
+          // write and could race a newer stored pointer.
+          state.chat.dbLatestMessage.target = stored;
+          state.chat.latestMessage = stored;
+          state.chat.dbOnlyLatestMessageDate = stored.dateCreated;
+          if (positionChanged) _repositionChat(state.chat, immediate: false);
+        } catch (e, stack) {
+          Logger.warn('Failed to refresh mounted preview', error: e, trace: stack, tag: 'ChatsService');
+        } finally {
+          if (identical(_previewRefreshes[guid], request)) _previewRefreshes.remove(guid);
         }
-        final positionChanged = Message.sort(stored, current) != 0;
-        state.updateLatestMessageInternal(stored);
-        state.updateSubtitleInternal(stored.getNotificationText(
-          hideContactInfo: SettingsSvc.settings.redactedMode.value && SettingsSvc.settings.hideContactInfo.value,
-          hideMessageContent: SettingsSvc.settings.redactedMode.value && SettingsSvc.settings.hideMessageContent.value,
-        ));
-        // Projection is read-only: setLatestMessage would issue another DB
-        // write and could race a newer stored pointer.
-        state.chat.dbLatestMessage.target = stored;
-        state.chat.latestMessage = stored;
-        state.chat.dbOnlyLatestMessageDate = stored.dateCreated;
-        if (positionChanged) _repositionChat(state.chat, immediate: false);
-      } catch (e, stack) {
-        Logger.warn('Failed to refresh mounted preview', error: e, trace: stack, tag: 'ChatsService');
-      } finally {
-        if (identical(_previewRefreshes[guid], request)) _previewRefreshes.remove(guid);
-      }
-    }));
+      }),
+    );
   }
 
   void _resamplePendingPreview(ChatState state) {
@@ -464,34 +482,40 @@ class ChatsService {
   }
 
   Future<void> init({bool force = false, bool headless = false}) async {
+    final request = _initialLoadRequest = Object();
     initialLoadFailure.value = null;
     try {
-      await _loadInitialChats(force: force, headless: headless);
+      await _loadInitialChats(force: force, headless: headless, request: request);
     } catch (error) {
+      if (!identical(_initialLoadRequest, request)) return;
       if (!headless && !loadedFirstChatBatch.value) initialLoadFailure.value = error;
       rethrow;
     }
   }
 
-  Future<void> _loadInitialChats({required bool force, required bool headless}) async {
+  Future<void> _loadInitialChats({required bool force, required bool headless, required Object request}) async {
     this.headless = headless;
     if ((!force && !SettingsSvc.settings.finishedSetup.value) || headless) return;
     Logger.info("Fetching chats...", tag: "ChatBloc");
 
     reset();
+    _initialLoadRequest = request;
 
     // Preload the saved default filter selection (if any) — independent of
     // chat count, so set this up unconditionally.
     _loadDefaultChatListFilters();
 
     // Get current count from database or server
-    currentCount = await getChatCount() ??
+    final count =
+        await getChatCount() ??
         (await HttpSvc.chat.getCount().catchError((err) {
           Logger.info("Error when fetching chat count!", tag: "ChatBloc");
           return Response(requestOptions: RequestOptions(path: ''));
         }))
             .data['data']['total'] ??
         0;
+    if (!identical(_initialLoadRequest, request)) return;
+    currentCount = count;
 
     loadedAllChats = Completer();
     if (currentCount != 0) {
@@ -502,23 +526,20 @@ class ChatsService {
       return;
     }
 
-    // Clear existing chats to avoid duplicates on re-init
-    if (chatStates.isNotEmpty) {
-      chatStates.clear();
-      _sortedChats.clear();
-    }
-
     // Service twins are shown as the thread they were folded into.
     var foldedTwins = const <String>{};
     if (!kIsWeb) {
       foldedTwins = foldedTwinGuids(await MessagingStore.current.threadedChats());
+      if (!identical(_initialLoadRequest, request)) return;
     }
 
     final batches = (currentCount / batchSize).ceil();
     for (int i = 0; i < batches; i++) {
-      final chatBatch = (await Chat.getChatsAsync(limit: batchSize, offset: i * batchSize))
-          .where((c) => !foldedTwins.contains(c.guid))
-          .toList();
+      final chatBatch = (await Chat.getChatsAsync(
+        limit: batchSize,
+        offset: i * batchSize,
+      )).where((c) => !foldedTwins.contains(c.guid)).toList();
+      if (!identical(_initialLoadRequest, request)) return;
       if (kIsWeb) {
         webCachedHandles.addAll(chatBatch.map((e) => e.handles).flattened.toList());
         final ids = webCachedHandles.map((e) => e.address).toSet();
@@ -529,7 +550,8 @@ class ChatsService {
       // This maintains proper ordering including pinIndex which DB queries cannot handle
       for (Chat c in chatBatch) {
         // Create ChatState and add to map
-        final state = chatStates[c.guid] = ChatState(c);
+        final state = chatStates[c.guid] ??= ChatState(c);
+        state.updateFromChat(c);
         _setupChatStateListeners(state);
 
         if (activeChatGuid.value == c.guid) {
@@ -538,6 +560,7 @@ class ChatsService {
         }
 
         // Add to sorted list
+        _sortedChats.removeWhere((existing) => existing.guid == c.guid);
         _insertChatSorted(c);
       }
       loadedFirstChatBatch.value = true;
@@ -564,7 +587,7 @@ class ChatsService {
         DesktopNotifications.cancelStale(
           keepGroups: chatStates.values.where((s) => s.hasUnreadMessage.value).map((s) => s.chat.guid).toList(),
           keep: NotificationsService.isReminderId,
-        )
+        ),
       );
     }
 
@@ -625,6 +648,7 @@ class ChatsService {
     if (mounted != null) return mounted;
 
     final state = chatStates[chat.guid] = ChatState(chat);
+    _setupChatStateListeners(state);
     // A read may have committed while no state was mounted. Reconcile this
     // detached snapshot once, without re-reading on subsequent tile builds.
     unawaited(refreshMountedUnread(chat.guid));
@@ -633,10 +657,30 @@ class ChatsService {
 
   /// Set up listeners on a ChatState to track unread count changes
   void _setupChatStateListeners(ChatState chatState) {
-    // Listen to hasUnreadMessage changes to update global unread count
-    chatState.hasUnreadMessage.listen((hasUnread) {
-      _recalculateUnreadCount();
+    final guid = chatState.chat.guid;
+    _unreadSubscriptions.remove(guid)?.cancel();
+    _unreadSubscriptions[guid] = chatState.hasUnreadMessage.listen((_) {
+      if (identical(chatStates[guid], chatState)) _recalculateUnreadCount();
     });
+  }
+
+  void _retireChatState(ChatState state) {
+    _unreadSubscriptions.remove(state.chat.guid)?.cancel();
+    _unreadRefreshes.remove(state.chat.guid);
+    _previewRefreshes.remove(state.chat.guid);
+    state.dispose();
+  }
+
+  void _clearChatStates() {
+    for (final subscription in _unreadSubscriptions.values) {
+      subscription.cancel();
+    }
+    _unreadSubscriptions.clear();
+    final retired = chatStates.values.toList();
+    chatStates.clear();
+    for (final state in retired) {
+      state.dispose();
+    }
   }
 
   /// The filter selection currently saved as default (see
@@ -822,9 +866,15 @@ class ChatsService {
   }
 
   void close() {
+    _stateLifetime = Object();
+    _initialLoadRequest = null;
+    _clearChatStates();
+    _sortedChats.clear();
+    _activeChat = null;
     _previewLifetime = Object();
     _previewRefreshes.clear();
     countSub?.cancel();
+    countSub = null;
     _threadProjectionSub?.cancel();
     _threadProjectionSub = null;
     _threadProjectionRequest = null;
@@ -986,6 +1036,9 @@ class ChatsService {
         final bulk = _bulkReadTargets[guid];
         if (bulk != null && bulk.id == id && bulk.request == null) _bulkReadTargets.remove(guid);
         if (unread != null) state.updateHasUnreadInternal(unread);
+        // A newly mounted unread state may already equal the stored value,
+        // so no Rx change fires. Seed its badge from the accepted async read.
+        _recalculateUnreadCount();
       }
     } catch (e, s) {
       // A projection error must not turn a committed action into a retry.
@@ -1056,8 +1109,11 @@ class ChatsService {
 
   Future<void> addChat(Chat toAdd, {bool immediate = false}) async {
     if (headless) return;
+    final lifetime = _stateLifetime;
     // A service twin is shown as the thread it was folded into.
-    if (!kIsWeb && await MessagingStore.current.canonicalTwinOf(toAdd) != null) {
+    final folded = !kIsWeb && await MessagingStore.current.canonicalTwinOf(toAdd) != null;
+    if (!identical(lifetime, _stateLifetime)) return;
+    if (folded) {
       if (chatStates.containsKey(toAdd.guid)) removeChat(toAdd);
       return;
     }
@@ -1072,9 +1128,12 @@ class ChatsService {
   }
 
   void _insertStoredChat(Chat toAdd, {bool immediate = false}) {
+    final replaced = chatStates.remove(toAdd.guid);
+    if (replaced != null) _retireChatState(replaced);
     chatStates[toAdd.guid] = ChatState(toAdd);
     _queuePreviewRefresh(chatStates[toAdd.guid]!);
     _setupChatStateListeners(chatStates[toAdd.guid]!);
+    _recalculateUnreadCount();
 
     // Insert into sorted list at correct position
     _insertChatSorted(toAdd);
@@ -1085,7 +1144,9 @@ class ChatsService {
 
   void removeChat(Chat toRemove) {
     if (headless) return;
-    chatStates.remove(toRemove.guid);
+    final removed = chatStates.remove(toRemove.guid);
+    if (removed != null) _retireChatState(removed);
+    _recalculateUnreadCount();
     if (_bulkReadTargets[toRemove.guid]?.request == null) _bulkReadTargets.remove(toRemove.guid);
     _sortedChats.removeWhere((c) => c.guid == toRemove.guid);
     _scheduleListVersionUpdate(immediate: true);
@@ -1420,9 +1481,14 @@ class ChatsService {
     // Perform the actual DB deletion
     // The same 25 newest messages Chat.getMessages(chat) returned here before.
     final messageIds = [
-      for (final m in await MessagingStore.current
-          .chatMessages(chat.id!, chat.handles.toList(), offset: 0, limit: 25, includeDeleted: false))
-        m.id!
+      for (final m in await MessagingStore.current.chatMessages(
+        chat.id!,
+        chat.handles.toList(),
+        offset: 0,
+        limit: 25,
+        includeDeleted: false,
+      ))
+        m.id!,
     ];
     await ChatInterface.deleteChat(
       chatId: chat.id!,
@@ -2050,6 +2116,11 @@ class ChatsService {
   // ========== End Chat Operations ==========
 
   void reset({bool reinitWatchers = false}) {
+    _stateLifetime = Object();
+    _initialLoadRequest = null;
+    _listVersionUpdateTimer?.cancel();
+    _unreadRefreshes.clear();
+    _bulkReadTargets.clear();
     _previewLifetime = Object();
     _previewRefreshes.clear();
     _threadProjectionSub?.cancel();
@@ -2058,13 +2129,15 @@ class ChatsService {
     currentCount = 0;
     hasChats.value = false;
     _activeChat = null;
-    chatStates.clear();
+    _clearChatStates();
+    unreadCount.value = 0;
     _sortedChats.clear();
     loadedAllChats = Completer();
     loadedFirstChatBatch.value = false;
     webCachedHandles.clear();
 
     countSub?.cancel();
+    countSub = null;
     if (reinitWatchers) {
       initDbWatchers();
     }

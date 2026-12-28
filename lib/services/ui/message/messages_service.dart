@@ -1,3 +1,4 @@
+import 'package:bluebubbles/utils/performance_diagnostics.dart';
 import 'dart:async';
 import 'dart:io';
 
@@ -100,6 +101,90 @@ class MessagesService extends GetxController {
   /// both routes share this tagged instance — the superseded view's dispose must
   /// not delete it out from under its successor. See MessagesServiceMixin.
   Object? owner;
+
+  // Each mounted view owns its callback binding. A newer route temporarily
+  // drives the shared service; popping it restores the preceding live binding.
+  final Map<Object, void Function()> _viewBindings = {};
+  bool _closeWhenUnused = false;
+  bool _forceCloseWhenUnused = false;
+  final Set<Object> _clients = {};
+  Object? _transfer;
+
+  /// Composers own their selected service independently of the inline preview.
+  void retainClient(Object client) => _clients.add(client);
+
+  void releaseClient(Object client) {
+    if (!_clients.remove(client)) return;
+    _closeWhenUnused = true;
+    _forceCloseWhenUnused = true;
+    _closeIfUnused();
+  }
+
+  /// The reservation holds no widget/controller reference. The receiver clears
+  /// it on attachment; the returned callback cancels only this transfer on error.
+  VoidCallback prepareTransfer(Object client) {
+    if (!_clients.contains(client)) throw StateError('Only a retained service client can transfer it');
+    final transfer = _transfer = Object();
+    return () {
+      if (!identical(_transfer, transfer)) return;
+      _transfer = null;
+      _closeIfUnused();
+    };
+  }
+
+  void _closeIfUnused() {
+    if (_closeWhenUnused && _viewBindings.isEmpty && _clients.isEmpty && _transfer == null) {
+      close(force: _forceCloseWhenUnused);
+    }
+  }
+
+  void attachView(Object view, void Function() activate) {
+    if (!identical(owner, view)) _recoveryGeneration++;
+    _viewBindings.remove(view);
+    _viewBindings[view] = activate;
+    _transfer = null;
+    owner = view;
+    activate();
+  }
+
+  void detachView(Object view, {bool force = false, bool onlyDetach = false}) {
+    if (!_viewBindings.containsKey(view)) return;
+    if (!onlyDetach) {
+      _closeWhenUnused = true;
+      _forceCloseWhenUnused = _forceCloseWhenUnused || force;
+    }
+    _viewBindings.remove(view);
+    if (!identical(owner, view)) return;
+    _recoveryGeneration++;
+    if (_viewBindings.isNotEmpty) {
+      owner = _viewBindings.keys.last;
+      _viewBindings.values.last();
+      recoveryChanged?.call();
+      return;
+    }
+    owner = null;
+    _detachViewCallbacks();
+    _closeIfUnused();
+  }
+
+  void _detachViewCallbacks() {
+    newFunc = (_) {};
+    updateFunc = (_, {String? oldGuid}) {};
+    removeFunc = (_) {};
+    jumpToMessage = (_) {};
+    recoveryChanged = null;
+    messagesRef = [];
+  }
+
+  void _clearOwnership() {
+    _viewBindings.clear();
+    _clients.clear();
+    _transfer = null;
+    owner = null;
+    _closeWhenUnused = false;
+    _forceCloseWhenUnused = false;
+    _detachViewCallbacks();
+  }
 
   /// Map of message states for granular reactivity
   /// Key is message GUID, value is MessageState
@@ -538,12 +623,25 @@ class MessagesService extends GetxController {
       return;
     }
 
-    final content = AttachmentsSvc.getContent(
+    final dataGeneration = _recoveryGeneration;
+    final attachmentGuid = attachment.guid!;
+    var content = AttachmentsSvc.getContentForRendering(
       attachment,
       onComplete: (PlatformFile file) {
         _onAttachmentDownloadComplete(messageGuid, attachment.guid!, file);
       },
     );
+
+    if (content is Future) {
+      content = await content;
+    }
+    if (_recoveryGeneration != dataGeneration ||
+        !identical(messageStates[messageGuid], msgState) ||
+        !identical(msgState.getAttachmentState(attachmentGuid), attState) ||
+        attachment.guid != attachmentGuid ||
+        attState.guid.value != attachmentGuid) {
+      return;
+    }
 
     if (content is PlatformFile) {
       attState.updateResolvedFileInternal(content);
@@ -739,6 +837,7 @@ class MessagesService extends GetxController {
 
   @override
   void onClose() {
+    _clearOwnership();
     _recoveryGeneration++;
     _serverHistoryOffset = 0;
     if (_init) {
@@ -757,10 +856,11 @@ class MessagesService extends GetxController {
   }
 
   void close({bool force = false}) {
+    _clearOwnership();
     _recoveryGeneration++;
     _serverHistoryOffset = 0;
     String? lastChat = lastReloadedChat();
-    if (force || lastChat != tag) {
+    if ((force || lastChat != tag) && identical(maybeFindMessagesSvc(tag), this)) {
       Get.delete<MessagesService>(tag: tag, force: true);
     }
 
@@ -776,9 +876,18 @@ class MessagesService extends GetxController {
   }
 
   void reload() {
+    _recoveryGeneration++;
+    _serverHistoryOffset = 0;
+    _olderCursor = null;
+    _historicalWindow = false;
     messagesLoaded = false;
+    struct.flush();
+    messageUpdateTrigger.clear();
+    for (final state in messageStates.values) {
+      state.onClose();
+    }
+    messageStates.clear();
     Get.put<String>(tag, tag: 'lastReloadedChat');
-    Get.reload<MessagesService>(tag: tag, force: true);
   }
 
   /// Adds [message] to the active chat view if it is not already present.
@@ -1605,7 +1714,11 @@ class MessagesService extends GetxController {
   /// advances the cursor (the newest page the first time, and after [close]).
   /// Returns the page, newest first.
   @visibleForTesting
-  Future<List<Message>> loadOlderPage({int limit = 25, int? recoveryGeneration}) async {
+  Future<List<Message>> loadOlderPage({int limit = 25, int? recoveryGeneration}) =>
+      PerformanceDiagnostics.instance.measure(PerformanceOperation.historyLocal,
+        () => _loadOlderPageMeasured(limit: limit, recoveryGeneration: recoveryGeneration));
+
+  Future<List<Message>> _loadOlderPageMeasured({int limit = 25, int? recoveryGeneration}) async {
     final after = _olderCursor;
     final generation = recoveryGeneration ?? _recoveryGeneration;
     final page = await Chat.getOlderMessagesAsync(chat, after: after, limit: limit);
@@ -1637,7 +1750,10 @@ class MessagesService extends GetxController {
   /// Loads the next older page of the chat (the newest page the first time,
   /// and after [close]/[reload]). Returns whether local rows or a nonempty raw
   /// server page were consumed. Only an empty server page establishes exhaustion.
-  Future<bool> loadChunk(ConversationViewController controller, {int limit = 25}) async {
+  Future<bool> loadChunk(ConversationViewController controller, {int limit = 25}) =>
+      PerformanceDiagnostics.instance.measure(PerformanceOperation.historyChunk, () => _loadChunkMeasured(controller, limit: limit));
+
+  Future<bool> _loadChunkMeasured(ConversationViewController controller, {int limit = 25}) async {
     final generation = _recoveryGeneration;
     List<Message> _messages = [];
     final offset = _serverHistoryOffset;

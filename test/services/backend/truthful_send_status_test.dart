@@ -46,6 +46,9 @@ class _ScopeChat implements ChatState {
   _ScopeChat(this.chat);
   @override
   final Chat chat;
+  // This indicator-only state has no participant workers or map owner.
+  @override
+  void Function() retainForView() => () {};
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

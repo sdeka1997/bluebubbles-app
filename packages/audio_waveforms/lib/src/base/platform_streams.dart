@@ -118,10 +118,24 @@ class PlatformStreams {
     _recordedDurationController.add(Duration(milliseconds: milliSeconds));
   }
 
+  /// Players and recorders share this channel. A completed one-shot may release
+  /// it only when no player or recorder stream consumer still owns it.
+  void disposeIfUnused() {
+    if (isInitialised &&
+        playerControllerFactory.isEmpty &&
+        !_recordingAmplitudeController.hasListener &&
+        !_recordedDurationController.hasListener &&
+        !_recordedBytesController.hasListener) {
+      dispose();
+    }
+  }
+
   void dispose() {
+    if (!isInitialised) return;
     _currentDurationController.close();
     _playerStateController.close();
     _extractedWaveformDataController.close();
+    _extractionProgressController.close();
     _completionController.close();
     _recordingAmplitudeController.close();
     _recordedBytesController.close();

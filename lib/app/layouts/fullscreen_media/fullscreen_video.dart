@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:bluebubbles/app/layouts/fullscreen_media/video_widget_binding.dart';
 
 import 'package:bluebubbles/utils/logger/logger.dart';
 import 'package:flutter/scheduler.dart';
@@ -26,6 +27,7 @@ class FullscreenVideo extends StatefulWidget {
     this.videoController,
     this.mute,
     this.onOverlayToggle,
+    this.createController,
   });
 
   final PlatformFile file;
@@ -35,6 +37,7 @@ class FullscreenVideo extends StatefulWidget {
   final VideoController? videoController;
   final RxBool? mute;
   final Function(bool)? onOverlayToggle;
+  final VideoController Function()? createController;
 
   @override
   State<StatefulWidget> createState() => _FullscreenVideoState();
@@ -44,8 +47,17 @@ class _FullscreenVideoState extends State<FullscreenVideo> with AutomaticKeepAli
   Timer? hideOverlayTimer;
 
   late VideoController videoController;
+  VideoController? _ownedController;
+  Future<void>? _initialization;
+  Object? _initializationToken;
+  Object? _redownloadToken;
+  bool _controllerAvailable = false;
+  bool _redownloading = false;
+  PlatformFile? _mediaFile;
+  StreamSubscription? _evictionSubscription;
+  Timer? _autoPlayTimer;
 
-  bool hasListener = false;
+  VideoWidgetBinding? _videoBinding;
   bool hasDisposed = false;
   Offset? _pointerDownPosition;
   final RxBool muted = SettingsSvc.settings.startVideosMutedFullscreen.value.obs;
@@ -61,7 +73,20 @@ class _FullscreenVideoState extends State<FullscreenVideo> with AutomaticKeepAli
     }
 
     _setFullscreen(true);
-    initControllers();
+    _evictionSubscription = EventDispatcherSvc.stream.listen((event) {
+      if (event.type != kVideoPlayersEvictedEvent || !_controllerAvailable || !identical(event.data, videoController)) {
+        return;
+      }
+      _initializationToken = null;
+      _initialization = null;
+      _controllerAvailable = false;
+      _videoBinding?.dispose();
+      _videoBinding = null;
+      _autoPlayTimer?.cancel();
+      _cancelHideTimer();
+      if (mounted) setState(() {});
+    });
+    _startInitialization();
   }
 
   void _setFullscreen(bool fullscreen) {
@@ -72,47 +97,99 @@ class _FullscreenVideoState extends State<FullscreenVideo> with AutomaticKeepAli
     }
   }
 
-  void initControllers() async {
-    if (widget.videoController != null) {
-      // Reuse existing controller from in-chat player
-      videoController = widget.videoController!;
-      // Sync mute state
-      await videoController.player.setVolume(muted.value ? 0 : 100);
-    } else {
-      // Create new controller
-      final player = Player();
-      videoController = VideoController(player);
+  void _startInitialization({bool forceNew = false, PlatformFile? file}) {
+    unawaited(
+      initControllers(forceNew: forceNew, file: file).catchError((Object error, StackTrace stack) {
+        Logger.error('FullscreenVideo initialization failed', error: error, trace: stack);
+      }),
+    );
+  }
 
-      late final Media media;
-      if (widget.file.path == null) {
-        final blob = html.Blob([widget.file.bytes]);
-        final url = html.Url.createObjectUrlFromBlob(blob);
-        media = Media(url);
-      } else {
-        media = Media(widget.file.path!);
+  Future<void> initControllers({bool forceNew = false, PlatformFile? file}) {
+    if (hasDisposed) return Future<void>.value();
+    if (!forceNew && _initialization != null) return _initialization!;
+    final token = _initializationToken = Object();
+    final selectedFile = _mediaFile = file ?? _mediaFile ?? widget.file;
+    return _initialization = Future<void>.microtask(() => _initializeController(token, forceNew, selectedFile));
+  }
+
+  bool _isInitializing(Object token) => mounted && !hasDisposed && identical(_initializationToken, token);
+
+  Future<void> _disposeOwnedController() async {
+    final owned = _ownedController;
+    _ownedController = null;
+    await owned?.player.dispose();
+  }
+
+  Future<void> _initializeController(Object token, bool forceNew, PlatformFile file) async {
+    VideoController? created;
+    try {
+      if (!_isInitializing(token)) return;
+      if (forceNew) {
+        _videoBinding?.dispose();
+        _videoBinding = null;
+        _controllerAvailable = false;
+        _autoPlayTimer?.cancel();
+        await _disposeOwnedController();
+        if (!_isInitializing(token)) return;
       }
-
-      await videoController.player.setPlaylistMode(PlaylistMode.none);
-      await videoController.player.open(media, play: false);
-      await _configureAndroidVideoColorPipeline(videoController.player);
-      await videoController.player.setVolume(muted.value ? 0 : 100);
+      final borrowed = forceNew ? null : widget.videoController;
+      final controller = borrowed ?? (created = widget.createController?.call() ?? VideoController(Player()));
+      if (created != null) _ownedController = created;
+      videoController = controller;
+      _controllerAvailable = true;
+      if (borrowed == null) {
+        late final Media media;
+        if (file.path == null) {
+          media = Media(html.Url.createObjectUrlFromBlob(html.Blob([file.bytes])));
+        } else {
+          media = Media(file.path!);
+        }
+        await controller.player.setPlaylistMode(PlaylistMode.none);
+        if (!_isInitializing(token)) return;
+        await controller.player.open(media, play: false);
+        if (!_isInitializing(token)) return;
+        await _configureAndroidVideoColorPipeline(controller.player);
+        if (!_isInitializing(token)) return;
+      }
+      await controller.player.setVolume(muted.value ? 0 : 100);
+      if (!_isInitializing(token) || !_controllerAvailable) return;
+      createListener(controller);
+      if (!kIsDesktop && !kIsWeb) {
+        showPlayPauseOverlay.value = false;
+        widget.onOverlayToggle?.call(false);
+        _autoPlayTimer?.cancel();
+        _autoPlayTimer = Timer(const Duration(milliseconds: 500), () {
+          if (!hasDisposed && _controllerAvailable && identical(videoController, controller)) {
+            unawaited(
+              controller.player.play().catchError((Object error, StackTrace stack) {
+                if (!hasDisposed && _controllerAvailable && identical(videoController, controller)) {
+                  Logger.error('FullscreenVideo autoplay failed', error: error, trace: stack);
+                }
+              }),
+            );
+          }
+        });
+      } else {
+        showPlayPauseOverlay.value = true;
+      }
+    } catch (_) {
+      if (_isInitializing(token)) {
+        _controllerAvailable = false;
+        rethrow;
+      }
+    } finally {
+      if (created != null &&
+          (!_isInitializing(token) || !_controllerAvailable) &&
+          identical(_ownedController, created)) {
+        await _disposeOwnedController();
+      }
+      if (identical(_initializationToken, token)) {
+        _initializationToken = null;
+        _initialization = null;
+        if (mounted && !hasDisposed) setState(() {});
+      }
     }
-
-    createListener(videoController);
-
-    if (!kIsDesktop && !kIsWeb) {
-      // Start with all overlays hidden
-      showPlayPauseOverlay.value = false;
-      widget.onOverlayToggle?.call(false);
-      // Auto-play after a short delay so the viewer is fully visible first
-      Future.delayed(const Duration(milliseconds: 500), () {
-        if (!hasDisposed) videoController.player.play();
-      });
-    } else {
-      showPlayPauseOverlay.value = true;
-    }
-
-    setState(() {});
   }
 
   Future<void> _configureAndroidVideoColorPipeline(Player player) async {
@@ -135,41 +212,28 @@ class _FullscreenVideoState extends State<FullscreenVideo> with AutomaticKeepAli
   }
 
   void createListener(VideoController controller) {
-    if (hasListener) return;
-
-    controller.rect.addListener(() {
-      aspectRatio.value = controller.aspectRatio;
-    });
-
-    controller.player.stream.completed.listen((completed) async {
-      // If the status is ended, restart
-      if (completed && !hasDisposed) {
-        await controller.player.pause();
-        await controller.player.seek(Duration.zero);
-        await controller.player.pause();
+    _videoBinding?.dispose();
+    _videoBinding = VideoWidgetBinding(
+      controller: controller,
+      onGeometry: () => aspectRatio.value = controller.aspectRatio,
+      onRewound: () {
         _cancelHideTimer();
         showPlayPauseOverlay.value = true;
         showPlayPauseOverlay.refresh();
         widget.onOverlayToggle?.call(true);
-      }
-    });
-
-    controller.player.stream.playing.listen((playing) {
-      if (hasDisposed || kIsDesktop || kIsWeb) return;
-      if (playing) {
-        // Only start the hide timer if the overlays are currently visible
-        if (showPlayPauseOverlay.value) {
-          _startHideTimer();
+      },
+      onPlaying: (playing) {
+        if (kIsDesktop || kIsWeb) return;
+        if (playing) {
+          if (showPlayPauseOverlay.value) _startHideTimer();
+        } else {
+          _cancelHideTimer();
+          showPlayPauseOverlay.value = true;
+          widget.onOverlayToggle?.call(true);
         }
-      } else {
-        // Video paused — always show all overlays
-        _cancelHideTimer();
-        showPlayPauseOverlay.value = true;
-        widget.onOverlayToggle?.call(true);
-      }
-    });
-
-    hasListener = true;
+      },
+      onError: (error, stack) => Logger.error('FullscreenVideo callback failed', error: error, trace: stack),
+    );
   }
 
   void _cancelHideTimer() {
@@ -205,6 +269,12 @@ class _FullscreenVideoState extends State<FullscreenVideo> with AutomaticKeepAli
   @override
   void dispose() {
     hasDisposed = true;
+    _initializationToken = null;
+    _redownloadToken = null;
+    _autoPlayTimer?.cancel();
+    _evictionSubscription?.cancel();
+    _videoBinding?.dispose();
+    _videoBinding = null;
     _cancelHideTimer();
     _setFullscreen(false);
 
@@ -217,31 +287,52 @@ class _FullscreenVideoState extends State<FullscreenVideo> with AutomaticKeepAli
       });
     }
 
-    // Only dispose the player if one was not passed in (via a controller)
-    if (widget.videoController == null) {
-      videoController.player.dispose();
-    }
+    // A replacement after invalidation/redownload is owned by this route even
+    // when the original widget borrowed a conversation-cache controller.
+    unawaited(
+      _disposeOwnedController().catchError((Object error, StackTrace stack) {
+        Logger.error('FullscreenVideo cleanup failed', error: error, trace: stack);
+      }),
+    );
 
     super.dispose();
   }
 
-  void refreshAttachment() {
-    AttachmentsSvc.redownloadAttachment(widget.attachment, onComplete: (file) async {
-      if (hasDisposed) return;
-      hasListener = false;
-      late final Media media;
-      if (widget.file.path == null) {
-        final blob = html.Blob([widget.file.bytes]);
-        final url = html.Url.createObjectUrlFromBlob(blob);
-        media = Media(url);
-      } else {
-        media = Media(widget.file.path!);
-      }
-      await videoController.player.open(media, play: false);
-      await videoController.player.setVolume(muted.value ? 0 : 100);
-      createListener(videoController);
-      showPlayPauseOverlay.value = !videoController.player.state.playing;
-    });
+  Future<void> refreshAttachment() async {
+    final token = _redownloadToken = Object();
+    _redownloading = true;
+    _controllerAvailable = false;
+    _initializationToken = null;
+    _initialization = null;
+    _videoBinding?.dispose();
+    _videoBinding = null;
+    _autoPlayTimer?.cancel();
+    _cancelHideTimer();
+    setState(() {});
+    bool current() => mounted && !hasDisposed && identical(_redownloadToken, token);
+    void failed() {
+      if (!current()) return;
+      _redownloading = false;
+      setState(() {});
+    }
+
+    try {
+      await _disposeOwnedController();
+      if (!current()) return;
+      await AttachmentsSvc.redownloadAttachment(
+        widget.attachment,
+        onComplete: (file) {
+          if (!current()) return;
+          _redownloading = false;
+          _startInitialization(forceNew: true, file: file);
+          setState(() {});
+        },
+        onError: failed,
+      );
+    } catch (error, stack) {
+      Logger.error('FullscreenVideo redownload failed', error: error, trace: stack);
+      failed();
+    }
   }
 
   @override
@@ -250,6 +341,25 @@ class _FullscreenVideoState extends State<FullscreenVideo> with AutomaticKeepAli
   @override
   Widget build(BuildContext context) {
     super.build(context);
+    if (!_controllerAvailable) {
+      return ColoredBox(
+        color: context.theme.colorScheme.surface,
+        child: Center(
+          child: _redownloading || _initialization != null
+              ? const CircularProgressIndicator()
+              : Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Text('Video playback is unavailable.'),
+                    TextButton(
+                      onPressed: () => _startInitialization(forceNew: true),
+                      child: const Text('Reload video'),
+                    ),
+                  ],
+                ),
+        ),
+      );
+    }
     final RxBool _hover = false.obs;
     return Container(
       color: Colors.black,
@@ -259,9 +369,10 @@ class _FullscreenVideoState extends State<FullscreenVideo> with AutomaticKeepAli
           onExit: (event) => showPlayPauseOverlay.value = !videoController.player.state.playing,
           child: Theme(
             data: context.theme.copyWith(
-                platform: iOS ? TargetPlatform.iOS : TargetPlatform.android,
-                dialogBackgroundColor: context.theme.colorScheme.surfaceContainerHighest,
-                iconTheme: context.theme.iconTheme.copyWith(color: context.theme.textTheme.bodyMedium?.color)),
+              platform: iOS ? TargetPlatform.iOS : TargetPlatform.android,
+              dialogBackgroundColor: context.theme.colorScheme.surfaceContainerHighest,
+              iconTheme: context.theme.iconTheme.copyWith(color: context.theme.textTheme.bodyMedium?.color),
+            ),
             child: Stack(
               alignment: Alignment.center,
               children: <Widget>[
@@ -283,19 +394,25 @@ class _FullscreenVideoState extends State<FullscreenVideo> with AutomaticKeepAli
                   // Setting seekGesture false at least stops it from also seeking the video
                   // as a side effect of a swipe-to-next-attachment gesture.
                   child: media_kit_video_controls.MaterialVideoControlsTheme(
-                    normal: media_kit_video_controls.kDefaultMaterialVideoControlsThemeData.copyWith(seekGesture: false),
-                    fullscreen:
-                        media_kit_video_controls.kDefaultMaterialVideoControlsThemeData.copyWith(seekGesture: false),
+                    normal: media_kit_video_controls.kDefaultMaterialVideoControlsThemeData.copyWith(
+                      seekGesture: false,
+                    ),
+                    fullscreen: media_kit_video_controls.kDefaultMaterialVideoControlsThemeData.copyWith(
+                      seekGesture: false,
+                    ),
                     child: Video(
-                        controller: videoController,
-                        controls: (state) => Padding(
-                              padding: EdgeInsets.all(!kIsWeb && !kIsDesktop ? 0 : 20).copyWith(
-                                  bottom: !kIsWeb && !kIsDesktop ? (iOS && widget.showInteractions ? 100 : 10) : 0),
-                              child: kIsDesktop
-                                  ? media_kit_video_controls.MaterialDesktopVideoControls(state)
-                                  : media_kit_video_controls.MaterialVideoControls(state),
-                            ),
-                        filterQuality: FilterQuality.medium),
+                      key: ObjectKey(videoController),
+                      controller: videoController,
+                      controls: (state) => Padding(
+                        padding: EdgeInsets.all(
+                          !kIsWeb && !kIsDesktop ? 0 : 20,
+                        ).copyWith(bottom: !kIsWeb && !kIsDesktop ? (iOS && widget.showInteractions ? 100 : 10) : 0),
+                        child: kIsDesktop
+                            ? media_kit_video_controls.MaterialDesktopVideoControls(state)
+                            : media_kit_video_controls.MaterialVideoControls(state),
+                      ),
+                      filterQuality: FilterQuality.medium,
+                    ),
                   ),
                 ),
                 if (kIsWeb || kIsDesktop)
@@ -309,8 +426,8 @@ class _FullscreenVideoState extends State<FullscreenVideo> with AutomaticKeepAli
                           opacity: _hover.value
                               ? 1
                               : showPlayPauseOverlay.value
-                                  ? 0.5
-                                  : 0,
+                              ? 0.5
+                              : 0,
                           duration: const Duration(milliseconds: 100),
                           child: Material(
                             color: Colors.transparent,
@@ -335,7 +452,8 @@ class _FullscreenVideoState extends State<FullscreenVideo> with AutomaticKeepAli
                                 clipBehavior: Clip.antiAlias,
                                 child: Padding(
                                   padding: EdgeInsets.only(
-                                    left: SettingsSvc.settings.skin.value == Skins.iOS &&
+                                    left:
+                                        SettingsSvc.settings.skin.value == Skins.iOS &&
                                             !videoController.player.state.playing
                                         ? 17
                                         : 10,
@@ -403,10 +521,7 @@ class _FullscreenVideoState extends State<FullscreenVideo> with AutomaticKeepAli
                                       child: CupertinoButton(
                                         padding: const EdgeInsets.symmetric(horizontal: 5),
                                         onPressed: () => Navigator.of(context).pop(),
-                                        child: const Icon(
-                                          Icons.close,
-                                          color: Colors.white,
-                                        ),
+                                        child: const Icon(Icons.close, color: Colors.white),
                                       ),
                                     ),
                                   ],
@@ -444,7 +559,7 @@ class _FullscreenVideoState extends State<FullscreenVideo> with AutomaticKeepAli
                                   CupertinoIcons.cloud_download,
                                   color: samsung ? Colors.white : context.theme.colorScheme.primary,
                                 ),
-                                onPressed: () => AttachmentsSvc.saveToDisk(widget.file),
+                                onPressed: () => AttachmentsSvc.saveToDisk(_mediaFile ?? widget.file),
                               ),
                               IconButton(
                                 icon: Icon(

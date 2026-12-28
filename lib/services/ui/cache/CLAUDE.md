@@ -61,6 +61,13 @@ before and after the engine purge to `native.log`.
 4. If disposing its contents can strand a mounted widget, emit an event (see `kVideoPlayersEvictedEvent`) and
    handle it in the widget.
 
+Video release notifications originate from `ConversationViewController`, not
+from a second chat-wide notification in `VideoPlayerCache`. The event payload is
+the exact released controller instance, covering targeted invalidation, purge
+and conversation close. Both inline and fullscreen video consumers detach their
+own callbacks. The event is internal and is neither persisted nor sent over the
+server protocol. Cache purge levels and settings are unchanged.
+
 ## Memory-pressure echo
 `EngineResourceCache.clear()` makes the engine fire Flutter's own `memoryPressure` callback, which lands in
 `LifecycleService.didHaveMemoryPressure`. `markEnginePurgeRequested()` flags the next such callback (10 s window)

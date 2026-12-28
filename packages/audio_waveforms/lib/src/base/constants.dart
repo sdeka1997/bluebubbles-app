@@ -41,6 +41,7 @@ class Constants {
   static const String stopAllPlayers = "stopAllPlayers";
   static const String pauseAllPlayers = "pauseAllPlayers";
   static const String onDidFinishPlayingAudio = "onDidFinishPlayingAudio";
+  static const String onPlayerError = "onPlayerError";
   static const String extractWaveformData = "extractWaveformData";
   static const String noOfSamples = "noOfSamples";
   static const String waveformData = "waveformData";

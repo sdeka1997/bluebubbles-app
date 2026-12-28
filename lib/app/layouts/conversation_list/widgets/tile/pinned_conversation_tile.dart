@@ -17,6 +17,7 @@ import 'package:bluebubbles/services/services.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:bluebubbles/app/state/chat_state_scope.dart';
 import 'package:get/get.dart';
 
 class PinnedConversationTile extends CustomStateful<ConversationTileController> {
@@ -28,14 +29,21 @@ class PinnedConversationTile extends CustomStateful<ConversationTileController> 
     required ConversationListController controller,
     required this.avatarSize,
   }) : super(
-            parentController: Get.isRegistered<ConversationTileController>(tag: chat.guid)
-                ? Get.find<ConversationTileController>(tag: chat.guid)
-                : Get.put(
-                    ConversationTileController(
-                      chatState: ChatsSvc.getOrCreateChatState(chat),
-                      listController: controller,
-                    ),
-                    tag: "${chat.guid}-pinned"));
+         parentController: ConversationTile.adoptSelectHandler(
+           Get.isRegistered<ConversationTileController>(tag: chat.guid)
+               ? Get.find<ConversationTileController>(tag: chat.guid)
+               : Get.put(
+                   ConversationTileController(
+                     chatState: ChatsSvc.getOrCreateChatState(chat),
+                     listController: controller,
+                   ),
+                   tag: "${chat.guid}-pinned",
+                 ),
+           null,
+           controller,
+           chatState: ChatsSvc.getOrCreateChatState(chat),
+         ),
+       );
 
   @override
   State<PinnedConversationTile> createState() => _PinnedConversationTileState();
@@ -77,102 +85,103 @@ class _PinnedConversationTileState extends CustomState<PinnedConversationTile, v
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      margin: const EdgeInsets.only(left: 4, right: 4, top: 1),
-      child: Obx(() {
-        NavigationSvc.listener.value;
-        return AnimatedContainer(
-          duration: const Duration(milliseconds: 100),
-          clipBehavior: Clip.none,
-          decoration: BoxDecoration(
-            color: controller.shouldPartialHighlight.value
-                ? context.theme.colorScheme.surfaceContainerHighest.lightenOrDarken(10)
-                : controller.shouldHighlight.value
+    return Obx(
+      () => ChatStateScope(
+        chatState: controller.chatState,
+        child: Container(
+          margin: const EdgeInsets.only(left: 4, right: 4, top: 1),
+          child: Obx(() {
+            NavigationSvc.listener.value;
+            return AnimatedContainer(
+              duration: const Duration(milliseconds: 100),
+              clipBehavior: Clip.none,
+              decoration: BoxDecoration(
+                color: controller.shouldPartialHighlight.value
+                    ? context.theme.colorScheme.surfaceContainerHighest.lightenOrDarken(10)
+                    : controller.shouldHighlight.value
                     ? context.theme.colorScheme.bubble(context, controller.chat.isIMessage)
                     : Colors.transparent,
-            borderRadius: BorderRadius.circular(
-                controller.shouldHighlight.value || controller.shouldPartialHighlight.value ? 8 : 0),
-          ),
-          child: Material(
-            type: MaterialType.transparency,
-            child: Listener(
-              onPointerDown: (event) => longPressPosition = event.position,
-              child: InkWell(
-                borderRadius: BorderRadius.circular(8),
-                onTap: () => controller.onTap(context),
-                onLongPress: kIsDesktop || kIsWeb
-                    ? null
-                    : () async {
-                        await peekChat(context, controller.chat, longPressPosition ?? Offset.zero);
-                      },
-                onSecondaryTapUp: (details) => controller.onSecondaryTap(context, details),
-                child: Padding(
-                  padding: const EdgeInsets.only(
-                    top: 4,
-                    left: 11,
-                    right: 11,
-                    bottom: 2,
-                  ),
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(maxWidth: widget.avatarSize),
-                    child: Stack(
-                      clipBehavior: Clip.none,
-                      alignment: Alignment.center,
-                      children: <Widget>[
-                        Column(
-                          children: [
-                            Stack(
-                              clipBehavior: Clip.none,
-                              children: <Widget>[
-                                ContactAvatarGroupWidget(
-                                  chat: controller.chat,
-                                  size: widget.avatarSize,
-                                  editable: false,
-                                ),
-                                MuteIcon(width: widget.avatarSize, parentController: controller),
-                                PinnedIndicators(width: widget.avatarSize, controller: controller),
-                                // SenderIcon is inside the avatar Stack so its Positioned
-                                // coordinates are unambiguously relative to the avatar bounds.
-                                SenderIcon(width: widget.avatarSize, parentController: controller),
-                                ReactionIcon(width: widget.avatarSize, parentController: controller),
-                                // Group bubble: anchored so its bottom aligns with the
-                                // sender avatar bottom (senderSize=0.25w, top=0.375w, bottom=0.625w).
-                                if (controller.chat.isGroup)
-                                  Positioned(
-                                    bottom: widget.avatarSize * 0.575,
-                                    left: widget.avatarSize * 0.05,
-                                    width: widget.avatarSize * 1.15,
-                                    child: PinnedTileTextBubble(
+                borderRadius: BorderRadius.circular(
+                  controller.shouldHighlight.value || controller.shouldPartialHighlight.value ? 8 : 0,
+                ),
+              ),
+              child: Material(
+                type: MaterialType.transparency,
+                child: Listener(
+                  onPointerDown: (event) => longPressPosition = event.position,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(8),
+                    onTap: () => controller.onTap(context),
+                    onLongPress: kIsDesktop || kIsWeb
+                        ? null
+                        : () async {
+                            await peekChat(context, controller.chat, longPressPosition ?? Offset.zero);
+                          },
+                    onSecondaryTapUp: (details) => controller.onSecondaryTap(context, details),
+                    child: Padding(
+                      padding: const EdgeInsets.only(top: 4, left: 11, right: 11, bottom: 2),
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(maxWidth: widget.avatarSize),
+                        child: Stack(
+                          clipBehavior: Clip.none,
+                          alignment: Alignment.center,
+                          children: <Widget>[
+                            Column(
+                              children: [
+                                Stack(
+                                  clipBehavior: Clip.none,
+                                  children: <Widget>[
+                                    ContactAvatarGroupWidget(
                                       chat: controller.chat,
                                       size: widget.avatarSize,
-                                      parentController: controller,
+                                      editable: false,
                                     ),
-                                  ),
+                                    MuteIcon(width: widget.avatarSize, parentController: controller),
+                                    PinnedIndicators(width: widget.avatarSize, controller: controller),
+                                    // SenderIcon is inside the avatar Stack so its Positioned
+                                    // coordinates are unambiguously relative to the avatar bounds.
+                                    SenderIcon(width: widget.avatarSize, parentController: controller),
+                                    ReactionIcon(width: widget.avatarSize, parentController: controller),
+                                    // Group bubble: anchored so its bottom aligns with the
+                                    // sender avatar bottom (senderSize=0.25w, top=0.375w, bottom=0.625w).
+                                    if (controller.chat.isGroup)
+                                      Positioned(
+                                        bottom: widget.avatarSize * 0.575,
+                                        left: widget.avatarSize * 0.05,
+                                        width: widget.avatarSize * 1.15,
+                                        child: PinnedTileTextBubble(
+                                          chat: controller.chat,
+                                          size: widget.avatarSize,
+                                          parentController: controller,
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                                ChatTitle(width: widget.avatarSize, parentController: controller),
                               ],
                             ),
-                            ChatTitle(width: widget.avatarSize, parentController: controller),
+                            // DM bubble: wider than the avatar so the bubble has room to grow.
+                            if (!controller.chat.isGroup)
+                              Positioned(
+                                top: 0,
+                                width: widget.avatarSize * 1.35,
+                                child: PinnedTileTextBubble(
+                                  chat: controller.chat,
+                                  size: widget.avatarSize,
+                                  parentController: controller,
+                                ),
+                              ),
                           ],
                         ),
-                        // DM bubble: wider than the avatar so the bubble has room to grow.
-                        if (!controller.chat.isGroup)
-                          Positioned(
-                            top: 0,
-                            width: widget.avatarSize * 1.35,
-                            child: PinnedTileTextBubble(
-                              chat: controller.chat,
-                              size: widget.avatarSize,
-                              parentController: controller,
-                            ),
-                          ),
-                      ],
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-          ),
-        );
-      }),
+            );
+          }),
+        ),
+      ),
     );
   }
 }

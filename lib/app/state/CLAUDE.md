@@ -98,3 +98,11 @@ final state = controller.messageState?.getAttachmentState(attachmentGuid);
 // or via service:
 final state = msvc.getAttachmentState(messageGuid, attachmentGuid);
 ```
+
+## State retirement
+
+ChatsService owns map entries and unread subscriptions. Removing/resetting/closing
+retires them. ChatStateScope holds a view lease so mounted chat views and rows
+keep participant workers until the last scope releases a retired state. Final
+retirement stops workers and ignores late thread-name/snapshot results. Scope
+accessors retain their existing inherited-dependency/read-once contracts.

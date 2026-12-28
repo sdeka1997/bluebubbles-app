@@ -34,3 +34,12 @@ acknowledgment. Activity epochs fence old frames/acknowledgments and focus
 waiters follow the current epoch. It imposes no animation-duration delay.
 `target_message_export.dart` requires the compile-time `BB_MESSAGE_DIAGNOSTICS`
 opt-in for ordinary thread-header controls; supplying targets alone is insufficient.
+
+## Always-on performance evidence
+
+`performance_diagnostics.dart` owns a numeric-only,128-event pending ring and
+at most64 active anonymous operation tokens. Frame callbacks aggregate counters;
+no per-frame disk writes or payload/identifier strings enter this recorder.
+`services/backend/lifecycle/performance_monitor.dart` installs the normal main
+UI frame/lifecycle/heartbeat hooks and async retained storage. Its versioned
+schema and data are included by ordinary log export independently of log level.

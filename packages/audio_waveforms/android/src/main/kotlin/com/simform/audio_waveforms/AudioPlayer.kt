@@ -43,18 +43,27 @@ class AudioPlayer(
             player = ExoPlayer.Builder(appContext).build()
             player?.setMediaItem(mediaItem)
             player?.prepare()
+            var preparationSettled = false
             playerListener = object : Player.Listener {
 
                 override fun onPlayerError(error: PlaybackException) {
                     super.onPlayerError(error)
-                    result.error(Constants.LOG_TAG, error.message, "Unable to load media source.")
+                    stopListening()
+                    if (!preparationSettled) {
+                        preparationSettled = true
+                        result.error(Constants.LOG_TAG, error.message, "Unable to load media source.")
+                    } else {
+                        methodChannel.invokeMethod(Constants.onPlayerError,
+                            mapOf(Constants.playerKey to key, "message" to error.message))
+                    }
                 }
 
                 override fun onPlayerStateChanged(isReady: Boolean, state: Int) {
-                    if (!isPlayerPrepared) {
+                    if (!preparationSettled) {
                         if (state == Player.STATE_READY) {
                             player?.volume = volume ?: 1F
                             isPlayerPrepared = true
+                            preparationSettled = true
                             result.success(true)
                         }
                     }
@@ -111,7 +120,7 @@ class AudioPlayer(
             player?.playWhenReady = true
             player?.play()
             result.success(true)
-            startListening(result)
+            if (player != null) startListening(result)
         } catch (e: Exception) {
             result.error(Constants.LOG_TAG, "Can not start the player", e.toString())
         }
@@ -147,8 +156,17 @@ class AudioPlayer(
     }
 
     fun release(result: MethodChannel.Result) {
+        val ownedPlayer = player
+        player = null
+        isPlayerPrepared = false
         try {
-            player?.release()
+            stopListening()
+            try {
+                playerListener?.let { ownedPlayer?.removeListener(it) }
+            } finally {
+                playerListener = null
+                ownedPlayer?.release()
+            }
             result.success(true)
         } catch (e: Exception) {
             result.error(Constants.LOG_TAG, "Failed to release player resource", e.toString())
@@ -212,6 +230,7 @@ class AudioPlayer(
     }
 
     private fun startListening(result: MethodChannel.Result) {
+        stopListening()
         runnable = object : Runnable {
             override fun run() {
                 sendCurrentDuration()
@@ -224,6 +243,7 @@ class AudioPlayer(
 
     private fun stopListening() {
         runnable?.let { handler.removeCallbacks(it) }
+        runnable = null
         sendCurrentDuration()
     }
 

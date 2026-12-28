@@ -2,7 +2,6 @@ package com.simform.audio_waveforms
 
 import android.app.Activity
 import android.content.Context
-import android.media.MediaRecorder
 import android.os.Build
 import android.util.Log
 import androidx.annotation.RequiresApi
@@ -23,7 +22,6 @@ import java.util.Locale
 /** AudioWaveformsPlugin */
 class AudioWaveformsPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     private lateinit var channel: MethodChannel
-    private var recorder: MediaRecorder? = null
     private var activity: Activity? = null
     private lateinit var audioRecorder: AudioRecorder
     private var recorderSettings = RecorderSettings(path = null)
@@ -31,17 +29,34 @@ class AudioWaveformsPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     private var audioPlayers = mutableMapOf<String, AudioPlayer?>()
     private var extractors = mutableMapOf<String, WaveformExtractor?>()
     private var pluginBinding: ActivityPluginBinding? = null
-    private var record: AudioRecorder = AudioRecorder()
+    private lateinit var record: AudioRecorder
+    private var engineAttached = false
+    private var engineGeneration = 0
+
+    private val teardownResult = object : Result {
+        override fun success(result: Any?) {}
+        override fun error(code: String, message: String?, details: Any?) {
+            Log.e(Constants.LOG_TAG, "Audio engine cleanup failed ($code): $message")
+        }
+        override fun notImplemented() {}
+    }
 
     override fun onAttachedToEngine(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
+        engineGeneration++
         channel = MethodChannel(flutterPluginBinding.binaryMessenger, Constants.methodChannelName)
-        channel.setMethodCallHandler(this)
         audioRecorder = AudioRecorder()
+        record = AudioRecorder()
         applicationContext = flutterPluginBinding.applicationContext
+        engineAttached = true
+        channel.setMethodCallHandler(this)
     }
 
     @RequiresApi(Build.VERSION_CODES.N)
     override fun onMethodCall(call: MethodCall, result: Result) {
+        if (!engineAttached) {
+            result.error(Constants.LOG_TAG, "Audio engine is detached", null)
+            return
+        }
         when (call.method) {
             Constants.initRecorder -> {
                 val arguments = call.arguments
@@ -59,7 +74,6 @@ class AudioWaveformsPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
 
             Constants.stopRecording -> {
                 record.stop(result)
-                recorder = null
             }
 
             Constants.pauseRecording -> record.pause(result)
@@ -127,7 +141,12 @@ class AudioWaveformsPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
 
             Constants.releasePlayer -> {
                 val key = call.argument(Constants.playerKey) as String?
-                audioPlayers[key]?.release(result)
+                if (key == null) {
+                    result.error(Constants.LOG_TAG, "Player key can't be null", "")
+                } else {
+                    val player = audioPlayers.remove(key)
+                    if (player == null) result.success(true) else player.release(result)
+                }
             }
 
             Constants.seekTo -> {
@@ -264,6 +283,7 @@ class AudioWaveformsPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
             result.error(Constants.LOG_TAG, "Path can't be null", "")
             return
         }
+        val generation = engineGeneration
         extractors[playerKey]?.stop()
         extractors[playerKey] = WaveformExtractor(
             context = applicationContext,
@@ -274,7 +294,7 @@ class AudioWaveformsPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
             result = result,
             extractorCallBack = object : ExtractorCallBack {
                 override fun onProgress(value: Float) {
-                    if (value == 1.0F) {
+                    if (value == 1.0F && engineAttached && generation == engineGeneration) {
                         result.success(extractors[playerKey]?.sampleData)
                     }
                 }
@@ -284,10 +304,44 @@ class AudioWaveformsPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
-        channel.setMethodCallHandler(null)
+        if (!engineAttached) return
+        engineAttached = false
+        engineGeneration++
+        detachActivity()
+
+        val players = audioPlayers.values.filterNotNull().toList()
+        audioPlayers.clear()
+        for (player in players) {
+            try {
+                player.release(teardownResult)
+            } catch (error: Exception) {
+                Log.e(Constants.LOG_TAG, "Failed to release audio player: ${error.message}")
+            }
+        }
+        val pendingExtractors = extractors.values.filterNotNull().toList()
+        extractors.clear()
+        for (extractor in pendingExtractors) {
+            try {
+                extractor.stop()
+            } catch (error: Exception) {
+                Log.e(Constants.LOG_TAG, "Failed to stop waveform extractor: ${error.message}")
+            }
+        }
+        try {
+            record.stop(teardownResult)
+        } catch (error: Exception) {
+            Log.e(Constants.LOG_TAG, "Failed to stop audio recording: ${error.message}")
+        } finally {
+            try {
+                record.release()
+            } finally {
+                channel.setMethodCallHandler(null)
+            }
+        }
     }
 
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
+        detachActivity()
         activity = binding.activity
         pluginBinding = binding
         pluginBinding!!.addRequestPermissionsResultListener(this.audioRecorder)
@@ -295,22 +349,23 @@ class AudioWaveformsPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     }
 
     override fun onDetachedFromActivityForConfigChanges() {
-        activity = null
+        detachActivity()
     }
 
     override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {
-        activity = binding.activity
+        onAttachedToActivity(binding)
     }
 
     override fun onDetachedFromActivity() {
-        recorder?.release()
-        recorder = null
-        audioPlayers.clear()
-        extractors.clear()
+        // Media uses the engine's application context and remains addressable
+        // until explicit release or engine shutdown, including headless periods.
+        detachActivity()
+    }
+
+    private fun detachActivity() {
+        pluginBinding?.removeRequestPermissionsResultListener(audioRecorder)
+        pluginBinding = null
         activity = null
-        if (pluginBinding != null) {
-            pluginBinding!!.removeRequestPermissionsResultListener(this.audioRecorder)
-        }
     }
 
     private fun stopAllPlayer(result: Result) {

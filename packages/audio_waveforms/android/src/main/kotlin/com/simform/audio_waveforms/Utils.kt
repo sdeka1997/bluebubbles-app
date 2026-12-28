@@ -61,6 +61,7 @@ object Constants {
     const val onCurrentDuration = "onCurrentDuration"
     const val stopAllPlayers = "stopAllPlayers"
     const val onDidFinishPlayingAudio = "onDidFinishPlayingAudio"
+    const val onPlayerError = "onPlayerError"
     const val extractWaveformData = "extractWaveformData"
     const val noOfSamples = "noOfSamples"
     const val onCurrentExtractedWaveformData = "onCurrentExtractedWaveformData"

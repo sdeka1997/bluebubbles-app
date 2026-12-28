@@ -59,3 +59,13 @@ retry. Recovery, around-window replacement and close reset the scan; stale
 responses cannot publish progress or enter persistence after a generation change.
 This can reread cached server pages at the local boundary. The server still uses
 positional pagination, so concurrent native deletions are not snapshot isolation.
+
+## UI ownership
+
+Each mounted view owns a callback binding. The newest drives the service; its
+release restores the preceding live view. Final owning views force registry
+release only after all views/clients finish. Composer fields retain explicit
+clients, release on recipient change/cancel and reserve transfer before draft
+setter awaits. Receiver attachment consumes the reservation; navigation/write
+errors cancel it without hiding the error. Content reload resets data/generation
+while preserving registry and live bindings. Explicit close clears all ownership.

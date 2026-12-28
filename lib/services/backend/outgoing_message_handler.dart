@@ -1,3 +1,4 @@
+import 'package:bluebubbles/utils/performance_diagnostics.dart';
 import 'package:bluebubbles/models/models.dart' show AttachmentUploadProgress;
 import 'package:bluebubbles/services/backend/accepted_message.dart';
 import 'package:bluebubbles/services/backend/notification_reply.dart';
@@ -733,8 +734,10 @@ class OutgoingMessageHandler {
       race.complete();
     });
 
+    final transportTrace = PerformanceDiagnostics.instance.begin(PerformanceOperation.sendTransport);
     Future<Map<String, dynamic>>.sync(httpCall).then(
       (data) async {
+        transportTrace.finish();
         moveOn.cancel();
         completeSendProgressIfExists(tempGuid, Origin.outgoingMessageHandler);
         try {
@@ -764,6 +767,7 @@ class OutgoingMessageHandler {
         if (!race.isCompleted) race.complete();
       },
       onError: (Object error, StackTrace stack) async {
+        transportTrace.finish(outcome: 1);
         moveOn.cancel();
         completeSendProgressIfExists(tempGuid, Origin.outgoingMessageHandler, error: error, stack: stack);
         try {

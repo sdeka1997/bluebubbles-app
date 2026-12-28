@@ -23,6 +23,16 @@ Renders all non-text media inside message bubbles. Entry point: `AttachmentHolde
 
 **Fullscreen**: Tap on `ImageViewer` or `VideoPlayer` pushes `FullscreenMedia` via `NavigationSvc`. See `lib/app/layouts/fullscreen_media/CLAUDE.md`.
 
+**Video lifetime**: each mounted video owns a `VideoWidgetBinding`, not the
+conversation's cached player. Dispose the binding on unmount or exact-controller
+invalidation. The first-frame wait is cancellable; the existing 400 ms native
+surface-presentation grace remains unchanged. Pending initialization is owned
+until publication and must not attach or cache after the widget/conversation
+ends. Concurrent initialization of one cached attachment retains the published
+controller and releases the losing allocation. Locally created uncached players
+are disposed by their widget. Keep controller identity on the inner media_kit
+`Video` key so its own listeners rebind as well.
+
 ## Adding a New Attachment Type
 
 1. Add the MIME type check to `attachment_holder.dart`'s dispatcher.
@@ -32,3 +42,8 @@ Renders all non-text media inside message bubbles. Entry point: `AttachmentHolde
 ## Stickers vs Attachments
 
 Stickers (`associatedMessageType == "sticker"`) are **not** routed through `AttachmentHolder`. They are rendered by `StickerObserver` (in `message_holder/`) as overlays positioned above the bubble.
+
+**Compact image replies**: the non-blur branch uses its actual display width
+(maximum 100 logical pixels) times device pixel ratio as the decode width for
+both file and byte providers. Fullscreen originals remain unchanged. Preserve
+`BoxFit.contain` and the existing aspect-ratio sizing.

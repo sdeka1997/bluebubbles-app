@@ -214,6 +214,16 @@ class AudioWaveformsInterface {
             instance.addCurrentDurationEvent(identifier);
           }
           break;
+        case Constants.onPlayerError:
+          final key = call.arguments[Constants.playerKey];
+          final controller = PlatformStreams.instance.playerControllerFactory[key];
+          if (controller != null && !controller._isDisposed) {
+            controller._playbackErrors?.add(PlatformException(
+              code: 'audio-playback-failed',
+              message: call.arguments['message'],
+            ));
+          }
+          break;
         case Constants.onDidFinishPlayingAudio:
           final key = call.arguments[Constants.playerKey];
           final playerState =
