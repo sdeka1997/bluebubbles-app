@@ -30,9 +30,10 @@ ignores orientation/resizability restrictions — including
 `SystemChrome.setPreferredOrientations` from Dart.
 
 ## Opening presentation
-`Opening` draws while necessary startup loading runs, with no minimum duration,
-fade gate or fixed readiness timeout. MainActivity announces `opening-started`
-for each overlay, including a retained Dart engine. Dart sends `opening-done`
-after a usable destination paints; native acknowledges only after removal.
-Temporary initial IME suppression is restored when the overlay is disposed.
-Automatic Dart composer focus waits for this acknowledgment.
+Android's initial launch theme and `Opening` show the existing static vector
+logo on `opening_launch` blue. Android12+ uses the system's icon area; the app
+cover matches its288dp drawable bounds. There is no animated surface, rendering
+thread, duration or timer. MainActivity announces `opening-started`; Dart sends
+`opening-done` after usable content paints and native acknowledges removal.
+Automatic keyboard focus still waits for acknowledgment. Android13+ prefers
+showing the icon even for launches where the system might otherwise omit it.

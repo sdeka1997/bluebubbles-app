@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Plain BubbleBeam blue; the app's own intro plays on the same colour (see bubble_beam_intro.dart). -->
+<!-- Match the static app-owned opening without waiting for Flutter. -->
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-    <item>
-        <color android:color="#3177F4"/>
-    </item>
+    <item android:drawable="@color/opening_launch"/>
+    <item android:gravity="center" android:width="288dp" android:height="288dp"
+        android:drawable="@drawable/ic_launcher_monochrome"/>
 </layer-list>
