@@ -65,7 +65,7 @@ class _PickedAttachmentState extends State<PickedAttachment> with AutomaticKeepA
           transferName: file.path,
           mimeType: mimeType,
         );
-        imagePath = await AttachmentsSvc.ensureImageCompatibility(fakeAttachment);
+        imagePath = await AttachmentsSvc.ensureImageCompatibility(fakeAttachment, actualPath: file.path);
         if (imagePath == null && file.bytes != null) {
           // Fallback to bytes if conversion returns null
           imageBytes = file.bytes;
