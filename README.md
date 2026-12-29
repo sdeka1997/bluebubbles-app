@@ -35,9 +35,11 @@ It began as a few fixes to BlueBubbles and grew into its own app: a new storage 
 
 ## Getting started
 
-1. Install the **server** on your Mac from [the server fork](https://github.com/sdeka1997/bluebubbles-server).
-2. Build the **app** from this repository (see below). There are no store listings yet.
-3. Connect them the same way as BlueBubbles: the [BlueBubbles installation guide](https://bluebubbles.app/install/) still applies.
+Download the signed Android APK from [BubbleBeam releases](https://github.com/sdeka1997/bluebubbles-app/releases/latest). No source build, signing key or upstream BlueBubbles installation is needed.
+
+You also need the BubbleBeam server on a Mac you own, signed into iMessage. See [the installation guide](docs/INSTALL.md) for package availability, Mac requirements, permissions, notifications and pairing. The current Android baseline is Seq116; the matching [server25 Apple-silicon preview](https://github.com/sdeka1997/bluebubbles-server/releases/tag/v1.9.9-bubblebeam.25-arm64-preview.1) is available for first-time testing. The older public server20 download is separate from this preview.
+
+Read [the consolidated release notes](docs/RELEASE-NOTES.md) for changes and known limitations.
 
 ### Building
 
